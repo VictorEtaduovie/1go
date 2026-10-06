@@ -1,215 +1,119 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useRef } from "react";
 import {
-  ScrollView,
+  Animated,
+  Easing,
+  Image,
+  Pressable,
   StyleSheet,
   Text,
-  TouchableOpacity,
   useColorScheme,
   useWindowDimensions,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { Ionicons } from "@expo/vector-icons";
 import { router } from "expo-router";
-import { themes, type ThemeColors } from "@/theme/colors";
+import { Ionicons } from "@expo/vector-icons";
 
-type NotificationTab = "All" | "Mentions" | "Follows" | "Rooms";
+import { themes } from "@/theme/colors";
 
-type NotificationType =
-  | "reply"
-  | "follow"
-  | "room"
-  | "mention"
-  | "room-update"
-  | "like"
-  | "organization";
+const iconImage = require("@/assets/images/icon.png");
+const firstImage = require("@/assets/images/firstImage.png");
+const secondImage = require("@/assets/images/secondImage.png");
+const thirdImage = require("@/assets/images/thirdImage.png");
+const fourthImage = require("@/assets/images/fourthImage.png");
+const fifthImage = require("@/assets/images/fifthImage.png");
 
-type NotificationItem = {
-  id: string;
-  type: NotificationType;
-  name: string;
-  message: string;
-  secondary?: string;
-  time: string;
-  action?: "Follow back" | "Join";
-  avatarType: "person" | "organization" | "heart";
-  initials?: string;
-};
-
-const notificationItems: NotificationItem[] = [
-  {
-    id: "notification-1",
-    type: "reply",
-    name: "Sarah Johnson",
-    message: "replied to your post",
-    secondary: '"Exactly! I agree with you."',
-    time: "5m",
-    avatarType: "person",
-  },
-  {
-    id: "notification-2",
-    type: "follow",
-    name: "David Kim",
-    message: "started following you",
-    time: "12m",
-    action: "Follow back",
-    avatarType: "person",
-  },
-  {
-    id: "notification-3",
-    type: "room",
-    name: "TechWorld",
-    message: "is live now",
-    secondary: '"Ask us anything about our new program"',
-    time: "20m",
-    action: "Join",
-    avatarType: "organization",
-    initials: "T",
-  },
-  {
-    id: "notification-4",
-    type: "mention",
-    name: "Maya Carter",
-    message: "mentioned you",
-    secondary: "in a comment",
-    time: "32m",
-    avatarType: "person",
-  },
-  {
-    id: "notification-5",
-    type: "room-update",
-    name: 'Your room "Tech Talk"',
-    message: "has reached 50 participants",
-    time: "1h",
-    avatarType: "organization",
-    initials: "1G",
-  },
-  {
-    id: "notification-6",
-    type: "follow",
-    name: "James Wilson",
-    message: "followed you",
-    time: "2h",
-    avatarType: "person",
-  },
-  {
-    id: "notification-7",
-    type: "like",
-    name: "Emma Brown",
-    message: "liked your post",
-    secondary: '"Great post"',
-    time: "3h",
-    avatarType: "heart",
-  },
-  {
-    id: "notification-8",
-    type: "organization",
-    name: "Marketing Team",
-    message: "posted a new update",
-    time: "5h",
-    avatarType: "organization",
-    initials: "MT",
-  },
-];
-
-export default function NotificationsScreen() {
+export default function WelcomeScreen() {
   const colorScheme = useColorScheme();
-  const { width } = useWindowDimensions();
 
-  const electricAzure = themes.electricAzure;
+  // Electric Azure is the default 1Go theme.
+  // The user can change this later from Settings.
+  const theme = themes.electricAzure;
 
-  const colors =
-    colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
+  const colors = colorScheme === "dark" ? theme.dark : theme.light;
 
-  const isDark = colorScheme === "dark";
+  const { height } = useWindowDimensions();
 
-  const [activeTab, setActiveTab] = useState<NotificationTab>("All");
+  const topLeftFloat = useRef(new Animated.Value(0)).current;
+  const topRightFloat = useRef(new Animated.Value(0)).current;
+  const centerFloat = useRef(new Animated.Value(0)).current;
+  const bottomLeftFloat = useRef(new Animated.Value(0)).current;
+  const bottomRightFloat = useRef(new Animated.Value(0)).current;
 
-  const [followedNotificationIds, setFollowedNotificationIds] = useState<
-    string[]
-  >([]);
+  useEffect(() => {
+    const createFloatingAnimation = (
+      animatedValue: Animated.Value,
+      duration: number,
+      distance: number,
+      delay: number,
+    ) => {
+      const animation = Animated.loop(
+        Animated.sequence([
+          Animated.delay(delay),
 
-  const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
+          Animated.timing(animatedValue, {
+            toValue: -distance,
+            duration,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
 
-  const tabAvailableWidth = width - horizontalPadding * 2;
+          Animated.timing(animatedValue, {
+            toValue: distance,
+            duration,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
 
-  const tabPillWidth = Math.min(78, Math.max(58, tabAvailableWidth / 4 - 2));
+          Animated.timing(animatedValue, {
+            toValue: 0,
+            duration,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+        ]),
+      );
 
-  const filteredNotifications = useMemo(() => {
-    if (activeTab === "All") {
-      return notificationItems;
-    }
+      animation.start();
 
-    return notificationItems.filter((item) => {
-      if (activeTab === "Mentions") {
-        return item.type === "mention";
-      }
+      return animation;
+    };
 
-      if (activeTab === "Follows") {
-        return item.type === "follow";
-      }
+    const animation1 = createFloatingAnimation(topLeftFloat, 3000, 5, 0);
+    const animation2 = createFloatingAnimation(topRightFloat, 3400, 6, 250);
+    const animation3 = createFloatingAnimation(centerFloat, 3200, 4, 450);
+    const animation4 = createFloatingAnimation(bottomLeftFloat, 3100, 5, 650);
+    const animation5 = createFloatingAnimation(bottomRightFloat, 3300, 6, 350);
 
-      if (activeTab === "Rooms") {
-        return item.type === "room" || item.type === "room-update";
-      }
+    return () => {
+      animation1.stop();
+      animation2.stop();
+      animation3.stop();
+      animation4.stop();
+      animation5.stop();
+    };
+  }, [
+    topLeftFloat,
+    topRightFloat,
+    centerFloat,
+    bottomLeftFloat,
+    bottomRightFloat,
+  ]);
 
-      return true;
-    });
-  }, [activeTab]);
+  const isSmallScreen = height < 700;
 
-  /* =========================
-      NAVIGATION
-  ========================= */
+  const visualHeight = isSmallScreen ? 310 : 350;
 
-  const handleForYouPress = () => {
-    router.push("../for-you");
-  };
+  // REGULATE SIDE IMAGES HERE
+  const sideSize = isSmallScreen ? 90 : 100;
+  const sideHeight = isSmallScreen ? 100 : 110;
 
-  const handleDiscoverPress = () => {
-    router.push("../explore");
-  };
-
-  const handleMessagesPress = () => {
-    router.push("../messages");
-  };
-
-  const handleProfilePress = () => {
-    router.push("../profile");
-  };
-
-  const handlePlusPress = () => {
-    // Connect this to the existing + creation sheet.
-  };
-
-  /* =========================
-      NOTIFICATIONS
-  ========================= */
-
-  const handleNotificationPress = (item: NotificationItem) => {
-    console.log("Open notification:", item.id);
-  };
-
-  const handleNotificationAction = (item: NotificationItem) => {
-    if (item.action === "Follow back") {
-      setFollowedNotificationIds((current) => {
-        if (current.includes(item.id)) {
-          return current.filter((id) => id !== item.id);
-        }
-
-        return [...current, item.id];
-      });
-
-      return;
-    }
-
-    if (item.action === "Join") {
-      console.log("Join room:", item.id);
-    }
-  };
+  // REGULATE MIDDLE IMAGE HERE
+  const centerSize = isSmallScreen ? 135 : 148;
+  const centerHeight = isSmallScreen ? 145 : 158;
 
   return (
     <SafeAreaView
-      edges={["top", "bottom"]}
       style={[
         styles.safeArea,
         {
@@ -217,666 +121,708 @@ export default function NotificationsScreen() {
         },
       ]}
     >
-      <View style={styles.flex}>
-        <ScrollView
-          style={styles.flex}
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={[
-            styles.scrollContent,
-            {
-              paddingBottom: 105,
-            },
-          ]}
-        >
-          {/* =========================
-              HEADER
-          ========================= */}
-          <View
-            style={[
-              styles.header,
-              {
-                paddingHorizontal: horizontalPadding,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.headerTitle,
-                {
-                  color: colors.textPrimary,
-                },
-              ]}
-            >
-              Notifications
-            </Text>
-          </View>
-
-          {/* =========================
-              FILTER TABS
-          ========================= */}
-          <View
-            style={[
-              styles.tabsContainer,
-              {
-                borderBottomColor: colors.divider,
-                paddingHorizontal: horizontalPadding,
-              },
-            ]}
-          >
-            {(["All", "Mentions", "Follows", "Rooms"] as NotificationTab[]).map(
-              (tab) => {
-                const active = activeTab === tab;
-
-                return (
-                  <TouchableOpacity
-                    key={tab}
-                    activeOpacity={0.8}
-                    onPress={() => setActiveTab(tab)}
-                    style={styles.tab}
-                  >
-                    <View
-                      style={[
-                        styles.tabInner,
-                        {
-                          width: tabPillWidth,
-                        },
-                        active && {
-                          backgroundColor: colors.primary,
-                        },
-                      ]}
-                    >
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.tabText,
-                          {
-                            color: active ? "#FFFFFF" : colors.textPrimary,
-                          },
-                        ]}
-                      >
-                        {tab}
-                      </Text>
-                    </View>
-                  </TouchableOpacity>
-                );
-              },
-            )}
-          </View>
-
-          {/* =========================
-              NOTIFICATION LIST
-          ========================= */}
-          <View style={styles.notificationList}>
-            {filteredNotifications.map((item) => (
-              <NotificationRow
-                key={item.id}
-                item={item}
-                colors={colors}
-                isDark={isDark}
-                isFollowedBack={followedNotificationIds.includes(item.id)}
-                onPress={() => handleNotificationPress(item)}
-                onActionPress={() => handleNotificationAction(item)}
-              />
-            ))}
-
-            {filteredNotifications.length === 0 && (
-              <View style={styles.emptyState}>
-                <Ionicons
-                  name="notifications-outline"
-                  size={38}
-                  color={colors.textSecondary}
-                />
-
-                <Text
-                  style={[
-                    styles.emptyTitle,
-                    {
-                      color: colors.textPrimary,
-                    },
-                  ]}
-                >
-                  No notifications yet
-                </Text>
-
-                <Text
-                  style={[
-                    styles.emptyText,
-                    {
-                      color: colors.textSecondary,
-                    },
-                  ]}
-                >
-                  New activity will appear here.
-                </Text>
-              </View>
-            )}
-          </View>
-        </ScrollView>
-
-        {/* =========================
-            BOTTOM NAVIGATION
-        ========================= */}
-        <View
-          style={[
-            styles.bottomNav,
-            {
-              backgroundColor: colors.surface,
-              borderTopColor: colors.divider,
-            },
-          ]}
-        >
-          <BottomNavItem
-            icon="home-outline"
-            label="For You"
-            active={false}
-            colors={colors}
-            onPress={handleForYouPress}
-          />
-
-          <BottomNavItem
-            icon="search-outline"
-            label="Discover"
-            active={false}
-            colors={colors}
-            onPress={handleDiscoverPress}
-          />
-
-          <View style={styles.plusNavSlot}>
-            <TouchableOpacity
-              activeOpacity={0.85}
-              onPress={handlePlusPress}
-              style={[
-                styles.plusButton,
-                {
-                  backgroundColor: colors.primary,
-                },
-              ]}
-            >
-              <Ionicons name="add" size={30} color="#FFFFFF" />
-            </TouchableOpacity>
-          </View>
-
-          <BottomNavItem
-            icon="chatbubbles-outline"
-            label="Messages"
-            active={false}
-            colors={colors}
-            onPress={handleMessagesPress}
-          />
-
-          <BottomNavItem
-            icon="person-outline"
-            label="Profile"
-            active={false}
-            colors={colors}
-            onPress={handleProfilePress}
-          />
-        </View>
-      </View>
-    </SafeAreaView>
-  );
-}
-
-/* =========================
-    NOTIFICATION ROW
-========================= */
-
-function NotificationRow({
-  item,
-  colors,
-  isDark,
-  isFollowedBack,
-  onPress,
-  onActionPress,
-}: {
-  item: NotificationItem;
-  colors: ThemeColors;
-  isDark: boolean;
-  isFollowedBack: boolean;
-  onPress: () => void;
-  onActionPress: () => void;
-}) {
-  return (
-    <View
-      style={[
-        styles.notificationRow,
-        {
-          borderBottomColor: colors.divider,
-        },
-      ]}
-    >
-      <TouchableOpacity
-        activeOpacity={0.8}
-        onPress={onPress}
-        style={styles.notificationMain}
-      >
-        <NotificationAvatar item={item} colors={colors} isDark={isDark} />
-
-        <View style={styles.notificationContent}>
+      <View style={styles.container}>
+        {/* BRAND */}
+        <View style={styles.brand}>
           <Text
-            numberOfLines={1}
-            ellipsizeMode="tail"
             style={[
-              styles.notificationText,
+              styles.brandOne,
+              {
+                color: colors.primary,
+              },
+            ]}
+          >
+            1
+          </Text>
+
+          <Text
+            style={[
+              styles.brandGo,
               {
                 color: colors.textPrimary,
               },
             ]}
           >
-            <Text style={styles.notificationName}>{item.name}</Text>{" "}
-            {item.message}
+            Go
+          </Text>
+        </View>
+
+        {/* SUBTITLE */}
+        <Text
+          style={[
+            styles.subtitle,
+            {
+              color: colors.textSecondary,
+            },
+          ]}
+        >
+          Real People. Live Conversations.
+          {"\n"}
+          New Connections.
+        </Text>
+
+        {/* VISUAL SECTION */}
+        <View
+          style={[
+            styles.visualArea,
+            {
+              height: visualHeight,
+            },
+          ]}
+        >
+          {/* =========================
+              TOP LEFT
+          ========================= */}
+          <Animated.View
+            style={[
+              styles.personWrapper,
+              {
+                width: sideSize,
+                height: sideHeight,
+                left: 8,
+                top: 18,
+                transform: [
+                  {
+                    translateY: topLeftFloat,
+                  },
+                  {
+                    rotate: "-4deg",
+                  },
+                ],
+              },
+            ]}
+          >
+            <Image
+              source={firstImage}
+              style={styles.image}
+              resizeMode="contain"
+            />
+
+            {/* TOP LEFT BUBBLE */}
+            <View
+              style={[
+                styles.bubble,
+                styles.topLeftBubble,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              {/* Speech bubble tail */}
+              <View
+                style={{
+                  position: "absolute",
+                  left: -7,
+                  top: 20,
+                  width: 14,
+                  height: 14,
+                  backgroundColor: colors.surface,
+                  borderLeftWidth: 1,
+                  borderBottomWidth: 1,
+                  borderLeftColor: colors.border,
+                  borderBottomColor: colors.border,
+                  transform: [{ rotate: "45deg" }],
+                }}
+              />
+
+              <View
+                style={[
+                  styles.onlineRing,
+                  {
+                    borderColor: colors.online,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.onlineDot,
+                    {
+                      backgroundColor: colors.online,
+                    },
+                  ]}
+                />
+              </View>
+
+              <View style={styles.bubbleTextContainer}>
+                <Text
+                  style={[
+                    styles.bubbleTitle,
+                    {
+                      color: colors.textPrimary,
+                    },
+                  ]}
+                >
+                  New people
+                </Text>
+
+                <Text
+                  style={[
+                    styles.bubbleText,
+                    {
+                      color: colors.textSecondary,
+                    },
+                  ]}
+                >
+                  Real conversations
+                </Text>
+              </View>
+            </View>
+          </Animated.View>
+
+          {/* =========================
+              TOP RIGHT
+          ========================= */}
+          <Animated.View
+            style={[
+              styles.personWrapper,
+              {
+                width: sideSize,
+                height: sideHeight,
+                right: 8,
+                top: 42,
+                transform: [
+                  {
+                    translateY: topRightFloat,
+                  },
+                  {
+                    rotate: "4deg",
+                  },
+                ],
+              },
+            ]}
+          >
+            <Image
+              source={secondImage}
+              style={styles.image}
+              resizeMode="contain"
+            />
+
+            {/* TOP RIGHT BUBBLE */}
+            <View
+              style={[
+                styles.bubble,
+                styles.topRightBubble,
+                {
+                  backgroundColor: colors.primary,
+                  borderColor: colors.primaryPressed,
+                },
+              ]}
+            >
+              {/* Speech bubble tail */}
+              <View
+                style={{
+                  position: "absolute",
+                  left: 25,
+                  top: -7,
+                  width: 14,
+                  height: 14,
+                  backgroundColor: colors.primary,
+                  transform: [{ rotate: "45deg" }],
+                }}
+              />
+
+              <View style={styles.peopleIcon}>
+                <Ionicons name="people" size={15} color="#FFFFFF" />
+              </View>
+
+              <View style={styles.bubbleTextContainer}>
+                <Text style={styles.whiteTitle}>Different topics</Text>
+
+                <Text style={styles.whiteText}>Every day</Text>
+              </View>
+            </View>
+          </Animated.View>
+
+          {/* =========================
+              CENTER
+          ========================= */}
+          <Animated.View
+            style={[
+              styles.centerWrapper,
+              {
+                width: centerSize,
+                height: centerHeight,
+                marginLeft: -(centerSize / 2),
+                transform: [
+                  {
+                    translateY: centerFloat,
+                  },
+                ],
+              },
+            ]}
+          >
+            <Image
+              source={fifthImage}
+              style={styles.centerImage}
+              resizeMode="contain"
+            />
+          </Animated.View>
+
+          {/* =========================
+              BOTTOM LEFT
+          ========================= */}
+          <Animated.View
+            style={[
+              styles.personWrapper,
+              {
+                width: sideSize,
+                height: sideHeight,
+                left: 12,
+                bottom: 10,
+                transform: [
+                  {
+                    translateY: bottomLeftFloat,
+                  },
+                  {
+                    rotate: "-3deg",
+                  },
+                ],
+              },
+            ]}
+          >
+            <Image
+              source={thirdImage}
+              style={styles.image}
+              resizeMode="contain"
+            />
+          </Animated.View>
+
+          {/* =========================
+              BOTTOM RIGHT
+          ========================= */}
+          <Animated.View
+            style={[
+              styles.personWrapper,
+              {
+                width: sideSize,
+                height: sideHeight,
+                right: 10,
+                bottom: 8,
+                transform: [
+                  {
+                    translateY: bottomRightFloat,
+                  },
+                  {
+                    rotate: "3deg",
+                  },
+                ],
+              },
+            ]}
+          >
+            <Image
+              source={fourthImage}
+              style={styles.image}
+              resizeMode="contain"
+            />
+
+            {/* BOTTOM RIGHT BUBBLE */}
+            <View
+              style={[
+                styles.bubble,
+                styles.bottomRightBubble,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              {/* Speech bubble tail */}
+              <View
+                style={{
+                  position: "absolute",
+                  right: 25,
+                  top: -7,
+                  width: 14,
+                  height: 14,
+                  backgroundColor: colors.surface,
+                  borderLeftWidth: 1,
+                  borderBottomWidth: 1,
+                  borderLeftColor: colors.border,
+                  borderBottomColor: colors.border,
+                  transform: [{ rotate: "45deg" }],
+                }}
+              />
+
+              <View
+                style={[
+                  styles.locationCircle,
+                  {
+                    backgroundColor: colors.online,
+                  },
+                ]}
+              >
+                <Ionicons name="location" size={13} color="#FFFFFF" />
+              </View>
+
+              <View style={styles.bubbleTextContainer}>
+                <Text
+                  style={[
+                    styles.bubbleTitle,
+                    {
+                      color: colors.textPrimary,
+                    },
+                  ]}
+                >
+                  Real people
+                </Text>
+
+                <Text
+                  style={[
+                    styles.bubbleText,
+                    {
+                      color: colors.textSecondary,
+                    },
+                  ]}
+                >
+                  Nearby
+                </Text>
+              </View>
+            </View>
+          </Animated.View>
+        </View>
+
+        {/* MAIN HEADING */}
+        <View style={styles.copy}>
+          <Text
+            style={[
+              styles.heading,
+              {
+                color: colors.textPrimary,
+              },
+            ]}
+          >
+            Discover{" "}
+            <Text
+              style={{
+                color: colors.primary,
+              }}
+            >
+              Conversations
+            </Text>
+            {"\n"}
+            Happening Right Now
           </Text>
 
-          {item.secondary ? (
-            <Text
-              numberOfLines={1}
-              ellipsizeMode="tail"
-              style={[
-                styles.notificationSecondary,
-                {
-                  color: colors.textSecondary,
-                },
-              ]}
-            >
-              {item.secondary} • {item.time}
-            </Text>
-          ) : (
-            <Text
-              numberOfLines={1}
-              ellipsizeMode="tail"
-              style={[
-                styles.notificationTimeOnly,
-                {
-                  color: colors.textSecondary,
-                },
-              ]}
-            >
-              {item.time}
-            </Text>
-          )}
+          <Text
+            style={[
+              styles.description,
+              {
+                color: colors.textSecondary,
+              },
+            ]}
+          >
+            Join live rooms, meet new people, share your
+            {"\n"}
+            thoughts and be part of something real.
+          </Text>
         </View>
-      </TouchableOpacity>
 
-      {item.action && (
-        <TouchableOpacity
-          activeOpacity={0.85}
-          onPress={onActionPress}
-          style={[
-            styles.notificationAction,
+        {/* FIVE ONBOARDING DOTS */}
+        <View style={styles.pagination}>
+          <View
+            style={[
+              styles.activeDot,
+              {
+                backgroundColor: colors.primary,
+              },
+            ]}
+          />
+
+          <View
+            style={[
+              styles.dot,
+              {
+                backgroundColor: colors.border,
+              },
+            ]}
+          />
+
+          <View
+            style={[
+              styles.dot,
+              {
+                backgroundColor: colors.border,
+              },
+            ]}
+          />
+
+          <View
+            style={[
+              styles.dot,
+              {
+                backgroundColor: colors.border,
+              },
+            ]}
+          />
+
+          <View
+            style={[
+              styles.dot,
+              {
+                backgroundColor: colors.border,
+              },
+            ]}
+          />
+        </View>
+
+        {/* GET STARTED */}
+        <Pressable
+          onPress={() => router.push("/(auth)/email")}
+          style={({ pressed }) => [
+            styles.button,
             {
-              backgroundColor:
-                item.action === "Follow back" && isFollowedBack
-                  ? colors.disabledBackground
-                  : colors.primary,
-
-              borderColor:
-                item.action === "Follow back" && isFollowedBack
-                  ? colors.border
-                  : colors.primary,
+              backgroundColor: pressed ? colors.primaryPressed : colors.primary,
+              opacity: pressed ? 0.92 : 1,
             },
           ]}
         >
           <Text
-            numberOfLines={1}
-            ellipsizeMode="tail"
-            style={[
-              styles.notificationActionText,
-              {
-                color:
-                  item.action === "Follow back" && isFollowedBack
-                    ? colors.textPrimary
-                    : "#FFFFFF",
-              },
-            ]}
+            style={{
+              color: "#FFFFFF",
+              fontSize: 16,
+              fontWeight: "800",
+              marginRight: 8,
+            }}
           >
-            {item.action === "Follow back" && isFollowedBack
-              ? "Following"
-              : item.action}
+            Get Started
           </Text>
-        </TouchableOpacity>
-      )}
-    </View>
-  );
-}
 
-/* =========================
-    NOTIFICATION AVATAR
-========================= */
-
-function NotificationAvatar({
-  item,
-  colors,
-  isDark,
-}: {
-  item: NotificationItem;
-  colors: ThemeColors;
-  isDark: boolean;
-}) {
-  if (item.avatarType === "heart") {
-    return (
-      <View
-        style={[
-          styles.notificationAvatar,
-          {
-            backgroundColor: isDark ? colors.disabledBackground : "#FFF1F4",
-            borderColor: colors.border,
-          },
-        ]}
-      >
-        <Ionicons name="heart" size={25} color="#E11D48" />
+          <Ionicons name="arrow-forward" size={19} color="#FFFFFF" />
+        </Pressable>
       </View>
-    );
-  }
-
-  if (item.avatarType === "organization") {
-    return (
-      <View
-        style={[
-          styles.notificationAvatar,
-          styles.organizationAvatar,
-          {
-            backgroundColor: colors.primary,
-          },
-        ]}
-      >
-        <Text numberOfLines={1} style={styles.organizationInitials}>
-          {item.initials}
-        </Text>
-      </View>
-    );
-  }
-
-  return (
-    <View
-      style={[
-        styles.notificationAvatar,
-        {
-          backgroundColor: colors.disabledBackground,
-          borderColor: colors.border,
-        },
-      ]}
-    >
-      <Ionicons name="person" size={25} color={colors.textSecondary} />
-    </View>
+    </SafeAreaView>
   );
 }
-
-/* =========================
-    BOTTOM NAV ITEM
-========================= */
-
-function BottomNavItem({
-  icon,
-  label,
-  active,
-  colors,
-  onPress,
-}: {
-  icon: React.ComponentProps<typeof Ionicons>["name"];
-  label: string;
-  active: boolean;
-  colors: ThemeColors;
-  onPress: () => void;
-}) {
-  return (
-    <TouchableOpacity
-      activeOpacity={0.75}
-      onPress={onPress}
-      style={styles.navItem}
-    >
-      <Ionicons
-        name={icon}
-        size={27}
-        color={active ? colors.primary : colors.textPrimary}
-      />
-
-      <Text
-        numberOfLines={1}
-        style={[
-          styles.navLabel,
-          {
-            color: active ? colors.primary : colors.textPrimary,
-          },
-        ]}
-      >
-        {label}
-      </Text>
-    </TouchableOpacity>
-  );
-}
-
-/* =========================
-    STYLES
-========================= */
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
   },
 
-  flex: {
+  container: {
     flex: 1,
-  },
-
-  scrollContent: {
-    paddingBottom: 30,
-  },
-
-  /* =========================
-      HEADER
-  ========================= */
-
-  header: {
-    paddingTop: 13,
-    paddingBottom: 15,
-  },
-
-  headerTitle: {
-    fontSize: 28,
-    lineHeight: 34,
-    fontWeight: "900",
-    letterSpacing: -0.5,
-  },
-
-  /* =========================
-      TABS
-  ========================= */
-
-  tabsContainer: {
-    height: 59,
-    flexDirection: "row",
-    alignItems: "center",
-    borderBottomWidth: 1,
-  },
-
-  tab: {
-    flex: 1,
-    height: 59,
-    minWidth: 0,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-
-  tabInner: {
-    height: 38,
-    borderRadius: 19,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 8,
-  },
-
-  tabText: {
-    fontSize: 14,
-    lineHeight: 19,
-    fontWeight: "800",
-    includeFontPadding: false,
-  },
-
-  /* =========================
-      NOTIFICATION LIST
-  ========================= */
-
-  notificationList: {
-    width: "100%",
-  },
-
-  notificationRow: {
-    minHeight: 88,
     paddingHorizontal: 18,
-    paddingVertical: 13,
-    borderBottomWidth: 1,
-    flexDirection: "row",
-    alignItems: "center",
+    paddingTop: 5,
+    paddingBottom: 14,
   },
 
-  notificationMain: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-  },
+  /* BRAND */
 
-  notificationAvatar: {
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    borderWidth: 1,
+  brand: {
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    flexShrink: 0,
   },
 
-  organizationAvatar: {
-    borderWidth: 0,
-    borderRadius: 15,
+  brandOne: {
+    fontSize: 46,
+    lineHeight: 50,
+    fontWeight: "900",
+    fontStyle: "italic",
+    letterSpacing: -5,
   },
 
-  organizationInitials: {
-    color: "#FFFFFF",
+  brandGo: {
+    fontSize: 46,
+    lineHeight: 50,
+    fontWeight: "900",
+    letterSpacing: -3,
+    marginLeft: 2,
+  },
+
+  /* SUBTITLE */
+
+  subtitle: {
+    marginTop: 8,
+    textAlign: "center",
     fontSize: 15,
-    lineHeight: 19,
-    fontWeight: "900",
+    lineHeight: 21,
+    fontWeight: "600",
   },
 
-  notificationContent: {
-    flex: 1,
-    minWidth: 0,
-    marginLeft: 12,
+  /* VISUAL */
+
+  visualArea: {
+    width: "100%",
+    marginTop: 8,
+    position: "relative",
   },
 
-  notificationText: {
-    fontSize: 14.5,
-    lineHeight: 20,
-    fontWeight: "500",
-    includeFontPadding: false,
+  personWrapper: {
+    position: "absolute",
+    zIndex: 2,
   },
 
-  notificationName: {
-    fontWeight: "900",
+  image: {
+    width: "100%",
+    height: "100%",
   },
 
-  notificationSecondary: {
-    marginTop: 2,
-    fontSize: 12.5,
-    lineHeight: 18,
-    fontWeight: "500",
-    includeFontPadding: false,
+  centerWrapper: {
+    position: "absolute",
+    left: "50%",
+    top: "50%",
+    marginTop: -50,
+    zIndex: 5,
   },
 
-  notificationTimeOnly: {
-    marginTop: 2,
-    fontSize: 12.5,
-    lineHeight: 17,
-    fontWeight: "500",
-    includeFontPadding: false,
+  centerImage: {
+    width: "100%",
+    height: "100%",
   },
 
-  notificationAction: {
-    minWidth: 94,
-    maxWidth: 105,
-    height: 38,
+  /* BUBBLES */
+
+  bubble: {
+    position: "absolute",
+    minHeight: 47,
     borderRadius: 19,
     borderWidth: 1,
-    paddingHorizontal: 12,
-    alignItems: "center",
-    justifyContent: "center",
-    marginLeft: 8,
-    flexShrink: 0,
-  },
-
-  notificationActionText: {
-    fontSize: 12.5,
-    lineHeight: 17,
-    fontWeight: "800",
-    includeFontPadding: false,
-  },
-
-  /* =========================
-      EMPTY STATE
-  ========================= */
-
-  emptyState: {
-    minHeight: 300,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 30,
-  },
-
-  emptyTitle: {
-    marginTop: 12,
-    fontSize: 17,
-    lineHeight: 22,
-    fontWeight: "800",
-  },
-
-  emptyText: {
-    marginTop: 5,
-    fontSize: 13,
-    lineHeight: 18,
-    fontWeight: "500",
-    textAlign: "center",
-  },
-
-  /* =========================
-      BOTTOM NAV
-  ========================= */
-
-  bottomNav: {
-    minHeight: 78,
-    borderTopWidth: 1,
+    paddingHorizontal: 10,
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-around",
-    paddingHorizontal: 5,
+    zIndex: 10,
+    elevation: 4,
   },
 
-  navItem: {
+  bubbleTextContainer: {
     flex: 1,
-    height: 70,
-    minWidth: 0,
+  },
+
+  topLeftBubble: {
+    width: 164,
+    right: -108,
+    top: 43,
+  },
+
+  topRightBubble: {
+    width: 160,
+    right: -25,
+    bottom: -25,
+  },
+
+  bottomRightBubble: {
+    width: 158,
+    left: -28,
+    bottom: -27,
+  },
+
+  /* BUBBLE CONTENT */
+
+  onlineRing: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 2.5,
     alignItems: "center",
     justifyContent: "center",
+    marginRight: 8,
   },
 
-  navLabel: {
-    marginTop: 4,
+  onlineDot: {
+    width: 9,
+    height: 9,
+    borderRadius: 5,
+  },
+
+  peopleIcon: {
+    width: 25,
+    height: 25,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 7,
+  },
+
+  locationCircle: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 8,
+  },
+
+  bubbleTitle: {
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: "800",
+  },
+
+  bubbleText: {
     fontSize: 10.5,
     lineHeight: 14,
-    fontWeight: "700",
-    includeFontPadding: false,
+    marginTop: 1,
   },
 
-  plusNavSlot: {
-    flex: 1,
-    height: 78,
+  whiteTitle: {
+    color: "#FFFFFF",
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: "800",
+  },
+
+  whiteText: {
+    color: "#E5E7EB",
+    fontSize: 10.5,
+    lineHeight: 14,
+    marginTop: 1,
+  },
+
+  /* COPY */
+
+  copy: {
+    alignItems: "center",
+    paddingHorizontal: 4,
+  },
+
+  heading: {
+    textAlign: "center",
+    fontSize: 27,
+    lineHeight: 32,
+    fontWeight: "900",
+    letterSpacing: -1,
+  },
+
+  description: {
+    textAlign: "center",
+    marginTop: 13,
+    fontSize: 13.5,
+    lineHeight: 20,
+    fontWeight: "500",
+  },
+
+  /* DOTS */
+
+  pagination: {
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    marginTop: 18,
   },
 
-  plusButton: {
-    width: 54,
-    height: 54,
-    borderRadius: 27,
+  activeDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    marginHorizontal: 4,
+  },
+
+  dot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    marginHorizontal: 4,
+  },
+
+  /* BUTTON */
+
+  button: {
+    height: 48,
+    borderRadius: 24,
+    marginTop: 18,
+    paddingHorizontal: 20,
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
   },

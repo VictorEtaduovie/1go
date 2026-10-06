@@ -1,8 +1,11 @@
 import React, { useState } from "react";
+import { Alert } from "react-native";
+
 import {
   KeyboardAvoidingView,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -10,6 +13,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { router } from "expo-router";
@@ -17,6 +21,82 @@ import { router } from "expo-router";
 import { themes } from "@/theme/colors";
 
 const electricAzure = themes.electricAzure;
+
+/*
+ * ============================================================
+ * 1GO AUTHENTICATION — CURRENT DEVELOPMENT STATE
+ * ============================================================
+ *
+ * CURRENT TEMPORARY FLOW:
+ *
+ * Welcome
+ *    ↓
+ * Email
+ *    ↓
+ * Verify Email
+ *    ↓
+ * Temporary code: 123456
+ *    ↓
+ * Name
+ *    ↓
+ * Interests
+ *    ↓
+ * For You
+ *
+ *
+ * REAL EMAIL OTP — PAUSED
+ * -----------------------
+ * Supabase project:
+ *     READY
+ *
+ * Supabase client:
+ *     READY
+ *
+ * signInWithOtp():
+ *     PREPARED
+ *
+ * verifyOtp():
+ *     PREPARED ON VERIFY SCREEN
+ *
+ * Remaining:
+ *     Custom SMTP / editable auth email template
+ *     Change {{ .ConfirmationURL }} → {{ .Token }}
+ *
+ *
+ * REAL GOOGLE SIGN-IN — PAUSED
+ * ----------------------------
+ * Package installed:
+ *     @react-native-google-signin/google-signin
+ *
+ * Expo config plugin:
+ *     ADDED
+ *
+ * Expo prebuild:
+ *     COMPLETED
+ *
+ * Android package:
+ *     com.victoretaduovie.onego
+ *
+ * Google Cloud project:
+ *     CREATED
+ *
+ * Google Web OAuth client:
+ *     CREATED
+ *
+ * Supabase Google provider:
+ *     CONFIGURED
+ *
+ * Remaining:
+ *     JDK 17 / Java environment
+ *     Android SHA-1
+ *     Android OAuth client
+ *     Native development build
+ *     Connect Google ID token to Supabase
+ *
+ * DO NOT DELETE THESE NOTES.
+ * We will resume the real authentication setup later.
+ * ============================================================
+ */
 
 export default function EmailScreen() {
   const colorScheme = useColorScheme();
@@ -26,6 +106,8 @@ export default function EmailScreen() {
     colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
 
   const [email, setEmail] = useState("");
+  const [isSending, setIsSending] = useState(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
   const isSmallScreen = height < 700;
   const isVerySmallScreen = height < 640;
@@ -34,22 +116,137 @@ export default function EmailScreen() {
 
   const headerTopMargin = isVerySmallScreen ? 18 : isSmallScreen ? 26 : 36;
 
-  const contentTopMargin = isVerySmallScreen ? 34 : isSmallScreen ? 46 : 62;
-
-  const verificationMarginTop = isVerySmallScreen
-    ? 38
-    : isSmallScreen
-      ? 52
-      : 72;
+  const contentTopMargin = isVerySmallScreen ? 28 : isSmallScreen ? 38 : 50;
 
   const footerMarginTop = isVerySmallScreen ? 18 : isSmallScreen ? 24 : 32;
 
-  const buttonHeight = isVerySmallScreen ? 54 : isSmallScreen ? 58 : 64;
+  const buttonHeight = isVerySmallScreen ? 54 : isSmallScreen ? 58 : 62;
 
   const trimmedEmail = email.trim();
 
   const isValidEmail =
     trimmedEmail.length > 0 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail);
+
+  /* ============================================================
+     TEMPORARY EMAIL FLOW
+     ============================================================ */
+
+  const handleContinue = async () => {
+    if (!isValidEmail || isSending || isGoogleLoading) return;
+
+    setIsSending(true);
+
+    try {
+      /*
+       * ==========================================================
+       * TEMPORARY DEVELOPMENT EMAIL FLOW
+       * ==========================================================
+       *
+       * Real Supabase Email OTP is temporarily paused.
+       *
+       * The entered email is passed to Verify Email.
+       *
+       * Temporary flow:
+       *
+       * Email
+       *   ↓
+       * Verify Email
+       *   ↓
+       * 123456
+       *   ↓
+       * Name
+       *
+       * ----------------------------------------------------------
+       * REAL SUPABASE OTP — KEEP FOR LATER
+       * ----------------------------------------------------------
+       *
+       * import { supabase } from "@/lib/supabase";
+       *
+       * const { error } = await supabase.auth.signInWithOtp({
+       *   email: trimmedEmail,
+       *   options: {
+       *     shouldCreateUser: true,
+       *   },
+       * });
+       *
+       * if (error) {
+       *   throw error;
+       * }
+       *
+       * Restore this when real Email OTP is configured.
+       * ==========================================================
+       */
+
+      router.push({
+        pathname: "/(auth)/verify-email",
+        params: {
+          email: trimmedEmail,
+        },
+      });
+    } catch (error) {
+      Alert.alert(
+        "Unable to continue",
+        error instanceof Error
+          ? error.message
+          : "We couldn't continue. Please try again.",
+      );
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  /* ============================================================
+     GOOGLE SIGN-IN
+     ============================================================ */
+
+  const handleGoogleSignIn = async () => {
+    if (isGoogleLoading || isSending) return;
+
+    setIsGoogleLoading(true);
+
+    try {
+      /*
+       * ==========================================================
+       * GOOGLE SIGN-IN — PAUSED
+       * ==========================================================
+       *
+       * Package:
+       *     @react-native-google-signin/google-signin
+       *
+       * Already completed:
+       *     Google Cloud project
+       *     Google Web OAuth client
+       *     Supabase Google provider
+       *     Expo config plugin
+       *     Expo prebuild
+       *     Android package
+       *
+       * Remaining:
+       *     JDK 17
+       *     Android SHA-1
+       *     Android OAuth client
+       *     Native development build
+       *     Google ID token → Supabase
+       *
+       * We will resume here later.
+       * ==========================================================
+       */
+
+      Alert.alert(
+        "Google Sign-In",
+        "Google Sign-In will be connected after the native authentication setup is completed.",
+      );
+    } catch (error) {
+      Alert.alert(
+        "Unable to continue",
+        error instanceof Error
+          ? error.message
+          : "Google Sign-In could not be completed. Please try again.",
+      );
+    } finally {
+      setIsGoogleLoading(false);
+    }
+  };
 
   return (
     <SafeAreaView
@@ -63,12 +260,14 @@ export default function EmailScreen() {
     >
       <KeyboardAvoidingView
         style={styles.keyboardContainer}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        keyboardVerticalOffset={Platform.OS === "ios" ? 0 : 12}
       >
         <View style={styles.container}>
-          {/* =========================
+          {/* =====================================================
               TOP BAR
-          ========================= */}
+          ===================================================== */}
+
           <View
             style={[
               styles.topBar,
@@ -92,6 +291,7 @@ export default function EmailScreen() {
             </Pressable>
 
             {/* 1GO LOGO */}
+
             <View style={styles.logo}>
               <Text
                 style={[
@@ -129,220 +329,273 @@ export default function EmailScreen() {
               </View>
             </View>
 
-            {/* BALANCER */}
             <View style={styles.topBarSpacer} />
           </View>
 
-          {/* =========================
-              HEADER
-          ========================= */}
-          <View
-            style={[
-              styles.header,
+          {/* =====================================================
+              SCROLLABLE AUTH CONTENT
+          ===================================================== */}
+
+          <ScrollView
+            style={styles.scrollView}
+            contentContainerStyle={[
+              styles.scrollContent,
               {
-                marginTop: headerTopMargin,
-                paddingHorizontal: horizontalPadding,
+                paddingBottom: 28,
               },
             ]}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode={
+              Platform.OS === "ios" ? "interactive" : "on-drag"
+            }
+            showsVerticalScrollIndicator={false}
+            bounces={false}
           >
-            <Text
-              style={[
-                styles.title,
-                {
-                  color: colors.textPrimary,
-                  fontSize: isVerySmallScreen ? 25 : 28,
-                },
-              ]}
-            >
-              Enter your email
-            </Text>
+            {/* =================================================
+                HEADER
+            ================================================= */}
 
-            <Text
-              style={[
-                styles.subtitle,
-                {
-                  color: colors.textSecondary,
-                },
-              ]}
-            >
-              We'll send a verification code to your email address.
-            </Text>
-          </View>
-
-          {/* =========================
-              MAIN CONTENT
-          ========================= */}
-          <View
-            style={[
-              styles.content,
-              {
-                paddingHorizontal: horizontalPadding,
-                marginTop: contentTopMargin,
-              },
-            ]}
-          >
-            {/* EMAIL INPUT */}
             <View
               style={[
-                styles.inputContainer,
+                styles.header,
                 {
-                  backgroundColor: colors.surface,
-                  borderColor: email ? colors.primary : colors.border,
+                  marginTop: headerTopMargin,
+                  paddingHorizontal: horizontalPadding,
                 },
               ]}
             >
               <Text
                 style={[
-                  styles.inputLabel,
+                  styles.title,
+                  {
+                    color: colors.textPrimary,
+                    fontSize: isVerySmallScreen ? 25 : 28,
+                  },
+                ]}
+              >
+                Sign in to 1Go
+              </Text>
+
+              <Text
+                style={[
+                  styles.subtitle,
                   {
                     color: colors.textSecondary,
                   },
                 ]}
               >
-                Email address
+                Continue with Google or use your email to receive a verification
+                code.
               </Text>
-
-              <TextInput
-                value={email}
-                onChangeText={setEmail}
-                placeholder="you@example.com"
-                placeholderTextColor={colors.disabledText}
-                keyboardType="email-address"
-                autoCapitalize="none"
-                autoCorrect={false}
-                autoComplete="email"
-                textContentType="emailAddress"
-                returnKeyType="done"
-                style={[
-                  styles.input,
-                  {
-                    color: colors.textPrimary,
-                  },
-                ]}
-              />
             </View>
 
-            {/* CONTINUE BUTTON */}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Continue"
-              disabled={!isValidEmail}
-              onPress={() => {
-                if (!isValidEmail) return;
+            {/* =================================================
+                MAIN CONTENT
+            ================================================= */}
 
-                router.push({
-                  pathname: "/(auth)/verify-email",
-                  params: {
-                    email: trimmedEmail,
-                  },
-                });
-              }}
-              style={({ pressed }) => [
-                styles.continueButton,
-                {
-                  height: buttonHeight,
-                  backgroundColor: isValidEmail
-                    ? pressed
-                      ? colors.primaryPressed
-                      : colors.primary
-                    : colors.disabledBackground,
-                  opacity: pressed && isValidEmail ? 0.94 : 1,
-                },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.continueButtonText,
-                  {
-                    color: isValidEmail ? "#FFFFFF" : colors.disabledText,
-                  },
-                ]}
-              >
-                Continue
-              </Text>
-            </Pressable>
-
-            {/* BACK TO SIGN-IN OPTIONS */}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Back to sign-in options"
-              hitSlop={8}
-              onPress={() => router.back()}
-              style={styles.optionsButton}
-            >
-              <Text
-                style={[
-                  styles.optionsText,
-                  {
-                    color: colors.primary,
-                  },
-                ]}
-              >
-                Back to sign-in options
-              </Text>
-            </Pressable>
-
-            {/* VERIFICATION CARD */}
             <View
               style={[
-                styles.verificationCard,
+                styles.content,
                 {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.border,
-                  marginTop: verificationMarginTop,
+                  paddingHorizontal: horizontalPadding,
+                  marginTop: contentTopMargin,
                 },
               ]}
             >
-              <Text
-                style={[
-                  styles.verificationTitle,
+              {/* =================================================
+                  GOOGLE BUTTON
+              ================================================= */}
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Continue with Google"
+                disabled={isGoogleLoading || isSending}
+                onPress={handleGoogleSignIn}
+                style={({ pressed }) => [
+                  styles.googleButton,
                   {
-                    color: colors.textPrimary,
+                    height: buttonHeight,
+                    backgroundColor: colors.surface,
+                    borderColor: colors.border,
+                    opacity: pressed ? 0.9 : 1,
                   },
                 ]}
               >
-                Verification
-              </Text>
+                <Ionicons
+                  name="logo-google"
+                  size={20}
+                  color="#4285F4"
+                  style={styles.googleIcon}
+                />
+
+                <Text
+                  style={[
+                    styles.googleButtonText,
+                    {
+                      color: colors.textPrimary,
+                    },
+                  ]}
+                >
+                  {isGoogleLoading ? "Connecting..." : "Continue with Google"}
+                </Text>
+              </Pressable>
+
+              {/* =================================================
+                  DIVIDER
+              ================================================= */}
+
+              <View style={styles.dividerRow}>
+                <View
+                  style={[
+                    styles.divider,
+                    {
+                      backgroundColor: colors.border,
+                    },
+                  ]}
+                />
+
+                <Text
+                  style={[
+                    styles.dividerText,
+                    {
+                      color: colors.textSecondary,
+                    },
+                  ]}
+                >
+                  OR
+                </Text>
+
+                <View
+                  style={[
+                    styles.divider,
+                    {
+                      backgroundColor: colors.border,
+                    },
+                  ]}
+                />
+              </View>
+
+              {/* =================================================
+                  EMAIL INPUT
+              ================================================= */}
+
+              <View
+                style={[
+                  styles.inputContainer,
+                  {
+                    backgroundColor: colors.surface,
+                    borderColor: email ? colors.primary : colors.border,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.inputLabel,
+                    {
+                      color: colors.textSecondary,
+                    },
+                  ]}
+                >
+                  Email address
+                </Text>
+
+                <TextInput
+                  value={email}
+                  onChangeText={setEmail}
+                  placeholder="you@example.com"
+                  placeholderTextColor={colors.disabledText}
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoComplete="email"
+                  textContentType="emailAddress"
+                  returnKeyType="done"
+                  style={[
+                    styles.input,
+                    {
+                      color: colors.textPrimary,
+                    },
+                  ]}
+                />
+              </View>
+
+              {/* =================================================
+                  EMAIL CONTINUE BUTTON
+              ================================================= */}
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Continue with email"
+                disabled={!isValidEmail || isSending || isGoogleLoading}
+                onPress={handleContinue}
+                style={({ pressed }) => [
+                  styles.continueButton,
+                  {
+                    height: buttonHeight,
+                    backgroundColor: isValidEmail
+                      ? pressed
+                        ? colors.primaryPressed
+                        : colors.primary
+                      : colors.disabledBackground,
+                    opacity: pressed && isValidEmail ? 0.94 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.continueButtonText,
+                    {
+                      color: isValidEmail ? "#FFFFFF" : colors.disabledText,
+                    },
+                  ]}
+                >
+                  {isSending ? "Continuing..." : "Continue with Email"}
+                </Text>
+              </Pressable>
+
+              {/* =================================================
+                  SECURITY NOTE
+              ================================================= */}
 
               <Text
                 style={[
-                  styles.verificationText,
+                  styles.securityText,
                   {
                     color: colors.textSecondary,
                   },
                 ]}
               >
-                A 6-digit code will be sent to the email above.
+                We'll use your email to help secure your 1Go account.
               </Text>
             </View>
-          </View>
 
-          {/* =========================
-              FOOTER
-          ========================= */}
-          <View
-            style={[
-              styles.footer,
-              {
-                marginTop: "auto",
-                paddingHorizontal: horizontalPadding,
-                paddingBottom: footerMarginTop,
-              },
-            ]}
-          >
-            <Text
+            {/* =================================================
+                FOOTER
+            ================================================= */}
+
+            <View
               style={[
-                styles.tagline,
+                styles.footer,
                 {
-                  color: colors.textSecondary,
+                  paddingHorizontal: horizontalPadding,
+                  paddingTop: footerMarginTop,
                 },
               ]}
             >
-              <Text style={{ color: colors.textPrimary }}>1Go</Text>
-              {"  •  "}
-              Real People. Live Conversations. New Connections.
-            </Text>
-          </View>
+              <Text
+                style={[
+                  styles.tagline,
+                  {
+                    color: colors.textSecondary,
+                  },
+                ]}
+              >
+                <Text style={{ color: colors.textPrimary }}>1Go</Text>
+                {"  •  "}
+                Real People. Live Conversations. New Connections.
+              </Text>
+            </View>
+          </ScrollView>
         </View>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -361,12 +614,19 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     paddingTop: 6,
-    paddingBottom: 6,
   },
 
-  /* =========================
+  scrollView: {
+    flex: 1,
+  },
+
+  scrollContent: {
+    flexGrow: 1,
+  },
+
+  /* ============================================================
       TOP BAR
-  ========================= */
+  ============================================================ */
 
   topBar: {
     flexDirection: "row",
@@ -387,9 +647,9 @@ const styles = StyleSheet.create({
     height: 42,
   },
 
-  /* =========================
+  /* ============================================================
       LOGO
-  ========================= */
+  ============================================================ */
 
   logo: {
     flexDirection: "row",
@@ -425,9 +685,9 @@ const styles = StyleSheet.create({
     borderRadius: 2,
   },
 
-  /* =========================
+  /* ============================================================
       HEADER
-  ========================= */
+  ============================================================ */
 
   header: {
     alignItems: "flex-start",
@@ -446,17 +706,61 @@ const styles = StyleSheet.create({
     fontWeight: "500",
   },
 
-  /* =========================
+  /* ============================================================
       CONTENT
-  ========================= */
+  ============================================================ */
 
   content: {
     width: "100%",
   },
 
-  /* =========================
+  /* ============================================================
+      GOOGLE BUTTON
+  ============================================================ */
+
+  googleButton: {
+    borderRadius: 17,
+    borderWidth: 1.5,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 18,
+  },
+
+  googleIcon: {
+    marginRight: 10,
+  },
+
+  googleButtonText: {
+    fontSize: 15.5,
+    fontWeight: "800",
+  },
+
+  /* ============================================================
+      DIVIDER
+  ============================================================ */
+
+  dividerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginVertical: 20,
+  },
+
+  divider: {
+    flex: 1,
+    height: 1,
+  },
+
+  dividerText: {
+    marginHorizontal: 12,
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.8,
+  },
+
+  /* ============================================================
       EMAIL INPUT
-  ========================= */
+  ============================================================ */
 
   inputContainer: {
     minHeight: 70,
@@ -481,9 +785,9 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
 
-  /* =========================
-      CONTINUE BUTTON
-  ========================= */
+  /* ============================================================
+      EMAIL BUTTON
+  ============================================================ */
 
   continueButton: {
     marginTop: 16,
@@ -497,50 +801,21 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
 
-  /* =========================
-      OPTIONS
-  ========================= */
+  /* ============================================================
+      SECURITY TEXT
+  ============================================================ */
 
-  optionsButton: {
-    alignSelf: "center",
-    marginTop: 18,
-    paddingVertical: 5,
-  },
-
-  optionsText: {
-    fontSize: 13.5,
-    lineHeight: 20,
-    fontWeight: "600",
-  },
-
-  /* =========================
-      VERIFICATION CARD
-  ========================= */
-
-  verificationCard: {
-    minHeight: 96,
-    borderRadius: 19,
-    borderWidth: 1.5,
-    paddingHorizontal: 19,
-    paddingVertical: 17,
-  },
-
-  verificationTitle: {
-    fontSize: 14.5,
-    lineHeight: 20,
-    fontWeight: "800",
-  },
-
-  verificationText: {
-    marginTop: 7,
-    fontSize: 12,
+  securityText: {
+    marginTop: 12,
+    textAlign: "center",
+    fontSize: 11.5,
     lineHeight: 17,
     fontWeight: "500",
   },
 
-  /* =========================
+  /* ============================================================
       FOOTER
-  ========================= */
+  ============================================================ */
 
   footer: {
     alignItems: "center",

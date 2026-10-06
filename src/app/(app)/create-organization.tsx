@@ -1,117 +1,225 @@
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import {
-  Keyboard,
+  ActivityIndicator,
+  Alert,
+  Image,
   KeyboardAvoidingView,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
-  TouchableOpacity,
   useColorScheme,
   useWindowDimensions,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
+import * as ImagePicker from "expo-image-picker";
+import { File } from "expo-file-system";
 import { router } from "expo-router";
-import { themes } from "@/theme/colors";
+
+import { supabase } from "@/lib/supabase";
+import { themes, type ThemeColors } from "@/theme/colors";
+
+const electricAzure = themes.electricAzure;
+const STORAGE_BUCKET = "profile-media";
+
+function extensionForMime(mimeType: string) {
+  const normalized = mimeType.toLowerCase();
+  if (normalized.includes("png")) return "png";
+  if (normalized.includes("webp")) return "webp";
+  if (normalized.includes("heic")) return "heic";
+  return "jpg";
+}
+
+function slugify(value: string) {
+  return value
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 30);
+}
 
 export default function CreateOrganizationScreen() {
   const colorScheme = useColorScheme();
-  const { width, height } = useWindowDimensions();
-
-  const electricAzure = themes.electricAzure;
-
-  const colors =
+  const { width } = useWindowDimensions();
+  const colors: ThemeColors =
     colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
-
-  const isSmallScreen = height < 700;
-  const isVerySmallScreen = height < 640;
 
   const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
 
-  const [organizationName, setOrganizationName] = useState("");
-  const [category, setCategory] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [username, setUsername] = useState("");
   const [description, setDescription] = useState("");
+  const [city, setCity] = useState("");
   const [website, setWebsite] = useState("");
-  const [showCategoryMenu, setShowCategoryMenu] = useState(false);
+  const [logoUri, setLogoUri] = useState<string | null>(null);
+  const [logoMimeType, setLogoMimeType] = useState("image/jpeg");
+  const [saving, setSaving] = useState(false);
 
-  const categories = useMemo(
-    () => [
-      "Technology",
-      "Business",
-      "Education",
-      "Entertainment",
-      "Media",
-      "Music",
-      "Sports",
-      "Health & Wellness",
-      "Nonprofit",
-      "Community",
-      "Other",
-    ],
-    [],
-  );
+  const pickLogo = async () => {
+    try {
+      const permission =
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
 
-  const canCreate = organizationName.trim().length > 0 && category !== null;
+      if (!permission.granted) {
+        Alert.alert(
+          "Photos permission",
+          "Allow photo access to choose an organization logo.",
+        );
+        return;
+      }
 
-  /* =========================
-      ACTIONS
-  ========================= */
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.9,
+      });
 
-  const handleBack = () => {
-    router.back();
+      if (result.canceled || !result.assets?.[0]) return;
+
+      const asset = result.assets[0];
+      setLogoUri(asset.uri);
+      setLogoMimeType(asset.mimeType || "image/jpeg");
+    } catch (error) {
+      console.error("[1Go Create Organization] Logo picker failed:", error);
+      Alert.alert("Logo unavailable", "We couldn't select that image.");
+    }
   };
 
-  const handleNext = () => {
-    if (!canCreate) return;
-
-    Keyboard.dismiss();
-
-    // Connect this to the next organization setup step
-    // when that route is created.
+  const handleNameChange = (value: string) => {
+    setName(value);
+    if (!username.trim()) {
+      setUsername(slugify(value));
+    }
   };
 
-  const handleCreate = () => {
-    if (!canCreate) return;
+  const uploadLogo = async (userId: string) => {
+    if (!logoUri) return null;
 
-    Keyboard.dismiss();
+    const file = new File(logoUri);
+    const size = file.size;
+    const arrayBuffer = await file.arrayBuffer();
 
-    // Connect this to your actual organization creation logic.
-    router.back();
+    if (!size || !arrayBuffer.byteLength) {
+      throw new Error("The selected organization logo could not be read.");
+    }
+
+    const extension = extensionForMime(logoMimeType);
+    const path = `organizations/${userId}/${Date.now()}-logo.${extension}`;
+
+    const { error } = await supabase.storage
+      .from(STORAGE_BUCKET)
+      .upload(path, arrayBuffer, {
+        contentType: logoMimeType,
+        cacheControl: "3600",
+        upsert: false,
+      });
+
+    if (error) throw error;
+
+    return path;
   };
 
-  const handleLogoPress = () => {
-    // Connect this to your image picker/storage flow.
-  };
+  const createOrganization = async () => {
+    if (saving) return;
 
-  const handleCategoryPress = () => {
-    setShowCategoryMenu((current) => !current);
-  };
+    const trimmedName = name.trim();
+    const trimmedUsername = slugify(username);
+    const trimmedDescription = description.trim();
+    const trimmedCity = city.trim();
+    const trimmedWebsite = website.trim();
 
-  const handleCategorySelect = (value: string) => {
-    setCategory(value);
-    setShowCategoryMenu(false);
+    if (!trimmedName) {
+      Alert.alert(
+        "Organization name required",
+        "Enter your organization name.",
+      );
+      return;
+    }
+
+    if (!trimmedUsername) {
+      Alert.alert(
+        "Organization username required",
+        "Enter a short username for your organization.",
+      );
+      return;
+    }
+
+    setSaving(true);
+    let logoPath: string | null = null;
+
+    try {
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError) throw userError;
+      if (!user) {
+        throw new Error("You must be signed in to create an organization.");
+      }
+
+      logoPath = await uploadLogo(user.id);
+
+      const { data: organizationId, error } = await supabase.rpc(
+        "create_organization_with_owner",
+        {
+          p_name: trimmedName,
+          p_username: trimmedUsername,
+          p_description: trimmedDescription || null,
+          p_logo_url: logoPath,
+          p_city: trimmedCity || null,
+          p_website_url: trimmedWebsite || null,
+        },
+      );
+
+      if (error) throw error;
+
+      if (typeof organizationId !== "string") {
+        throw new Error(
+          "The organization was created but no organization ID was returned.",
+        );
+      }
+
+      Alert.alert("Organization created", "Your organization is ready.", [
+        {
+          text: "Done",
+          onPress: () =>
+            router.replace({
+              pathname: "/(app)/(tabs)/profile",
+              params: { tab: "Organizations" },
+            } as never),
+        },
+      ]);
+    } catch (error: any) {
+      if (logoPath) {
+        await supabase.storage.from(STORAGE_BUCKET).remove([logoPath]);
+      }
+
+      Alert.alert(
+        "Could not create organization",
+        error?.message ||
+          "Something went wrong while creating the organization.",
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
     <SafeAreaView
       edges={["top", "bottom"]}
-      style={[
-        styles.safeArea,
-        {
-          backgroundColor: colors.background,
-        },
-      ]}
+      style={[styles.safeArea, { backgroundColor: colors.background }]}
     >
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
-        {/* =========================
-            HEADER
-        ========================= */}
         <View
           style={[
             styles.header,
@@ -121,138 +229,70 @@ export default function CreateOrganizationScreen() {
             },
           ]}
         >
-          <TouchableOpacity
-            activeOpacity={0.7}
-            onPress={handleBack}
-            style={styles.headerButton}
-            hitSlop={10}
-          >
+          <Pressable onPress={() => router.back()} style={styles.headerButton}>
             <Ionicons
               name="chevron-back"
               size={28}
               color={colors.textPrimary}
             />
-          </TouchableOpacity>
+          </Pressable>
 
-          <Text
-            style={[
-              styles.headerTitle,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
+          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
             Create Organization
           </Text>
 
-          <TouchableOpacity
-            activeOpacity={canCreate ? 0.8 : 1}
-            disabled={!canCreate}
-            onPress={handleNext}
-            style={styles.nextButton}
-          >
-            <Text
-              style={[
-                styles.nextButtonText,
-                {
-                  color: canCreate ? colors.primary : colors.disabledText,
-                },
-              ]}
-            >
-              Next
-            </Text>
-          </TouchableOpacity>
+          <View style={styles.headerSpacer} />
         </View>
 
         <ScrollView
           style={styles.flex}
           contentContainerStyle={[
-            styles.scrollContent,
-            {
-              paddingHorizontal: horizontalPadding,
-              paddingBottom: 30,
-            },
+            styles.content,
+            { paddingHorizontal: horizontalPadding },
           ]}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* =========================
-              ORGANIZATION LOGO
-          ========================= */}
           <View style={styles.section}>
-            <Text
-              style={[
-                styles.label,
-                {
-                  color: colors.textPrimary,
-                },
-              ]}
-            >
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
               Organization logo
             </Text>
 
-            <View style={styles.logoRow}>
-              <TouchableOpacity
-                activeOpacity={0.8}
-                onPress={handleLogoPress}
-                style={[
-                  styles.logoButton,
-                  {
-                    backgroundColor:
-                      colorScheme === "dark"
-                        ? colors.surface
-                        : colors.disabledBackground,
-                    borderColor: colors.primary,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name="image-outline"
-                  size={30}
-                  color={colors.textSecondary}
-                />
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                activeOpacity={0.7}
-                onPress={handleLogoPress}
-                style={styles.addLogoButton}
-              >
-                <Text
-                  style={[
-                    styles.addLogoText,
-                    {
-                      color: colors.textPrimary,
-                    },
-                  ]}
-                >
-                  Add logo
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-
-          {/* =========================
-              ORGANIZATION NAME
-          ========================= */}
-          <View style={styles.section}>
-            <Text
+            <Pressable
+              onPress={pickLogo}
               style={[
-                styles.label,
+                styles.logoButton,
                 {
-                  color: colors.textPrimary,
+                  backgroundColor: colors.disabledBackground,
+                  borderColor: colors.primary,
                 },
               ]}
             >
+              {logoUri ? (
+                <Image source={{ uri: logoUri }} style={styles.logoImage} />
+              ) : (
+                <Ionicons
+                  name="business-outline"
+                  size={35}
+                  color={colors.textSecondary}
+                />
+              )}
+            </Pressable>
+
+            <Text style={[styles.helperText, { color: colors.textSecondary }]}>
+              Tap to choose a square logo.
+            </Text>
+          </View>
+
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
               Organization name
             </Text>
-
             <TextInput
-              value={organizationName}
-              onChangeText={setOrganizationName}
+              value={name}
+              onChangeText={handleNameChange}
               placeholder="e.g. SmartTech"
               placeholderTextColor={colors.textSecondary}
-              returnKeyType="done"
               style={[
                 styles.input,
                 {
@@ -264,127 +304,35 @@ export default function CreateOrganizationScreen() {
             />
           </View>
 
-          {/* =========================
-              CATEGORY
-          ========================= */}
-          <View style={[styles.categorySection, styles.section]}>
-            <Text
-              style={[
-                styles.label,
-                {
-                  color: colors.textPrimary,
-                },
-              ]}
-            >
-              Category
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
+              Organization username
             </Text>
-
-            <TouchableOpacity
-              activeOpacity={0.8}
-              onPress={handleCategoryPress}
+            <TextInput
+              value={username}
+              onChangeText={setUsername}
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="e.g. smarttech"
+              placeholderTextColor={colors.textSecondary}
               style={[
-                styles.categorySelector,
+                styles.input,
                 {
                   backgroundColor: colors.surface,
-                  borderColor: colors.border,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.categoryText,
-                  {
-                    color: category ? colors.textPrimary : colors.textSecondary,
-                  },
-                ]}
-              >
-                {category || "Select category"}
-              </Text>
-
-              <Ionicons
-                name={showCategoryMenu ? "chevron-up" : "chevron-down"}
-                size={20}
-                color={colors.textSecondary}
-              />
-            </TouchableOpacity>
-
-            {/* =========================
-                FLOATING CATEGORY MENU
-            ========================= */}
-            {showCategoryMenu && (
-              <View
-                style={[
-                  styles.categoryMenu,
-                  {
-                    backgroundColor: colors.surface,
-                    borderColor: colors.border,
-                  },
-                ]}
-              >
-                <ScrollView
-                  nestedScrollEnabled
-                  showsVerticalScrollIndicator={false}
-                  style={styles.categoryMenuScroll}
-                >
-                  {categories.map((item, index) => {
-                    const selected = category === item;
-
-                    return (
-                      <TouchableOpacity
-                        key={item}
-                        activeOpacity={0.75}
-                        onPress={() => handleCategorySelect(item)}
-                        style={[
-                          styles.categoryOption,
-                          {
-                            borderBottomColor: colors.divider,
-                            borderBottomWidth:
-                              index === categories.length - 1 ? 0 : 1,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.categoryOptionText,
-                            {
-                              color: colors.textPrimary,
-                            },
-                          ]}
-                        >
-                          {item}
-                        </Text>
-
-                        {selected && (
-                          <Ionicons
-                            name="checkmark"
-                            size={21}
-                            color={colors.primary}
-                          />
-                        )}
-                      </TouchableOpacity>
-                    );
-                  })}
-                </ScrollView>
-              </View>
-            )}
-          </View>
-
-          {/* =========================
-              DESCRIPTION
-          ========================= */}
-          <View style={styles.section}>
-            <Text
-              style={[
-                styles.label,
-                {
+                  borderColor: colors.inputBorder,
                   color: colors.textPrimary,
                 },
               ]}
-            >
+            />
+            <Text style={[styles.helperText, { color: colors.textSecondary }]}>
+              Stored in the organization username field.
+            </Text>
+          </View>
+
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
               Description
             </Text>
-
             <TextInput
               value={description}
               onChangeText={setDescription}
@@ -403,30 +351,44 @@ export default function CreateOrganizationScreen() {
             />
           </View>
 
-          {/* =========================
-              WEBSITE
-          ========================= */}
           <View style={styles.section}>
-            <Text
-              style={[
-                styles.label,
-                {
-                  color: colors.textPrimary,
-                },
-              ]}
-            >
-              Website (optional)
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
+              Website
             </Text>
 
             <TextInput
               value={website}
               onChangeText={setWebsite}
-              placeholder="http://"
-              placeholderTextColor={colors.textSecondary}
               autoCapitalize="none"
               autoCorrect={false}
               keyboardType="url"
-              returnKeyType="done"
+              placeholder="https://example.com"
+              placeholderTextColor={colors.textSecondary}
+              style={[
+                styles.input,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.inputBorder,
+                  color: colors.textPrimary,
+                },
+              ]}
+            />
+
+            <Text style={[styles.helperText, { color: colors.textSecondary }]}>
+              Enter the organization's website. It will be saved as a clickable
+              external link.
+            </Text>
+          </View>
+
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
+              City
+            </Text>
+            <TextInput
+              value={city}
+              onChangeText={setCity}
+              placeholder="e.g. Warri"
+              placeholderTextColor={colors.textSecondary}
               style={[
                 styles.input,
                 {
@@ -438,41 +400,19 @@ export default function CreateOrganizationScreen() {
             />
           </View>
 
-          {/* =========================
-              CREATE
-          ========================= */}
-          <TouchableOpacity
-            activeOpacity={canCreate ? 0.85 : 1}
-            disabled={!canCreate}
-            onPress={handleCreate}
-            style={[
-              styles.createButton,
-              {
-                backgroundColor: canCreate
-                  ? colors.primary
-                  : colors.disabledBackground,
-              },
-            ]}
+          <Pressable
+            disabled={saving}
+            onPress={createOrganization}
+            style={[styles.createButton, { backgroundColor: colors.primary }]}
           >
-            <Text
-              style={[
-                styles.createButtonText,
-                {
-                  color: canCreate ? "#FFFFFF" : colors.disabledText,
-                },
-              ]}
-            >
-              Create
-            </Text>
-          </TouchableOpacity>
+            {saving ? (
+              <ActivityIndicator color="#FFFFFF" />
+            ) : (
+              <Text style={styles.createButtonText}>Create Organization</Text>
+            )}
+          </Pressable>
 
-          {isSmallScreen && (
-            <View
-              style={{
-                height: isVerySmallScreen ? 12 : 24,
-              }}
-            />
-          )}
+          <View style={{ height: 30 }} />
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -480,212 +420,66 @@ export default function CreateOrganizationScreen() {
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-  },
-
-  flex: {
-    flex: 1,
-  },
-
-  /* =========================
-      HEADER
-  ========================= */
-
+  safeArea: { flex: 1 },
+  flex: { flex: 1 },
   header: {
     minHeight: 64,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-
   headerButton: {
     width: 42,
     height: 42,
     alignItems: "flex-start",
     justifyContent: "center",
   },
-
   headerTitle: {
     flex: 1,
     textAlign: "center",
     fontSize: 18,
-    lineHeight: 23,
     fontWeight: "900",
   },
-
-  nextButton: {
-    minWidth: 55,
-    height: 42,
-    alignItems: "flex-end",
-    justifyContent: "center",
-  },
-
-  nextButtonText: {
-    fontSize: 15.5,
-    lineHeight: 21,
-    fontWeight: "800",
-  },
-
-  /* =========================
-      CONTENT
-  ========================= */
-
-  scrollContent: {
-    flexGrow: 1,
-    paddingTop: 12,
-  },
-
-  section: {
-    marginBottom: 22,
-  },
-
-  label: {
-    fontSize: 15.5,
-    lineHeight: 21,
-    fontWeight: "800",
-    marginBottom: 10,
-  },
-
-  /* =========================
-      LOGO
-  ========================= */
-
-  logoRow: {
-    flexDirection: "row",
-    alignItems: "center",
-  },
-
-  logoButton: {
-    width: 108,
-    height: 108,
-    borderRadius: 30,
-    borderWidth: 1.5,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-
-  addLogoButton: {
-    marginLeft: 18,
-    minHeight: 48,
-    justifyContent: "center",
-  },
-
-  addLogoText: {
-    fontSize: 15.5,
-    lineHeight: 21,
-    fontWeight: "700",
-  },
-
-  /* =========================
-      INPUTS
-  ========================= */
-
+  headerSpacer: { width: 42 },
+  content: { paddingTop: 14, paddingBottom: 30 },
+  section: { marginBottom: 22 },
+  label: { fontSize: 15.5, fontWeight: "800", marginBottom: 10 },
   input: {
     minHeight: 58,
     borderRadius: 15,
     borderWidth: 1.5,
     paddingHorizontal: 15,
     fontSize: 15,
-    lineHeight: 20,
-    fontWeight: "500",
   },
-
   descriptionInput: {
-    minHeight: 118,
+    minHeight: 120,
     borderRadius: 15,
     borderWidth: 1.5,
     paddingHorizontal: 15,
     paddingTop: 14,
-    paddingBottom: 14,
     fontSize: 15,
     lineHeight: 21,
-    fontWeight: "500",
   },
-
-  /* =========================
-      CATEGORY
-  ========================= */
-
-  categorySection: {
-    position: "relative",
-    zIndex: 20,
-    elevation: 20,
-  },
-
-  categorySelector: {
-    minHeight: 58,
-    borderRadius: 15,
+  logoButton: {
+    width: 112,
+    height: 112,
+    borderRadius: 30,
     borderWidth: 1.5,
-    paddingHorizontal: 15,
-    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-  },
-
-  categoryText: {
-    flex: 1,
-    fontSize: 15,
-    lineHeight: 20,
-    fontWeight: "500",
-    paddingRight: 10,
-  },
-
-  categoryMenu: {
-    position: "absolute",
-    left: 0,
-    right: 0,
-    top: 88,
-    maxHeight: 285,
-    borderRadius: 15,
-    borderWidth: 1,
+    justifyContent: "center",
     overflow: "hidden",
-    zIndex: 30,
-    elevation: 30,
-
-    shadowOffset: {
-      width: 0,
-      height: 6,
-    },
-
-    shadowOpacity: 0.14,
-    shadowRadius: 14,
   },
-
-  categoryMenuScroll: {
-    maxHeight: 283,
-  },
-
-  categoryOption: {
-    minHeight: 50,
-    paddingHorizontal: 15,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-  },
-
-  categoryOptionText: {
-    fontSize: 14,
-    lineHeight: 19,
-    fontWeight: "600",
-  },
-
-  /* =========================
-      CREATE
-  ========================= */
-
+  logoImage: { width: "100%", height: "100%" },
+  helperText: { marginTop: 7, fontSize: 12.5, lineHeight: 18 },
   createButton: {
-    width: "100%",
     minHeight: 58,
     borderRadius: 29,
     alignItems: "center",
     justifyContent: "center",
-    marginTop: 2,
   },
-
   createButtonText: {
+    color: "#FFFFFF",
     fontSize: 16,
-    lineHeight: 21,
     fontWeight: "900",
   },
 });

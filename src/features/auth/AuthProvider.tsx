@@ -8,113 +8,327 @@ import {
   type PropsWithChildren,
 } from "react";
 
-import * as SecureStore from "expo-secure-store";
+import type { Session } from "@supabase/supabase-js";
 
-import { MOCK_MODE, MOCK_START_STATE } from "@/config/mock";
+import { supabase } from "@/lib/supabase";
+
+/*
+ * ============================================================
+ * 1GO AUTHENTICATION / ONBOARDING
+ * ============================================================
+ *
+ * REAL DATA ARCHITECTURE
+ *
+ * Supabase Auth
+ *      ↓
+ * authenticated user.id
+ *      ↓
+ * public.profiles.id
+ *      ↓
+ * profiles.onboarding_step
+ *
+ * ONBOARDING FLOW
+ *
+ *   "identity"
+ *        ↓
+ *   "interests"
+ *        ↓
+ *   "people"
+ *        ↓
+ *   "rooms"
+ *        ↓
+ *   "complete"
+ *
+ *
+ * CURRENT DEVELOPMENT AUTHENTICATION
+ *
+ * We are temporarily using:
+ *
+ *   Email entered
+ *        ↓
+ *   123456
+ *        ↓
+ *   supabase.auth.signInAnonymously()
+ *
+ * This creates a REAL Supabase authenticated session.
+ *
+ * Later:
+ *
+ *   Email OTP
+ *        ↓
+ *   link/convert the existing identity
+ *
+ * OR
+ *
+ *   Google
+ *        ↓
+ *   link Google identity
+ *
+ * The user's application records remain attached to
+ * the same Supabase user ID.
+ *
+ * IMPORTANT:
+ *
+ * Anonymous authentication is currently a development
+ * authentication mechanism. Before production launch,
+ * the real Email OTP / Google identity flow must replace
+ * the temporary development sign-in.
+ * ============================================================
+ */
+
+export type OnboardingStep =
+  | "identity"
+  | "interests"
+  | "people"
+  | "rooms"
+  | "complete";
 
 export type AuthStatus = "signed_out" | "onboarding" | "authenticated";
 
 export interface AuthSession {
   accessToken: string;
   userId: string;
+  email: string | null;
+  onboardingStep: OnboardingStep;
   onboardingComplete: boolean;
+  isAnonymous: boolean;
 }
 
 interface AuthContextValue {
   status: AuthStatus;
+
+  /**
+   * True once the initial Supabase session
+   * has been restored.
+   */
   isReady: boolean;
+
+  /**
+   * True only when authentication exists AND
+   * onboarding has been completed.
+   */
   isAuthenticated: boolean;
+
+  /**
+   * Whether a Supabase session currently exists,
+   * including an onboarding/anonymous session.
+   */
+  hasSession: boolean;
+
   session: AuthSession | null;
-  setSession: (session: AuthSession) => Promise<void>;
+
+  /**
+   * Temporary development authentication.
+   *
+   * Creates a real Supabase anonymous session when
+   * one does not already exist.
+   */
+  startDevelopmentSession: (email?: string) => Promise<AuthSession>;
+
+  /**
+   * Refreshes the current authentication/profile state.
+   */
+  refreshSession: () => Promise<void>;
+
+  /**
+   * Changes the onboarding step in the real profiles table.
+   */
+  setOnboardingStep: (step: OnboardingStep) => Promise<void>;
+
+  /**
+   * Marks onboarding as complete.
+   */
   completeOnboarding: () => Promise<void>;
+
+  /**
+   * Signs out of Supabase and clears the current state.
+   */
   signOut: () => Promise<void>;
 }
 
-const SESSION_KEY = "1go.auth.session";
-
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
-function createMockSession(onboardingComplete: boolean): AuthSession {
+/*
+ * ============================================================
+ * NORMALIZE ONBOARDING STEP
+ * ============================================================
+ *
+ * The database is the source of truth.
+ *
+ * If an unexpected value is ever returned, we safely
+ * fall back to the first onboarding step.
+ */
+
+function normalizeOnboardingStep(value: unknown): OnboardingStep {
+  if (value === "complete") {
+    return "complete";
+  }
+
+  if (value === "rooms") {
+    return "rooms";
+  }
+
+  if (value === "people") {
+    return "people";
+  }
+
+  if (value === "interests") {
+    return "interests";
+  }
+
+  return "identity";
+}
+
+/*
+ * ============================================================
+ * BUILD APPLICATION SESSION
+ * ============================================================
+ */
+
+function createAppSession(
+  supabaseSession: Session,
+  onboardingStep: OnboardingStep,
+): AuthSession {
   return {
-    accessToken: "mock-access-token",
-    userId: "mock-user-001",
-    onboardingComplete,
+    accessToken: supabaseSession.access_token,
+
+    userId: supabaseSession.user.id,
+
+    email: supabaseSession.user.email ?? null,
+
+    onboardingStep,
+
+    onboardingComplete: onboardingStep === "complete",
+
+    isAnonymous: supabaseSession.user.is_anonymous === true,
   };
 }
 
+/*
+ * ============================================================
+ * PROVIDER
+ * ============================================================
+ */
+
 export function AuthProvider({ children }: PropsWithChildren) {
   const [isReady, setIsReady] = useState(false);
+
   const [session, setSessionState] = useState<AuthSession | null>(null);
+
+  /*
+   * ==========================================================
+   * LOAD APPLICATION SESSION
+   * ==========================================================
+   *
+   * Reads onboarding state directly from:
+   *
+   * public.profiles.onboarding_step
+   */
+
+  const loadApplicationSession = useCallback(
+    async (supabaseSession: Session): Promise<AuthSession> => {
+      const { data: profile, error } = await supabase
+        .from("profiles")
+        .select("onboarding_step")
+        .eq("id", supabaseSession.user.id)
+        .maybeSingle();
+
+      if (error) {
+        console.error("[1Go Auth] Failed to load profile:", error);
+
+        throw error;
+      }
+
+      /*
+       * The database trigger should create a profile
+       * automatically whenever an auth user is created.
+       *
+       * If no profile exists yet, safely begin from
+       * the first onboarding step.
+       */
+      const onboardingStep = normalizeOnboardingStep(profile?.onboarding_step);
+
+      return createAppSession(supabaseSession, onboardingStep);
+    },
+    [],
+  );
+
+  /*
+   * ==========================================================
+   * REFRESH CURRENT SESSION
+   * ==========================================================
+   */
+
+  const refreshSession = useCallback(async () => {
+    try {
+      const {
+        data: { session: supabaseSession },
+        error,
+      } = await supabase.auth.getSession();
+
+      if (error) {
+        throw error;
+      }
+
+      if (!supabaseSession) {
+        setSessionState(null);
+        return;
+      }
+
+      const applicationSession = await loadApplicationSession(supabaseSession);
+
+      setSessionState(applicationSession);
+    } catch (error) {
+      console.error("[1Go Auth] Failed to refresh session:", error);
+
+      /*
+       * Do not invent an authenticated state if
+       * the current session cannot be hydrated.
+       */
+      setSessionState(null);
+    }
+  }, [loadApplicationSession]);
+
+  /*
+   * ==========================================================
+   * INITIAL SESSION RESTORATION
+   * ==========================================================
+   */
 
   useEffect(() => {
     let mounted = true;
 
-    async function initializeAuth() {
+    const restoreSession = async () => {
       try {
-        /*
-         * MOCK MODE
-         *
-         * During UI development, always start fresh from
-         * MOCK_START_STATE on every app reload.
-         *
-         * This intentionally ignores any previously stored
-         * SecureStore session.
-         */
-        if (MOCK_MODE) {
-          const initialSession =
-            MOCK_START_STATE === "signed_out"
-              ? null
-              : createMockSession(MOCK_START_STATE === "authenticated");
+        const {
+          data: { session: supabaseSession },
+          error,
+        } = await supabase.auth.getSession();
 
-          if (mounted) {
-            setSessionState(initialSession);
-          }
+        if (error) {
+          throw error;
+        }
 
+        if (!mounted) {
           return;
         }
 
-        /*
-         * REAL AUTH MODE
-         *
-         * Once MOCK_MODE is false, restore the real persisted
-         * authentication session from SecureStore.
-         */
-        const storedSession = await SecureStore.getItemAsync(SESSION_KEY);
-
-        if (!storedSession) {
-          if (mounted) {
-            setSessionState(null);
-          }
-
-          return;
-        }
-
-        try {
-          const parsed = JSON.parse(storedSession) as AuthSession;
-
-          if (
-            parsed &&
-            typeof parsed.accessToken === "string" &&
-            typeof parsed.userId === "string" &&
-            typeof parsed.onboardingComplete === "boolean"
-          ) {
-            if (mounted) {
-              setSessionState(parsed);
-            }
-
-            return;
-          }
-        } catch {
-          await SecureStore.deleteItemAsync(SESSION_KEY);
-        }
-
-        if (mounted) {
+        if (!supabaseSession) {
           setSessionState(null);
+          setIsReady(true);
+          return;
         }
-      } catch {
-        if (!MOCK_MODE) {
-          await SecureStore.deleteItemAsync(SESSION_KEY);
+
+        const applicationSession =
+          await loadApplicationSession(supabaseSession);
+
+        if (!mounted) {
+          return;
         }
+
+        setSessionState(applicationSession);
+      } catch (error) {
+        console.error("[1Go Auth] Failed to restore session:", error);
 
         if (mounted) {
           setSessionState(null);
@@ -124,134 +338,285 @@ export function AuthProvider({ children }: PropsWithChildren) {
           setIsReady(true);
         }
       }
-    }
-
-    void initializeAuth();
-
-    return () => {
-      mounted = false;
     };
-  }, []);
 
-  /*
-   * Set a complete authentication session.
-   *
-   * In MOCK_MODE we keep the session in React state for the
-   * current app run. In real mode it is persisted.
-   */
-  const setSession = useCallback(async (nextSession: AuthSession) => {
-    if (!MOCK_MODE) {
-      await SecureStore.setItemAsync(SESSION_KEY, JSON.stringify(nextSession));
-    }
+    void restoreSession();
 
-    setSessionState(nextSession);
-  }, []);
+    /*
+     * ========================================================
+     * SUPABASE AUTH LISTENER
+     * ========================================================
+     */
 
-  /*
-   * Finish onboarding.
-   *
-   * This is what the Interests screen calls before navigating
-   * to /rooms.
-   */
-  const completeOnboarding = useCallback(async () => {
-    try {
-      if (__DEV__) {
-        console.log("[1Go Auth] completeOnboarding called.");
-        console.log("[1Go Auth] Current session:", session);
-        console.log("[1Go Auth] MOCK_MODE:", MOCK_MODE);
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, supabaseSession) => {
+      if (!mounted) {
+        return;
       }
 
-      let updatedSession: AuthSession;
-
       /*
-       * UI / MOCK MODE
-       *
-       * The app intentionally starts signed out during development,
-       * so finishing onboarding needs to create the mock session.
+       * Defer profile access outside the
+       * auth callback.
        */
-      if (!session) {
-        if (!MOCK_MODE) {
-          console.error(
-            "[1Go Auth] Cannot complete onboarding: no active session.",
-          );
-
+      setTimeout(() => {
+        if (!mounted) {
           return;
         }
 
-        updatedSession = createMockSession(true);
-
-        if (__DEV__) {
-          console.log("[1Go Auth] No session found in MOCK_MODE.");
-          console.log("[1Go Auth] Creating mock authenticated session.");
+        if (!supabaseSession) {
+          setSessionState(null);
+          return;
         }
-      } else {
-        updatedSession = {
-          ...session,
-          onboardingComplete: true,
-        };
+
+        void loadApplicationSession(supabaseSession)
+          .then((applicationSession) => {
+            if (!mounted) {
+              return;
+            }
+
+            setSessionState(applicationSession);
+          })
+          .catch((error) => {
+            console.error("[1Go Auth] Failed to hydrate auth state:", error);
+
+            if (mounted) {
+              setSessionState(null);
+            }
+          });
+      }, 0);
+    });
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
+  }, [loadApplicationSession]);
+
+  /*
+   * ============================================================
+   * TEMPORARY DEVELOPMENT AUTHENTICATION
+   * ============================================================
+   *
+   * Creates a REAL Supabase anonymous authenticated user.
+   *
+   * There is no fake:
+   *
+   *   dev-access-token
+   *   dev-user-id
+   *
+   * anymore.
+   */
+
+  const startDevelopmentSession = useCallback(
+    async (pendingEmail?: string): Promise<AuthSession> => {
+      /*
+       * Reuse an existing Supabase session
+       * whenever possible.
+       *
+       * This is what allows the current development
+       * account to survive app reloads.
+       */
+      const {
+        data: { session: existingSession },
+        error: existingSessionError,
+      } = await supabase.auth.getSession();
+
+      if (existingSessionError) {
+        throw existingSessionError;
+      }
+
+      if (existingSession) {
+        const applicationSession =
+          await loadApplicationSession(existingSession);
+
+        setSessionState(applicationSession);
+
+        return applicationSession;
       }
 
       /*
-       * Only persist in real authentication mode.
+       * Create the REAL temporary Supabase user.
        */
-      if (!MOCK_MODE) {
-        await SecureStore.setItemAsync(
-          SESSION_KEY,
-          JSON.stringify(updatedSession),
-        );
+      const { data, error } = await supabase.auth.signInAnonymously({
+        options: {
+          data: {
+            auth_mode: "development",
+          },
+        },
+      });
+
+      if (error) {
+        throw error;
       }
 
-      setSessionState(updatedSession);
-
-      if (__DEV__) {
-        console.log("[1Go Auth] Onboarding completed successfully.");
-
-        console.log("[1Go Auth] New session:", updatedSession);
-
-        console.log("[1Go Auth] New status:", "authenticated");
+      if (!data.session) {
+        throw new Error("Supabase did not return a development session.");
       }
-    } catch (error) {
-      console.error("[1Go Auth] completeOnboarding failed:", error);
 
-      throw error;
-    }
-  }, [session]);
+      const applicationSession = await loadApplicationSession(data.session);
+
+      setSessionState(applicationSession);
+
+      /*
+       * The entered email is NOT written as a verified
+       * Supabase email because it has not actually gone
+       * through Email OTP yet.
+       *
+       * Real Email OTP / Google authentication will be
+       * connected later.
+       */
+      void pendingEmail;
+
+      return applicationSession;
+    },
+    [loadApplicationSession],
+  );
 
   /*
-   * Sign out.
+   * ============================================================
+   * UPDATE ONBOARDING STEP
+   * ============================================================
+   *
+   * Writes to:
+   *
+   * public.profiles.onboarding_step
+   *
+   * This is persistent database state.
    */
+
+  const setOnboardingStep = useCallback(
+    async (step: OnboardingStep) => {
+      const {
+        data: { session: supabaseSession },
+      } = await supabase.auth.getSession();
+
+      if (!supabaseSession) {
+        throw new Error("Cannot update onboarding without an active session.");
+      }
+
+      const updatePayload =
+        step === "complete"
+          ? {
+              onboarding_step: step,
+              onboarding_completed_at: new Date().toISOString(),
+            }
+          : {
+              onboarding_step: step,
+              onboarding_completed_at: null,
+            };
+
+      const { error } = await supabase
+        .from("profiles")
+        .update(updatePayload)
+        .eq("id", supabaseSession.user.id);
+
+      if (error) {
+        throw error;
+      }
+
+      /*
+       * Rebuild the in-memory session from
+       * the database after every change.
+       */
+      const updatedSession = await loadApplicationSession(supabaseSession);
+
+      setSessionState(updatedSession);
+    },
+    [loadApplicationSession],
+  );
+
+  /*
+   * ============================================================
+   * COMPLETE ONBOARDING
+   * ============================================================
+   */
+
+  const completeOnboarding = useCallback(async () => {
+    await setOnboardingStep("complete");
+  }, [setOnboardingStep]);
+
+  /*
+   * ============================================================
+   * SIGN OUT
+   * ============================================================
+   */
+
   const signOut = useCallback(async () => {
-    if (!MOCK_MODE) {
-      await SecureStore.deleteItemAsync(SESSION_KEY);
+    const { error } = await supabase.auth.signOut();
+
+    if (error) {
+      throw error;
     }
 
     setSessionState(null);
   }, []);
 
   /*
-   * Derive authentication status from the current session.
+   * ============================================================
+   * AUTH STATUS
+   * ============================================================
+   *
+   * signed_out:
+   *     No Supabase session.
+   *
+   * onboarding:
+   *     Real Supabase session exists, but onboarding
+   *     is not complete.
+   *
+   * authenticated:
+   *     Real Supabase session exists and onboarding
+   *     is complete.
    */
+
   const status: AuthStatus = !session
     ? "signed_out"
     : session.onboardingComplete
       ? "authenticated"
       : "onboarding";
 
+  const hasSession = session !== null;
+
+  /*
+   * ============================================================
+   * CONTEXT VALUE
+   * ============================================================
+   */
+
   const value = useMemo<AuthContextValue>(
     () => ({
       status,
       isReady,
       isAuthenticated: status === "authenticated",
+      hasSession,
       session,
-      setSession,
+      startDevelopmentSession,
+      refreshSession,
+      setOnboardingStep,
       completeOnboarding,
       signOut,
     }),
-    [status, isReady, session, setSession, completeOnboarding, signOut],
+    [
+      status,
+      isReady,
+      hasSession,
+      session,
+      startDevelopmentSession,
+      refreshSession,
+      setOnboardingStep,
+      completeOnboarding,
+      signOut,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
+
+/*
+ * ============================================================
+ * useAuth
+ * ============================================================
+ */
 
 export function useAuth(): AuthContextValue {
   const context = useContext(AuthContext);

@@ -14,8 +14,71 @@ import { Ionicons } from "@expo/vector-icons";
 import { router, useLocalSearchParams } from "expo-router";
 
 import { themes } from "@/theme/colors";
+import { useAuth } from "@/features/auth/AuthProvider";
 
 const electricAzure = themes.electricAzure;
+
+/*
+ * ============================================================
+ * 1GO EMAIL VERIFICATION
+ * ============================================================
+ *
+ * CURRENT DEVELOPMENT FLOW
+ *
+ * Email
+ *   ↓
+ * Verify Email
+ *   ↓
+ * 123456
+ *   ↓
+ * startDevelopmentSession()
+ *   ↓
+ * REAL SUPABASE ANONYMOUS SESSION
+ *   ↓
+ * Create Identity
+ *   ↓
+ * Interests
+ *   ↓
+ * For You
+ *
+ *
+ * IMPORTANT
+ *
+ * The temporary development session is NOT a fake local token.
+ *
+ * startDevelopmentSession() creates a REAL Supabase anonymous
+ * authenticated user/session.
+ *
+ *
+ * ------------------------------------------------------------
+ * REAL EMAIL OTP — PAUSED
+ * ------------------------------------------------------------
+ *
+ * Once the real Email OTP system is ready, this screen will use:
+ *
+ * const { data, error } = await supabase.auth.verifyOtp({
+ *   email,
+ *   token: enteredCode,
+ *   type: "email",
+ * });
+ *
+ * Supabase currently supports email OTP through verifyOtp().
+ *
+ * The current development code 123456 is temporary only.
+ *
+ *
+ * ------------------------------------------------------------
+ * GOOGLE SIGN-IN — PAUSED
+ * ------------------------------------------------------------
+ *
+ * Google authentication remains configured at the project level
+ * but native Android setup is still pending.
+ *
+ * Do not remove these notes.
+ * ============================================================
+ */
+
+const DEVELOPMENT_OTP = "123456";
 
 export default function VerifyEmailScreen() {
   const colorScheme = useColorScheme();
@@ -24,14 +87,20 @@ export default function VerifyEmailScreen() {
   const colors =
     colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
 
-  const params = useLocalSearchParams<{ email?: string }>();
+  const { startDevelopmentSession } = useAuth();
 
-  const email =
-    typeof params.email === "string" ? params.email : "maya@example.com";
+  const params = useLocalSearchParams<{
+    email?: string;
+  }>();
+
+  const email = typeof params.email === "string" ? params.email.trim() : "";
 
   const [code, setCode] = useState(["", "", "", "", "", ""]);
+
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+
   const [secondsLeft, setSecondsLeft] = useState(42);
+
   const [isVerifying, setIsVerifying] = useState(false);
 
   const inputRefs = useRef<Array<TextInput | null>>([]);
@@ -57,23 +126,41 @@ export default function VerifyEmailScreen() {
   );
 
   const enteredCode = code.join("");
+
   const isComplete = enteredCode.length === 6;
 
+  /*
+   * ============================================================
+   * RESEND TIMER
+   * ============================================================
+   */
+
   useEffect(() => {
-    if (secondsLeft <= 0) return;
+    if (secondsLeft <= 0) {
+      return;
+    }
 
     const timer = setInterval(() => {
       setSecondsLeft((current) => (current > 0 ? current - 1 : 0));
     }, 1000);
 
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+    };
   }, [secondsLeft]);
 
+  /*
+   * ============================================================
+   * CODE INPUT
+   * ============================================================
+   */
+
   const handleCodeChange = (value: string, index: number) => {
-    // Allow only numbers.
     const digits = value.replace(/\D/g, "");
 
-    // Handle paste / multiple digits.
+    /*
+     * Allow users to paste the complete six-digit code.
+     */
     if (digits.length > 1) {
       const pastedDigits = digits.slice(0, 6).split("");
 
@@ -86,13 +173,16 @@ export default function VerifyEmailScreen() {
       setCode(newCode);
 
       const nextIndex = Math.min(pastedDigits.length, 5);
+
       inputRefs.current[nextIndex]?.focus();
 
       return;
     }
 
     const newCode = [...code];
+
     newCode[index] = digits;
+
     setCode(newCode);
 
     if (digits && index < 5) {
@@ -100,39 +190,139 @@ export default function VerifyEmailScreen() {
     }
   };
 
+  /*
+   * ============================================================
+   * BACKSPACE NAVIGATION
+   * ============================================================
+   */
+
   const handleKeyPress = (event: any, index: number) => {
     if (event.nativeEvent.key === "Backspace" && !code[index] && index > 0) {
       inputRefs.current[index - 1]?.focus();
     }
   };
 
-  const handleResend = () => {
-    if (secondsLeft > 0) return;
+  /*
+   * ============================================================
+   * TEMPORARY RESEND
+   * ============================================================
+   */
 
-    // Connect your resend-email API here.
+  const handleResend = () => {
+    if (secondsLeft > 0) {
+      return;
+    }
+
+    setCode(["", "", "", "", "", ""]);
+
     setSecondsLeft(42);
 
+    inputRefs.current[0]?.focus();
+
     Alert.alert(
-      "Code sent",
-      "A new verification code has been sent to your email address.",
+      "Development mode",
+      "Use 123456 as the temporary verification code.",
     );
   };
 
+  /*
+   * ============================================================
+   * VERIFY
+   * ============================================================
+   */
+
   const handleVerify = async () => {
-    if (!isComplete || isVerifying) return;
+    if (!isComplete || isVerifying) {
+      return;
+    }
+
+    if (!email) {
+      Alert.alert(
+        "Email required",
+        "We couldn't find the email address for this verification session.",
+      );
+
+      return;
+    }
 
     setIsVerifying(true);
 
     try {
-      // Connect your email verification API here.
-      // Example:
-      // await verifyEmail(email, enteredCode);
+      /*
+       * ==========================================================
+       * TEMPORARY DEVELOPMENT VERIFICATION
+       * ==========================================================
+       *
+       * The code is intentionally fixed during development.
+       *
+       * The important part is what happens AFTER verification:
+       *
+       * 123456
+       *    ↓
+       * real Supabase anonymous session
+       *    ↓
+       * real Supabase user.id
+       *    ↓
+       * onboarding
+       *
+       * ==========================================================
+       */
 
-      Alert.alert("Verification successful", "Your email has been verified.");
-    } catch {
+      if (enteredCode !== DEVELOPMENT_OTP) {
+        Alert.alert(
+          "Invalid code",
+          "For development, enter the temporary code 123456.",
+        );
+
+        return;
+      }
+
+      /*
+       * ==========================================================
+       * CREATE REAL SUPABASE DEVELOPMENT SESSION
+       * ==========================================================
+       *
+       * This replaces the old fake:
+       *
+       *   dev-access-token
+       *   dev-user-id
+       *
+       * The AuthProvider creates a genuine Supabase anonymous
+       * authenticated session.
+       *
+       * The resulting user receives a real Supabase UUID.
+       * ==========================================================
+       */
+
+      await startDevelopmentSession(email);
+
+      /*
+       * ==========================================================
+       * CONTINUE TO CREATE IDENTITY
+       * ==========================================================
+       *
+       * The email is still passed forward because it is part of
+       * the current temporary onboarding flow.
+       *
+       * Once real Email OTP / Google authentication is restored,
+       * the authoritative email will come from Supabase Auth.
+       * ==========================================================
+       */
+
+      router.replace({
+        pathname: "/(auth)/onboarding/create-identity",
+        params: {
+          email,
+        },
+      });
+    } catch (error) {
+      console.error("[1Go Verify Email]", error);
+
       Alert.alert(
         "Verification failed",
-        "The verification code could not be confirmed. Please try again.",
+        error instanceof Error
+          ? error.message
+          : "We couldn't continue. Please try again.",
       );
     } finally {
       setIsVerifying(false);
@@ -152,9 +342,10 @@ export default function VerifyEmailScreen() {
       edges={["top", "bottom"]}
     >
       <View style={styles.container}>
-        {/* =========================
+        {/* =====================================================
             TOP BAR
-        ========================= */}
+        ===================================================== */}
+
         <View
           style={[
             styles.topBar,
@@ -178,6 +369,7 @@ export default function VerifyEmailScreen() {
           </Pressable>
 
           {/* 1GO LOGO */}
+
           <View style={styles.logo}>
             <Text
               style={[
@@ -218,9 +410,10 @@ export default function VerifyEmailScreen() {
           <View style={styles.topBarSpacer} />
         </View>
 
-        {/* =========================
+        {/* =====================================================
             HEADER
-        ========================= */}
+        ===================================================== */}
+
         <View
           style={[
             styles.header,
@@ -250,7 +443,7 @@ export default function VerifyEmailScreen() {
               },
             ]}
           >
-            We sent a 6-digit code to
+            Enter the 6-digit verification code
           </Text>
 
           <Text
@@ -267,9 +460,10 @@ export default function VerifyEmailScreen() {
           </Text>
         </View>
 
-        {/* =========================
+        {/* =====================================================
             CODE INPUTS
-        ========================= */}
+        ===================================================== */}
+
         <View
           style={[
             styles.codeRow,
@@ -313,9 +507,10 @@ export default function VerifyEmailScreen() {
           })}
         </View>
 
-        {/* =========================
+        {/* =====================================================
             RESEND
-        ========================= */}
+        ===================================================== */}
+
         <View style={styles.resendContainer}>
           {secondsLeft > 0 ? (
             <Text
@@ -357,9 +552,10 @@ export default function VerifyEmailScreen() {
           )}
         </View>
 
-        {/* =========================
+        {/* =====================================================
             VERIFY BUTTON
-        ========================= */}
+        ===================================================== */}
+
         <View
           style={[
             styles.actionArea,
@@ -395,14 +591,15 @@ export default function VerifyEmailScreen() {
                 },
               ]}
             >
-              {isVerifying ? "Verifying..." : "Verify"}
+              {isVerifying ? "Continuing..." : "Verify"}
             </Text>
           </Pressable>
         </View>
 
-        {/* =========================
+        {/* =====================================================
             HELP / CHANGE EMAIL
-        ========================= */}
+        ===================================================== */}
+
         <View
           style={[
             styles.helpArea,
@@ -437,13 +634,14 @@ export default function VerifyEmailScreen() {
               },
             ]}
           >
-            Having trouble? Check spam or promotions.
+            Enter the code sent to your email to continue.
           </Text>
         </View>
 
-        {/* =========================
+        {/* =====================================================
             FOOTER
-        ========================= */}
+        ===================================================== */}
+
         <View
           style={[
             styles.footer,
@@ -460,7 +658,13 @@ export default function VerifyEmailScreen() {
               },
             ]}
           >
-            <Text style={{ color: colors.textPrimary }}>1Go</Text>
+            <Text
+              style={{
+                color: colors.textPrimary,
+              }}
+            >
+              1Go
+            </Text>
             {"  •  "}
             Real People. Live Conversations. New Connections.
           </Text>
@@ -481,9 +685,9 @@ const styles = StyleSheet.create({
     paddingBottom: 6,
   },
 
-  /* =========================
+  /* ==========================================================
       TOP BAR
-  ========================= */
+  ========================================================== */
 
   topBar: {
     flexDirection: "row",
@@ -504,9 +708,9 @@ const styles = StyleSheet.create({
     height: 42,
   },
 
-  /* =========================
+  /* ==========================================================
       LOGO
-  ========================= */
+  ========================================================== */
 
   logo: {
     flexDirection: "row",
@@ -542,9 +746,9 @@ const styles = StyleSheet.create({
     borderRadius: 2,
   },
 
-  /* =========================
+  /* ==========================================================
       HEADER
-  ========================= */
+  ========================================================== */
 
   header: {
     alignItems: "flex-start",
@@ -570,9 +774,9 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
 
-  /* =========================
+  /* ==========================================================
       CODE
-  ========================= */
+  ========================================================== */
 
   codeRow: {
     flexDirection: "row",
@@ -588,9 +792,9 @@ const styles = StyleSheet.create({
     padding: 0,
   },
 
-  /* =========================
+  /* ==========================================================
       RESEND
-  ========================= */
+  ========================================================== */
 
   resendContainer: {
     alignItems: "center",
@@ -611,9 +815,9 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
 
-  /* =========================
+  /* ==========================================================
       VERIFY
-  ========================= */
+  ========================================================== */
 
   actionArea: {
     width: "100%",
@@ -630,9 +834,9 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
 
-  /* =========================
+  /* ==========================================================
       HELP
-  ========================= */
+  ========================================================== */
 
   helpArea: {
     alignItems: "center",
@@ -652,9 +856,9 @@ const styles = StyleSheet.create({
     textAlign: "center",
   },
 
-  /* =========================
+  /* ==========================================================
       FOOTER
-  ========================= */
+  ========================================================== */
 
   footer: {
     marginTop: "auto",

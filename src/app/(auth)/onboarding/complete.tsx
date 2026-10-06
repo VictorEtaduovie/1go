@@ -1,5 +1,6 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  Alert,
   Animated,
   Easing,
   Pressable,
@@ -14,6 +15,7 @@ import { router } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 
 import { themes } from "@/theme/colors";
+import { useAuth } from "@/features/auth/AuthProvider";
 
 const electricAzure = themes.electricAzure;
 
@@ -23,6 +25,10 @@ export default function OnboardingCompleteScreen() {
 
   const colors =
     colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
+
+  const { session, setOnboardingStep, refreshSession } = useAuth();
+
+  const [isEnteringApp, setIsEnteringApp] = useState(false);
 
   const isSmallScreen = height < 700;
   const isVerySmallScreen = height < 640;
@@ -55,9 +61,14 @@ export default function OnboardingCompleteScreen() {
 
   const pulseScale = useRef(new Animated.Value(1)).current;
 
+  /*
+   * ============================================================
+   * ENTRANCE ANIMATION
+   * ============================================================
+   */
+
   useEffect(() => {
     const entranceAnimation = Animated.sequence([
-      /* Circle appears */
       Animated.parallel([
         Animated.timing(circleOpacity, {
           toValue: 1,
@@ -74,7 +85,6 @@ export default function OnboardingCompleteScreen() {
         }),
       ]),
 
-      /* Checkmark appears */
       Animated.parallel([
         Animated.spring(checkScale, {
           toValue: 1,
@@ -91,7 +101,6 @@ export default function OnboardingCompleteScreen() {
         }),
       ]),
 
-      /* Text appears */
       Animated.parallel([
         Animated.timing(contentOpacity, {
           toValue: 1,
@@ -108,7 +117,6 @@ export default function OnboardingCompleteScreen() {
         }),
       ]),
 
-      /* Button appears */
       Animated.parallel([
         Animated.timing(buttonOpacity, {
           toValue: 1,
@@ -125,7 +133,6 @@ export default function OnboardingCompleteScreen() {
         }),
       ]),
 
-      /* Discovery line */
       Animated.timing(discoveryOpacity, {
         toValue: 1,
         duration: 350,
@@ -133,7 +140,6 @@ export default function OnboardingCompleteScreen() {
         useNativeDriver: true,
       }),
 
-      /* Footer */
       Animated.timing(footerOpacity, {
         toValue: 1,
         duration: 350,
@@ -160,9 +166,11 @@ export default function OnboardingCompleteScreen() {
     footerOpacity,
   ]);
 
-  /* =========================
-      VERY SUBTLE PULSE
-  ========================= */
+  /*
+   * ============================================================
+   * SUBTLE PULSE
+   * ============================================================
+   */
 
   useEffect(() => {
     const pulse = Animated.sequence([
@@ -190,6 +198,60 @@ export default function OnboardingCompleteScreen() {
     };
   }, [pulseScale]);
 
+  /*
+   * ============================================================
+   * ENTER 1GO
+   * ============================================================
+   *
+   * IMPORTANT:
+   *
+   * People & Organizations leaves onboarding_step as "people".
+   *
+   * This screen is the final confirmation screen.
+   *
+   * Only after the user presses "Enter 1Go" do we change:
+   *
+   * people → complete
+   *
+   * Then the AuthProvider is refreshed and the user enters
+   * the main application.
+   */
+
+  const handleEnter1Go = async () => {
+    if (isEnteringApp) {
+      return;
+    }
+
+    if (!session?.userId) {
+      Alert.alert(
+        "Session unavailable",
+        "Your account session could not be found. Please sign in again.",
+      );
+      return;
+    }
+
+    setIsEnteringApp(true);
+
+    try {
+      await setOnboardingStep("complete");
+
+      await refreshSession();
+
+      router.replace("/(app)/(tabs)/messages");
+    } catch (error) {
+      console.error("[1Go Complete] Failed to finish onboarding:", error);
+
+      Alert.alert(
+        "Unable to enter 1Go",
+        error instanceof Error
+          ? error.message
+          : "We couldn't finish your setup. Please try again.",
+      );
+    } finally {
+      setIsEnteringApp(false);
+    }
+  };
+
   const logoSize = isVerySmallScreen ? 35 : isSmallScreen ? 38 : 42;
 
   const checkCircleSize = isVerySmallScreen ? 145 : isSmallScreen ? 165 : 185;
@@ -212,6 +274,7 @@ export default function OnboardingCompleteScreen() {
         {/* =========================
             LOGO
         ========================= */}
+
         <View style={styles.logoSection}>
           <View style={styles.logo}>
             <Text
@@ -254,6 +317,7 @@ export default function OnboardingCompleteScreen() {
         {/* =========================
             MAIN CONTENT
         ========================= */}
+
         <View
           style={[
             styles.mainContent,
@@ -263,12 +327,20 @@ export default function OnboardingCompleteScreen() {
           ]}
         >
           {/* CHECK CIRCLE */}
+
           <Animated.View
             style={[
               styles.checkCircleAnimated,
               {
                 opacity: circleOpacity,
-                transform: [{ scale: circleScale }, { scale: pulseScale }],
+                transform: [
+                  {
+                    scale: circleScale,
+                  },
+                  {
+                    scale: pulseScale,
+                  },
+                ],
               },
             ]}
           >
@@ -286,7 +358,11 @@ export default function OnboardingCompleteScreen() {
               <Animated.View
                 style={{
                   opacity: checkOpacity,
-                  transform: [{ scale: checkScale }],
+                  transform: [
+                    {
+                      scale: checkScale,
+                    },
+                  ],
                 }}
               >
                 <Ionicons
@@ -299,6 +375,7 @@ export default function OnboardingCompleteScreen() {
           </Animated.View>
 
           {/* TITLE + DESCRIPTION */}
+
           <Animated.View
             style={{
               opacity: contentOpacity,
@@ -347,6 +424,7 @@ export default function OnboardingCompleteScreen() {
           </Animated.View>
 
           {/* ENTER 1GO BUTTON */}
+
           <Animated.View
             style={{
               width: "100%",
@@ -361,7 +439,11 @@ export default function OnboardingCompleteScreen() {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Enter 1Go"
-              onPress={() => router.replace("/rooms")}
+              accessibilityState={{
+                disabled: isEnteringApp,
+              }}
+              disabled={isEnteringApp}
+              onPress={handleEnter1Go}
               style={({ pressed }) => [
                 styles.enterButton,
                 {
@@ -369,17 +451,22 @@ export default function OnboardingCompleteScreen() {
                   backgroundColor: pressed
                     ? colors.primaryPressed
                     : colors.primary,
-                  opacity: pressed ? 0.94 : 1,
+                  opacity: isEnteringApp ? 0.65 : pressed ? 0.94 : 1,
                 },
               ]}
             >
-              <Text style={styles.enterButtonText}>Enter 1Go</Text>
+              <Text style={styles.enterButtonText}>
+                {isEnteringApp ? "Entering..." : "Enter 1Go"}
+              </Text>
 
-              <Ionicons name="arrow-forward" size={19} color="#FFFFFF" />
+              {!isEnteringApp && (
+                <Ionicons name="arrow-forward" size={19} color="#FFFFFF" />
+              )}
             </Pressable>
           </Animated.View>
 
           {/* PERSONALIZED DISCOVERY */}
+
           <Animated.Text
             style={[
               styles.discoveryText,
@@ -396,6 +483,7 @@ export default function OnboardingCompleteScreen() {
         {/* =========================
             FOOTER
         ========================= */}
+
         <Animated.View
           style={[
             styles.footer,

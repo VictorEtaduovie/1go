@@ -8,13 +8,15 @@ import React, {
 } from "react";
 import {
   ActivityIndicator,
-  Alert,
   BackHandler,
   FlatList,
   Image,
+  ImageBackground,
   KeyboardAvoidingView,
   Linking,
   Modal,
+  PanResponder,
+  Animated,
   Platform,
   Pressable,
   ScrollView,
@@ -33,10 +35,12 @@ import {
   useMicrophonePermissions,
 } from "expo-camera";
 import * as Clipboard from "expo-clipboard";
+import * as FileSystem from "expo-file-system/legacy";
+import * as IntentLauncher from "expo-intent-launcher";
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
 import * as Location from "expo-location";
-import { File } from "expo-file-system";
+import * as Sharing from "expo-sharing";
 import {
   AudioModule,
   RecordingPresets,
@@ -81,6 +85,7 @@ type PrivateMeta = {
     type: string;
   } | null;
   reactions?: Record<string, string[]>;
+  forwarded?: boolean;
   editedAt?: string | null;
   deleted?: boolean;
   kind?: "document" | "location" | "event" | "call" | null;
@@ -114,6 +119,62 @@ type ListItem =
   | { kind: "date"; id: string; label: string }
   | { kind: "message"; id: string; message: Message };
 
+type NoticeTone = "info" | "success" | "warning" | "danger";
+type ReactionMap = Record<string, Record<string, string[]>>;
+type ReactionRow = { message_id: string; user_id: string; emoji: string };
+
+type NoticeState = {
+  title: string;
+  message: string;
+  tone: NoticeTone;
+  actionLabel?: string;
+  onAction?: () => void;
+};
+
+type ConfirmState = {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => void | Promise<void>;
+};
+
+type ForwardTarget = {
+  chatId: string;
+  userId: string;
+  name: string;
+  username: string;
+  avatarUrl: string | null;
+};
+
+type ActiveCall = {
+  id: string;
+  chatId: string;
+  peerId: string;
+  peer: Profile | null;
+  callType: "voice" | "video" | "phone";
+  status: "calling" | "accepted";
+  minimized: boolean;
+  createdAt: string;
+};
+
+type IncomingCall = {
+  id: string;
+  chatId: string;
+  requesterId: string;
+  requester: Profile | null;
+  callType: "voice" | "video" | "phone";
+};
+
+type PendingMedia = {
+  kind: "image" | "video";
+  uri: string;
+  mimeType?: string | null;
+  width?: number;
+  height?: number;
+  duration?: number;
+};
+
 const STORAGE_BUCKET = "private-chat-media";
 const SIGNED_URL_SECONDS = 60 * 60;
 const MAX_MESSAGES = 300;
@@ -124,7 +185,50 @@ const FALLBACK_AVATAR = require("@/assets/images/icon.png");
 const PROFILE_STORAGE_BUCKET = "profile-media";
 const PROFILE_SIGNED_URL_SECONDS = 60 * 60;
 
-const reactionChoices = ["❤️", "😂", "👍", "😮", "😢", "🔥"];
+let privateCallMutationBusy = false;
+
+const reactionChoices = [
+  "❤️",
+  "👍",
+  "😂",
+  "😮",
+  "😢",
+  "🙏",
+  "🔥",
+  "👏",
+  "😍",
+  "🥰",
+  "🤣",
+  "😊",
+  "🎉",
+  "💯",
+  "✨",
+  "💙",
+  "💚",
+  "💜",
+  "🤝",
+  "🙌",
+  "💪",
+  "👀",
+  "😎",
+  "🤔",
+  "😅",
+  "😡",
+  "🤯",
+  "🥳",
+  "😭",
+  "❤️‍🔥",
+  "💔",
+  "⭐",
+  "🌟",
+  "✅",
+  "❗",
+  "❓",
+  "🎯",
+  "🚀",
+  "🫶",
+  "😆",
+] as const;
 
 const cache = new Map<
   string,
@@ -147,11 +251,7 @@ function pickString(value: any, keys: string[], fallback = "") {
 }
 
 function profileName(profile: Profile | null | undefined) {
-  return pickString(
-    profile,
-    ["display_name", "username"],
-    "User",
-  );
+  return pickString(profile, ["display_name", "username"], "User");
 }
 
 function profileUsername(profile: Profile | null | undefined) {
@@ -160,30 +260,36 @@ function profileUsername(profile: Profile | null | undefined) {
 }
 
 function profileAvatar(profile: Profile | null | undefined) {
-  return (
-    pickString(
-      profile,
-      ["profile_photo_url"],
-      "",
-    ) || null
-  );
+  return pickString(profile, ["profile_photo_url"], "") || null;
 }
 
 function storagePathFromValue(value: string, bucket = PROFILE_STORAGE_BUCKET) {
   if (!value) return "";
 
-  const publicMarker = `/storage/v1/object/public/${bucket}/`;
-  const signMarker = `/storage/v1/object/sign/${bucket}/`;
+  const markers = [
+    `/storage/v1/object/public/${bucket}/`,
+    `/storage/v1/object/sign/${bucket}/`,
+    `/storage/v1/object/authenticated/${bucket}/`,
+  ];
 
-  if (value.includes(publicMarker)) {
-    return decodeURIComponent(value.split(publicMarker)[1] || "");
+  for (const marker of markers) {
+    const markerIndex = value.indexOf(marker);
+    if (markerIndex >= 0) {
+      const encodedPath = value
+        .slice(markerIndex + marker.length)
+        .split("?")[0];
+      try {
+        return decodeURIComponent(encodedPath);
+      } catch {
+        return encodedPath;
+      }
+    }
   }
 
-  if (value.includes(signMarker)) {
-    return decodeURIComponent(value.split(signMarker)[1]?.split("?")[0] || "");
-  }
-
-  return value;
+  const bucketPrefix = `${bucket}/`;
+  return value.startsWith(bucketPrefix)
+    ? value.slice(bucketPrefix.length)
+    : value;
 }
 
 async function resolveProfileImage(value: string | null) {
@@ -246,6 +352,108 @@ function formatTime(value: string) {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function createMapsUrl(latitude: unknown, longitude: unknown) {
+  if (
+    latitude === null ||
+    latitude === undefined ||
+    longitude === null ||
+    longitude === undefined
+  ) {
+    return null;
+  }
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
+}
+
+const MIME_TYPES_BY_EXTENSION: Record<string, string> = {
+  pdf: "application/pdf",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  txt: "text/plain",
+  csv: "text/csv",
+  rtf: "application/rtf",
+  odt: "application/vnd.oasis.opendocument.text",
+  ods: "application/vnd.oasis.opendocument.spreadsheet",
+  odp: "application/vnd.oasis.opendocument.presentation",
+  zip: "application/zip",
+  rar: "application/vnd.rar",
+  "7z": "application/x-7z-compressed",
+  tar: "application/x-tar",
+  gz: "application/gzip",
+  json: "application/json",
+  xml: "application/xml",
+  html: "text/html",
+  htm: "text/html",
+  md: "text/markdown",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  gif: "image/gif",
+  webp: "image/webp",
+  heic: "image/heic",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  apk: "application/vnd.android.package-archive",
+};
+
+function getAttachmentMimeType(
+  fileName: string,
+  suppliedMimeType?: string | null,
+) {
+  const normalizedMime = suppliedMimeType?.trim().toLowerCase();
+  if (
+    normalizedMime &&
+    normalizedMime !== "application/octet-stream" &&
+    normalizedMime !== "binary/octet-stream"
+  ) {
+    return normalizedMime;
+  }
+
+  const extension = fileName.split(".").pop()?.toLowerCase() || "";
+  return (
+    MIME_TYPES_BY_EXTENSION[extension] ||
+    normalizedMime ||
+    "application/octet-stream"
+  );
+}
+
+function getSafeAttachmentName(fileName: string, mimeType: string) {
+  const cleaned =
+    fileName
+      .replace(/[<>:"\/\\|?*\u0000-\u001f]/g, "_")
+      .trim()
+      .replace(/^\.+$/, "") || "shared-file";
+  const hasExtension = /\.[a-z0-9]{1,10}$/i.test(cleaned);
+  if (hasExtension) return cleaned;
+
+  const knownExtension = Object.entries(MIME_TYPES_BY_EXTENSION).find(
+    ([, mappedMime]) => mappedMime === mimeType,
+  )?.[0];
+  return `${cleaned}${knownExtension ? `.${knownExtension}` : ".bin"}`;
+}
+
+function formatCallElapsed(totalSeconds: number): string {
+  const safeSeconds = Math.max(0, Math.floor(totalSeconds || 0));
+  const hours = Math.floor(safeSeconds / 3600);
+  const minutes = Math.floor((safeSeconds % 3600) / 60);
+  const seconds = safeSeconds % 60;
+
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
 function formatDate(value: string) {
@@ -348,24 +556,51 @@ function makeOptimisticMessage(params: {
 
 async function signMedia(value: string | null) {
   if (!value) return null;
-  if (/^https?:\/\//i.test(value)) return value;
+  const rawValue = value.trim();
+  if (!rawValue) return null;
+
+  const hasPrivateChatStorageMarker = [
+    `/storage/v1/object/public/${STORAGE_BUCKET}/`,
+    `/storage/v1/object/sign/${STORAGE_BUCKET}/`,
+    `/storage/v1/object/authenticated/${STORAGE_BUCKET}/`,
+  ].some((marker) => rawValue.includes(marker));
+
+  // External URLs can be used as-is. Supabase URLs for our private bucket are
+  // re-signed so old/expired links and stored storage paths still work.
+  if (/^https?:\/\//i.test(rawValue) && !hasPrivateChatStorageMarker) {
+    return rawValue;
+  }
+
+  const objectPath = storagePathFromValue(rawValue, STORAGE_BUCKET);
+  if (!objectPath) return null;
+
   const { data, error } = await supabase.storage
     .from(STORAGE_BUCKET)
-    .createSignedUrl(value, SIGNED_URL_SECONDS);
-  if (error) {
-    console.warn("[1Go] Media URL error:", error.message);
+    .createSignedUrl(objectPath, SIGNED_URL_SECONDS);
+  if (error || !data?.signedUrl) {
+    console.warn("[1Go] Media URL error:", error?.message || objectPath);
     return null;
   }
-  return data?.signedUrl ?? null;
+  return data.signedUrl;
 }
 
 async function uploadBinary(uri: string, path: string, contentType: string) {
-  const localFile = new File(uri);
-  const size = localFile.size;
-  const arrayBuffer = await localFile.arrayBuffer();
-  if (!size || size < 1000 || arrayBuffer.byteLength < 1000) {
-    throw new Error("The selected file appears to be empty or invalid.");
+  // Fetching the picker/recorder URI works with Android content/file URIs and
+  // avoids FileSystemFile.bytes failures from the newer Expo File API.
+  let arrayBuffer: ArrayBuffer;
+  try {
+    const response = await fetch(uri);
+    arrayBuffer = await response.arrayBuffer();
+  } catch (error: any) {
+    throw new Error(
+      error?.message || "The selected file could not be read from this device.",
+    );
   }
+
+  if (!arrayBuffer.byteLength) {
+    throw new Error("The selected file appears to be empty or unavailable.");
+  }
+
   const { error } = await supabase.storage
     .from(STORAGE_BUCKET)
     .upload(path, arrayBuffer, {
@@ -507,6 +742,20 @@ function VideoBubble({
   );
 }
 
+function PreviewVideo({ uri }: { uri: string }) {
+  const player = useVideoPlayer(uri, (instance) => {
+    instance.loop = false;
+  });
+
+  return (
+    <VideoView
+      player={player}
+      style={styles.previewVideo}
+      contentFit="contain"
+    />
+  );
+}
+
 const MessageBubble = memo(function MessageBubble({
   item,
   own,
@@ -515,6 +764,8 @@ const MessageBubble = memo(function MessageBubble({
   onLongPress,
   onReply,
   onImage,
+  onLocation,
+  onDocument,
 }: {
   item: Message;
   own: boolean;
@@ -523,10 +774,35 @@ const MessageBubble = memo(function MessageBubble({
   onLongPress: (item: Message) => void;
   onReply: (item: Message) => void;
   onImage: (item: Message, url: string) => void;
+  onLocation: (url: string, latitude?: unknown, longitude?: unknown) => void;
+  onDocument: (item: Message) => void;
 }) {
   const gestureStart = useRef({ x: 0, y: 0 });
   const replyTriggered = useRef(false);
   const body = displayBody(item);
+  const { width: viewportWidth } = useWindowDimensions();
+  const [imageSize, setImageSize] = useState({ width: 0, height: 0 });
+  const imageFrame = useMemo(() => {
+    const maxWidth = Math.min(viewportWidth * 0.72, 300);
+    const maxHeight = 420;
+    if (!imageSize.width || !imageSize.height) {
+      return {
+        width: Math.min(maxWidth, 300),
+        height: Math.min(maxHeight, 220),
+      };
+    }
+    const ratio = imageSize.width / imageSize.height;
+    let width = maxWidth;
+    let height = width / ratio;
+    if (height > maxHeight) {
+      height = maxHeight;
+      width = height * ratio;
+    }
+    return { width: Math.max(1, width), height: Math.max(1, height) };
+  }, [imageSize, viewportWidth]);
+  const standaloneMedia =
+    !item.meta.deleted &&
+    ["image", "audio", "video"].includes(item.message_type);
   const emoji =
     item.message_type === "text" && !item.meta.deleted && isEmojiOnly(body);
   const reactions = item.meta.reactions || {};
@@ -580,10 +856,19 @@ const MessageBubble = memo(function MessageBubble({
         delayLongPress={380}
         style={[
           styles.messageBubble,
+          standaloneMedia && styles.mediaMessageBubble,
           emoji && styles.emojiBubble,
           {
-            backgroundColor: own ? colors.primary : colors.surface,
-            borderColor: own ? colors.primary : colors.border,
+            backgroundColor: standaloneMedia
+              ? "transparent"
+              : own
+                ? colors.primary
+                : colors.surface,
+            borderColor: standaloneMedia
+              ? "transparent"
+              : own
+                ? colors.primary
+                : colors.border,
           },
         ]}
       >
@@ -626,33 +911,129 @@ const MessageBubble = memo(function MessageBubble({
           >
             This message was deleted
           </Text>
-        ) : item.message_type === "image" && mediaUrl ? (
-          <Pressable onPress={() => onImage(item, mediaUrl)}>
-            <Image
-              source={{ uri: mediaUrl }}
-              style={styles.imageMessage}
-              resizeMode="cover"
-            />
-            {body ? (
-              <Text
+        ) : item.message_type === "image" ? (
+          <Pressable
+            disabled={!mediaUrl}
+            onPress={() => {
+              if (mediaUrl) onImage(item, mediaUrl);
+            }}
+          >
+            {mediaUrl ? (
+              <Image
+                source={{ uri: mediaUrl, cache: "force-cache" }}
+                style={[styles.imageMessage, imageFrame]}
+                resizeMode="contain"
+                fadeDuration={0}
+                onLoad={(event) => {
+                  const source = event.nativeEvent.source;
+                  if (source?.width > 0 && source?.height > 0) {
+                    setImageSize({
+                      width: source.width,
+                      height: source.height,
+                    });
+                  }
+                }}
+              />
+            ) : (
+              <View
                 style={[
-                  styles.caption,
-                  { color: own ? "#fff" : colors.textPrimary },
+                  styles.imagePlaceholder,
+                  {
+                    width: imageFrame.width,
+                    height: imageFrame.height,
+                    backgroundColor: colors.disabledBackground,
+                  },
                 ]}
               >
-                {body}
-              </Text>
+                <ActivityIndicator size="small" color={colors.textSecondary} />
+              </View>
+            )}
+            {item.body?.trim() ? (
+              <View
+                style={[
+                  styles.captionContainer,
+                  {
+                    backgroundColor: own ? colors.primary : colors.surface,
+                    borderColor: own ? colors.primary : colors.border,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.caption,
+                    { color: own ? "#fff" : colors.textPrimary },
+                  ]}
+                >
+                  {item.body.trim()}
+                </Text>
+              </View>
             ) : null}
           </Pressable>
-        ) : item.message_type === "audio" && mediaUrl ? (
-          <AudioBubble uri={mediaUrl} own={own} colors={colors} />
-        ) : item.message_type === "video" && mediaUrl ? (
-          <VideoBubble uri={mediaUrl} own={own} colors={colors} />
+        ) : item.message_type === "audio" ? (
+          mediaUrl ? (
+            <AudioBubble uri={mediaUrl} own={own} colors={colors} />
+          ) : (
+            <View
+              style={[
+                styles.audioBubble,
+                {
+                  backgroundColor: own ? colors.primary : colors.surface,
+                  borderColor: own ? colors.primary : colors.border,
+                },
+              ]}
+            >
+              <View style={styles.audioPlay}>
+                <ActivityIndicator
+                  size="small"
+                  color={own ? "#fff" : colors.primary}
+                />
+              </View>
+              <Text
+                style={[
+                  styles.audioTitle,
+                  { color: own ? "#fff" : colors.textPrimary },
+                ]}
+                numberOfLines={1}
+              >
+                Loading voice message…
+              </Text>
+            </View>
+          )
+        ) : item.message_type === "video" ? (
+          mediaUrl ? (
+            <VideoBubble uri={mediaUrl} own={own} colors={colors} />
+          ) : (
+            <View
+              style={[
+                styles.videoBubble,
+                styles.videoPlaceholder,
+                {
+                  width: 250,
+                  height: 190,
+                  backgroundColor: colors.disabledBackground,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <ActivityIndicator size="small" color={colors.textSecondary} />
+            </View>
+          )
         ) : activity?.kind === "location" ? (
           <Pressable
-            onPress={() =>
-              activity.payload?.url && Linking.openURL(activity.payload.url)
-            }
+            onPress={() => {
+              const url =
+                createMapsUrl(
+                  activity.payload?.latitude,
+                  activity.payload?.longitude,
+                ) || activity.payload?.url;
+              if (typeof url === "string" && url) {
+                onLocation(
+                  url,
+                  activity.payload?.latitude,
+                  activity.payload?.longitude,
+                );
+              }
+            }}
             style={styles.locationCard}
           >
             <Ionicons
@@ -684,8 +1065,10 @@ const MessageBubble = memo(function MessageBubble({
           </Pressable>
         ) : activity?.kind === "document" ? (
           <Pressable
-            onPress={() => mediaUrl && Linking.openURL(mediaUrl)}
+            onPress={() => onDocument(item)}
             style={styles.locationCard}
+            accessibilityRole="button"
+            accessibilityLabel={`Open ${activity.payload?.name || "attachment"}`}
           >
             <Ionicons
               name="document-text-outline"
@@ -791,7 +1174,13 @@ const MessageBubble = memo(function MessageBubble({
           <Text
             style={[
               styles.editedText,
-              { color: own ? "rgba(255,255,255,.65)" : colors.textSecondary },
+              {
+                color: standaloneMedia
+                  ? colors.textSecondary
+                  : own
+                    ? "rgba(255,255,255,.65)"
+                    : colors.textSecondary,
+              },
             ]}
           >
             edited
@@ -802,7 +1191,13 @@ const MessageBubble = memo(function MessageBubble({
           <Text
             style={[
               styles.messageTime,
-              { color: own ? "rgba(255,255,255,.72)" : colors.textSecondary },
+              {
+                color: standaloneMedia
+                  ? colors.textSecondary
+                  : own
+                    ? "rgba(255,255,255,.72)"
+                    : colors.textSecondary,
+              },
             ]}
           >
             {formatTime(item.created_at)}
@@ -884,15 +1279,50 @@ export default function PrivateChatScreen() {
   const cameraLongPressRef = useRef(false);
   const videoStartedAtRef = useRef<number | null>(null);
   const [selectedMessage, setSelectedMessage] = useState<Message | null>(null);
-  const [reactionMessage, setReactionMessage] = useState<Message | null>(null);
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
-  const [reactionVisible, setReactionVisible] = useState(false);
   const [searchVisible, setSearchVisible] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [searchIndex, setSearchIndex] = useState(0);
   const [menuVisible, setMenuVisible] = useState(false);
+  const menuSheetTranslateY = useRef(new Animated.Value(0)).current;
+  const menuSheetPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_event, gesture) =>
+          gesture.dy > 5 && Math.abs(gesture.dy) > Math.abs(gesture.dx),
+        onPanResponderMove: (_event, gesture) => {
+          if (gesture.dy > 0) menuSheetTranslateY.setValue(gesture.dy);
+        },
+        onPanResponderRelease: (_event, gesture) => {
+          if (gesture.dy > 90 || gesture.vy > 0.8) {
+            Animated.timing(menuSheetTranslateY, {
+              toValue: 500,
+              duration: 170,
+              useNativeDriver: true,
+            }).start(() => {
+              menuSheetTranslateY.setValue(0);
+              setMenuVisible(false);
+            });
+          } else {
+            Animated.spring(menuSheetTranslateY, {
+              toValue: 0,
+              useNativeDriver: true,
+              bounciness: 3,
+            }).start();
+          }
+        },
+        onPanResponderTerminate: () => {
+          Animated.spring(menuSheetTranslateY, {
+            toValue: 0,
+            useNativeDriver: true,
+          }).start();
+        },
+      }),
+    [menuSheetTranslateY],
+  );
   const [attachmentVisible, setAttachmentVisible] = useState(false);
   const [eventVisible, setEventVisible] = useState(false);
   const [eventTitle, setEventTitle] = useState("");
@@ -900,19 +1330,44 @@ export default function PrivateChatScreen() {
   const [emojiVisible, setEmojiVisible] = useState(false);
   const [editMessageValue, setEditMessageValue] = useState("");
   const [editVisible, setEditVisible] = useState(false);
-  const [incomingCall, setIncomingCall] = useState<{
-    id: string;
-    requesterId: string;
-    callType: "voice" | "video" | "phone";
-  } | null>(null);
+  const [incomingCall, setIncomingCall] = useState<IncomingCall | null>(null);
+  const [activeCall, setActiveCall] = useState<ActiveCall | null>(null);
+  const [callElapsedSeconds, setCallElapsedSeconds] = useState(0);
+  const [callBusy, setCallBusy] = useState(false);
+  const callActionLockRef = useRef(false);
+  const activeCallStartedAtRef = useRef<number | null>(null);
   const [floatingDate, setFloatingDate] = useState("");
   const [showJump, setShowJump] = useState(false);
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
-  const [profileModalVisible, setProfileModalVisible] = useState(false);
+  const [pendingMedia, setPendingMedia] = useState<PendingMedia | null>(null);
+  const [mediaCaption, setMediaCaption] = useState("");
+  const [cameraChoiceVisible, setCameraChoiceVisible] = useState(false);
+  const autoRecordVideoRef = useRef(false);
+  const [deleteChoiceMessage, setDeleteChoiceMessage] =
+    useState<Message | null>(null);
+  const hiddenForMeRef = useRef<Set<string>>(new Set());
   const [blockedByMe, setBlockedByMe] = useState(false);
   const [blockedByThem, setBlockedByThem] = useState(false);
   const [themeVisible, setThemeVisible] = useState(false);
   const [chatAccent, setChatAccent] = useState<string | null>(null);
+  const messageColors = useMemo(
+    () => ({ ...colors, primary: chatAccent || colors.primary }),
+    [colors, chatAccent],
+  );
+  const [chatBackgroundColor, setChatBackgroundColor] = useState<string | null>(
+    null,
+  );
+  const [chatWallpaperUrl, setChatWallpaperUrl] = useState<string | null>(null);
+  const [notice, setNotice] = useState<NoticeState | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmState | null>(null);
+  const [forwardVisible, setForwardVisible] = useState(false);
+  const [forwardMessageTarget, setForwardMessageTarget] =
+    useState<Message | null>(null);
+  const [forwardTargets, setForwardTargets] = useState<ForwardTarget[]>([]);
+  const [forwardSearch, setForwardSearch] = useState("");
+  const [forwardLoading, setForwardLoading] = useState(false);
+  const [messageReactions, setMessageReactions] = useState<ReactionMap>({});
 
   const listRef = useRef<FlatList<ListItem> | null>(null);
   const cameraRef = useRef<CameraView | null>(null);
@@ -925,9 +1380,85 @@ export default function PrivateChatScreen() {
   const messageMapRef = useRef(new Map<string, Message>());
   const channelRef = useRef<any>(null);
 
+  useEffect(() => {
+    if (!activeCall) {
+      activeCallStartedAtRef.current = null;
+      setCallElapsedSeconds(0);
+      return;
+    }
+
+    if (activeCall.status === "accepted") {
+      if (activeCallStartedAtRef.current === null) {
+        activeCallStartedAtRef.current =
+          new Date(activeCall.createdAt).getTime() || Date.now();
+      }
+
+      const tick = () => {
+        const started = activeCallStartedAtRef.current ?? Date.now();
+        setCallElapsedSeconds(
+          Math.max(0, Math.floor((Date.now() - started) / 1000)),
+        );
+      };
+
+      tick();
+      const interval = setInterval(tick, 1000);
+      return () => clearInterval(interval);
+    }
+
+    activeCallStartedAtRef.current = null;
+    setCallElapsedSeconds(0);
+  }, [activeCall?.id, activeCall?.status]);
+
   const handleBack = useCallback(() => {
     router.replace("/(app)/(tabs)/messages");
   }, []);
+
+  const showNotice = useCallback(
+    (
+      title: string,
+      message: string,
+      tone: NoticeTone = "info",
+      action?: { label: string; onPress: () => void },
+    ) => {
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+      }
+
+      setNotice({
+        title,
+        message,
+        tone,
+        actionLabel: action?.label,
+        onAction: action?.onPress,
+      });
+
+      noticeTimerRef.current = setTimeout(
+        () => setNotice(null),
+        action ? 5200 : 3600,
+      );
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showConfirm = useCallback(
+    (state: ConfirmState) => setConfirmDialog(state),
+    [],
+  );
+
+  const openOtherProfile = useCallback(() => {
+    if (!otherPerson?.id) return;
+    setMenuVisible(false);
+    router.push(`/(app)/profile/${otherPerson.id}` as any);
+  }, [otherPerson?.id]);
 
   useFocusEffect(
     useCallback(() => {
@@ -979,12 +1510,7 @@ export default function PrivateChatScreen() {
     async (background = false) => {
       if (!chatId) return;
       const cached = cache.get(chatId);
-      if (cached && !loading) {
-        setChat(cached.chat);
-        setOtherPerson(cached.otherPerson);
-        setOtherAvatarUrl(cached.otherAvatarUrl);
-        setMessages(cached.messages);
-      } else if (cached) {
+      if (cached) {
         setChat(cached.chat);
         setOtherPerson(cached.otherPerson);
         setOtherAvatarUrl(cached.otherAvatarUrl);
@@ -995,11 +1521,20 @@ export default function PrivateChatScreen() {
       }
 
       try {
-        const { data: auth, error: authError } = await supabase.auth.getUser();
-        if (authError) throw authError;
-        if (!auth.user) throw new Error("No authenticated user.");
-        currentUserRef.current = auth.user.id;
-        setCurrentUserId(auth.user.id);
+        const { data: sessionData, error: sessionError } =
+          await supabase.auth.getSession();
+        if (sessionError) throw sessionError;
+        let user = sessionData.session?.user ?? null;
+        if (!user) {
+          const { data: userData, error: userError } =
+            await supabase.auth.getUser();
+          if (userError) throw userError;
+          user = userData.user;
+        }
+        if (!user) throw new Error("No authenticated user.");
+        const authenticatedUserId = user.id;
+        currentUserRef.current = authenticatedUserId;
+        setCurrentUserId(authenticatedUserId);
 
         const [
           { data: chatData, error: chatError },
@@ -1032,57 +1567,71 @@ export default function PrivateChatScreen() {
         const chatValue = chatData as Chat;
         const memberIds = (memberRows ?? [])
           .map((row: any) => row.user_id)
-          .filter((id: unknown): id is string => typeof id === "string" && Boolean(id));
+          .filter(
+            (id: unknown): id is string =>
+              typeof id === "string" && Boolean(id),
+          );
 
         let memberProfiles: Profile[] = [];
         if (memberIds.length) {
           const { data: profileRows, error: profileError } = await supabase
             .from("profiles")
-            .select("id, display_name, username, profile_photo_url, bio, city, status")
+            .select(
+              "id, display_name, username, profile_photo_url, bio, city, status",
+            )
             .in("id", memberIds);
 
           if (profileError) throw profileError;
           memberProfiles = (profileRows ?? []) as Profile[];
         }
 
-        const otherId = memberIds.find((id) => id !== auth.user.id) ?? null;
+        const otherId =
+          memberIds.find((id: string) => id !== authenticatedUserId) ?? null;
         const other =
           memberProfiles.find((profile) => profile.id === otherId) ?? null;
         const me =
-          memberProfiles.find((profile) => profile.id === auth.user.id) ?? null;
-        const resolvedOtherAvatar = other
-          ? await resolveProfileImage(profileAvatar(other))
-          : null;
+          memberProfiles.find(
+            (profile) => profile.id === authenticatedUserId,
+          ) ?? null;
+        const resolvedOtherAvatar = other ? null : null;
 
         if (otherId) {
-          try {
-            const { data: blockRows } = await supabase
-              .from("user_blocks")
-              .select("blocker_id, blocked_id")
-              .or(
-                `blocker_id.eq.${auth.user.id},blocked_id.eq.${auth.user.id}`,
+          // Block status is secondary UI state. Fetch it in the background so
+          // the chat and recent messages can paint without waiting for it.
+          void (async () => {
+            try {
+              const { data: blockRows } = await supabase
+                .from("user_blocks")
+                .select("blocker_id, blocked_id")
+                .or(
+                  `blocker_id.eq.${authenticatedUserId},blocked_id.eq.${authenticatedUserId}`,
+                );
+              const row = (blockRows ?? []).find(
+                (candidate: any) =>
+                  (candidate.blocker_id === authenticatedUserId &&
+                    candidate.blocked_id === otherId) ||
+                  (candidate.blocker_id === otherId &&
+                    candidate.blocked_id === authenticatedUserId),
               );
-            const row = (blockRows ?? []).find(
-              (candidate: any) =>
-                (candidate.blocker_id === auth.user.id &&
-                  candidate.blocked_id === otherId) ||
-                (candidate.blocker_id === otherId &&
-                  candidate.blocked_id === auth.user.id),
-            );
-            setBlockedByMe(Boolean(row && row.blocker_id === auth.user.id));
-            setBlockedByThem(Boolean(row && row.blocker_id === otherId));
-          } catch {
-            setBlockedByMe(false);
-            setBlockedByThem(false);
-          }
+              setBlockedByMe(
+                Boolean(row && row.blocker_id === authenticatedUserId),
+              );
+              setBlockedByThem(Boolean(row && row.blocker_id === otherId));
+            } catch {
+              setBlockedByMe(false);
+              setBlockedByThem(false);
+            }
+          })();
         }
 
-        const normalized = (messageRows ?? []).map((row: any) => {
-          const sender =
-            memberProfiles.find((profile) => profile.id === row.sender_id) ??
-            null;
-          return normalizeMessage(row, sender);
-        });
+        const normalized = (messageRows ?? [])
+          .map((row: any) => {
+            const sender =
+              memberProfiles.find((profile) => profile.id === row.sender_id) ??
+              null;
+            return normalizeMessage(row, sender);
+          })
+          .filter((item) => !hiddenForMeRef.current.has(item.id));
 
         const visibleCache = {
           chat: chatValue,
@@ -1103,45 +1652,132 @@ export default function PrivateChatScreen() {
         messageMapRef.current = new Map(
           normalized.map((item) => [item.id, item]),
         );
-        await hydrateMedia(normalized);
+        setLoading(false);
+        void (async () => {
+          if (!other) return;
+          const signed = await resolveProfileImage(profileAvatar(other));
+          if (signed) setOtherAvatarUrl(signed);
+        })();
+        void hydrateMedia(normalized.slice(-80));
+        void (async () => {
+          try {
+            const messageIds = normalized.map((item) => item.id);
+            if (!messageIds.length) return;
+            const { data: reactionRows } = await (supabase as any)
+              .from("private_message_reactions")
+              .select("message_id, user_id, emoji")
+              .in("message_id", messageIds);
+            const reactionMap: ReactionMap = {};
+            for (const row of (reactionRows || []) as ReactionRow[]) {
+              reactionMap[row.message_id] ||= {};
+              reactionMap[row.message_id][row.emoji] ||= [];
+              if (
+                !reactionMap[row.message_id][row.emoji].includes(row.user_id)
+              ) {
+                reactionMap[row.message_id][row.emoji].push(row.user_id);
+              }
+            }
+            setMessageReactions(reactionMap);
+            if (Object.keys(reactionMap).length) {
+              setMessages((current) =>
+                current.map((item: Message) => {
+                  const messageReactionMap = reactionMap[item.id];
+                  if (!messageReactionMap) return item;
+                  return {
+                    ...item,
+                    meta: {
+                      ...item.meta,
+                      reactions: {
+                        ...(item.meta.reactions || {}),
+                        ...messageReactionMap,
+                      },
+                    },
+                  };
+                }),
+              );
+            }
+          } catch {
+            // Reaction history is secondary data; the chat stays usable if unavailable.
+          }
+        })();
 
         const unreadIds = normalized
-          .filter((item) => item.sender_id !== auth.user.id && !item.read_at)
+          .filter(
+            (item) => item.sender_id !== authenticatedUserId && !item.read_at,
+          )
           .map((item) => item.id);
         if (unreadIds.length) {
-          await (supabase as any).rpc("mark_private_messages_read", {
-            p_chat_id: chatId,
-          });
+          void (async () => {
+            try {
+              await (supabase as any).rpc("mark_private_messages_read", {
+                p_chat_id: chatId,
+              });
+            } catch {
+              // Read receipts never block first paint of the chat.
+            }
+          })();
+
           const readAt = new Date().toISOString();
-          const next = normalized.map((item) =>
-            unreadIds.includes(item.id)
-              ? { ...item, read_at: readAt }
-              : item,
-          );
-          setMessages(next);
-          messageMapRef.current = new Map(next.map((item) => [item.id, item]));
+          setMessages((current) => {
+            const next = current.map((item) =>
+              unreadIds.includes(item.id) ? { ...item, read_at: readAt } : item,
+            );
+            messageMapRef.current = new Map(
+              next.map((item) => [item.id, item]),
+            );
+            return next;
+          });
         }
       } catch (error: any) {
         console.error("[1Go] Private chat load failed:", error);
         if (!cached)
-          Alert.alert(
+          showNotice(
             "Unable to open chat",
             "This conversation could not be loaded.",
-            [{ text: "Back to Messages", onPress: handleBack }],
+            "danger",
+            { label: "Back to Messages", onPress: handleBack },
           );
       } finally {
         if (!cached || !background) setLoading(false);
       }
     },
-    [chatId, handleBack, hydrateMedia, loading],
+    [chatId, handleBack, hydrateMedia, showNotice],
   );
 
   useEffect(() => {
     if (!chatId) return;
     void loadChat(false);
-    const timer = setTimeout(() => void loadChat(true), 300);
-    return () => clearTimeout(timer);
-  }, [chatId]);
+  }, [chatId, loadChat]);
+
+  useEffect(() => {
+    if (!chatId || !currentUserId) return;
+    let cancelled = false;
+    const run = async () => {
+      try {
+        const { data } = await (supabase as any)
+          .from("conversation_preferences")
+          .select("wallpaper_url, wallpaper_color")
+          .eq("user_id", currentUserId)
+          .eq("conversation_type", "message")
+          .eq("conversation_id", chatId)
+          .maybeSingle();
+        if (cancelled || !data) return;
+        setChatBackgroundColor(data.wallpaper_color || null);
+        if (data.wallpaper_url) {
+          const signed = await signMedia(data.wallpaper_url);
+          if (!cancelled) setChatWallpaperUrl(signed);
+        } else if (!cancelled) {
+          setChatWallpaperUrl(null);
+        }
+      } catch {
+        // Appearance is optional and must never block chat rendering.
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [chatId, currentUserId]);
 
   useEffect(() => {
     if (!chatId) return;
@@ -1158,6 +1794,7 @@ export default function PrivateChatScreen() {
         },
         async (payload) => {
           const row: any = payload.new;
+          if (hiddenForMeRef.current.has(row.id)) return;
           const profile =
             row.sender_id === currentUserRef.current
               ? currentProfile
@@ -1235,6 +1872,78 @@ export default function PrivateChatScreen() {
             });
         },
       )
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "private_message_reactions",
+          filter: `chat_id=eq.${chatId}`,
+        },
+        (payload) => {
+          const row = payload.new as ReactionRow;
+          setMessageReactions((current: ReactionMap): ReactionMap => {
+            const messageReactions = current[row.message_id] || {};
+            const emojiUsers = messageReactions[row.emoji] || [];
+            const next: ReactionMap = {
+              ...current,
+              [row.message_id]: {
+                ...messageReactions,
+                [row.emoji]: [...new Set([...emojiUsers, row.user_id])],
+              },
+            };
+            setMessages((items) =>
+              items.map((item) =>
+                item.id === row.message_id
+                  ? {
+                      ...item,
+                      meta: { ...item.meta, reactions: next[row.message_id] },
+                    }
+                  : item,
+              ),
+            );
+            return next;
+          });
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "DELETE",
+          schema: "public",
+          table: "private_message_reactions",
+          filter: `chat_id=eq.${chatId}`,
+        },
+        (payload) => {
+          const row = payload.old as ReactionRow;
+          setMessageReactions((current: ReactionMap): ReactionMap => {
+            const messageReactions = current[row.message_id] || {};
+            const remaining = (messageReactions[row.emoji] || []).filter(
+              (userId: string) => userId !== row.user_id,
+            );
+            const nextEmojiMap: Record<string, string[]> = {
+              ...messageReactions,
+            };
+            if (remaining.length) nextEmojiMap[row.emoji] = remaining;
+            else delete nextEmojiMap[row.emoji];
+            const next: ReactionMap = {
+              ...current,
+              [row.message_id]: nextEmojiMap,
+            };
+            setMessages((items) =>
+              items.map((item) =>
+                item.id === row.message_id
+                  ? {
+                      ...item,
+                      meta: { ...item.meta, reactions: next[row.message_id] },
+                    }
+                  : item,
+              ),
+            );
+            return next;
+          });
+        },
+      )
       .subscribe();
     channelRef.current = channel;
     return () => {
@@ -1243,30 +1952,255 @@ export default function PrivateChatScreen() {
     };
   }, [chatId, currentProfile, hydrateMedia, otherPerson]);
 
+  const findActiveCall = useCallback(async () => {
+    if (!currentUserId) return null;
+
+    const { data, error } = await (supabase as any)
+      .from("private_call_requests")
+      .select(
+        "id, chat_id, requester_id, responder_id, call_type, status, created_at",
+      )
+      .or(`requester_id.eq.${currentUserId},responder_id.eq.${currentUserId}`)
+      .in("status", ["pending", "accepted"])
+      .order("created_at", { ascending: false })
+      .limit(25);
+
+    if (error) throw error;
+
+    const rows = (data ?? []) as Array<{
+      id: string;
+      chat_id: string;
+      requester_id: string;
+      responder_id: string | null;
+      call_type: "voice" | "video" | "phone";
+      status: "pending" | "accepted";
+      created_at: string;
+    }>;
+
+    if (!rows.length) return null;
+
+    const now = Date.now();
+
+    // Keep one accepted call above all pending requests. Otherwise keep the
+    // newest pending request. This also cleans up duplicate/stale call rows
+    // created by previous UI versions.
+    const accepted = rows.filter((row) => row.status === "accepted");
+    const pending = rows.filter((row) => row.status === "pending");
+
+    const stalePending = pending.filter((row) => {
+      const createdAt = new Date(row.created_at).getTime();
+      return Number.isFinite(createdAt) && now - createdAt > 2 * 60 * 1000;
+    });
+
+    if (stalePending.length) {
+      await Promise.all(
+        stalePending.map((row) =>
+          (supabase as any)
+            .from("private_call_requests")
+            .update({
+              status: "cancelled",
+              responded_at: new Date().toISOString(),
+            })
+            .eq("id", row.id)
+            .eq("status", "pending"),
+        ),
+      );
+    }
+
+    const freshPending = pending.filter(
+      (row) => !stalePending.some((stale) => stale.id === row.id),
+    );
+
+    const winner = accepted[0] ?? freshPending[0] ?? null;
+
+    if (!winner) return null;
+
+    const duplicates = rows.filter((row) => row.id !== winner.id);
+    if (duplicates.length) {
+      await Promise.all(
+        duplicates.map((row) =>
+          (supabase as any)
+            .from("private_call_requests")
+            .update({
+              status: row.status === "accepted" ? "ended" : "cancelled",
+              responded_at: new Date().toISOString(),
+            })
+            .eq("id", row.id)
+            .in("status", ["pending", "accepted"]),
+        ),
+      );
+    }
+
+    return winner;
+  }, [currentUserId]);
+
+  const endActiveCall = useCallback(async () => {
+    const call = activeCall;
+    if (!call || callBusy) return;
+
+    setCallBusy(true);
+
+    try {
+      const nextStatus = call.status === "calling" ? "cancelled" : "ended";
+
+      const { error } = await (supabase as any)
+        .from("private_call_requests")
+        .update({
+          status: nextStatus,
+          responded_at: new Date().toISOString(),
+        })
+        .eq("id", call.id)
+        .in("status", ["pending", "accepted"]);
+
+      if (error) throw error;
+
+      setActiveCall(null);
+      activeCallStartedAtRef.current = null;
+      setCallElapsedSeconds(0);
+
+      showNotice(
+        nextStatus === "cancelled" ? "Call cancelled" : "Call ended",
+        nextStatus === "cancelled"
+          ? "The call request was cancelled."
+          : "The call has ended.",
+        "info",
+      );
+    } catch (error: any) {
+      showNotice(
+        "Call could not end",
+        error?.message || "Please try again.",
+        "danger",
+      );
+    } finally {
+      setCallBusy(false);
+    }
+  }, [activeCall, callBusy, showNotice]);
+
+  const hydrateActiveCall = useCallback(async () => {
+    if (!currentUserId) return;
+
+    try {
+      const row = await findActiveCall();
+
+      if (!row) {
+        setActiveCall(null);
+        return;
+      }
+
+      const outgoing = row.requester_id === currentUserId;
+      const peerId = outgoing ? row.responder_id : row.requester_id;
+
+      if (!peerId || peerId === currentUserId) return;
+
+      const { data: peer } = await supabase
+        .from("profiles")
+        .select(
+          "id, display_name, username, profile_photo_url, bio, city, status",
+        )
+        .eq("id", peerId)
+        .maybeSingle();
+
+      const resolvedPeer = (peer ??
+        (peerId === otherPerson?.id ? otherPerson : null)) as Profile | null;
+
+      if (row.status === "pending" && !outgoing) {
+        setIncomingCall({
+          id: row.id,
+          chatId: row.chat_id,
+          requesterId: row.requester_id,
+          requester: resolvedPeer,
+          callType: row.call_type,
+        });
+        setActiveCall(null);
+        return;
+      }
+
+      setActiveCall({
+        id: row.id,
+        chatId: row.chat_id,
+        peerId,
+        peer: resolvedPeer,
+        callType: row.call_type,
+        status: row.status === "accepted" ? "accepted" : "calling",
+        minimized: row.chat_id !== chatId,
+        createdAt: row.created_at,
+      });
+    } catch {
+      // Call state is secondary to the chat. Do not block chat rendering.
+    }
+  }, [chatId, currentUserId, findActiveCall, otherPerson]);
+
   useEffect(() => {
-    if (!chatId) return;
+    if (!currentUserId) return;
+    void hydrateActiveCall();
+  }, [currentUserId, hydrateActiveCall]);
+
+  useEffect(() => {
+    if (!currentUserId) return;
+
     const channel = supabase
-      .channel(`private-call-${chatId}`)
+      .channel(`private-calls-user-${currentUserId}`)
       .on(
         "postgres_changes",
         {
           event: "INSERT",
           schema: "public",
           table: "private_call_requests",
-          filter: `chat_id=eq.${chatId}`,
         },
-        (payload) => {
-          const row: any = payload.new;
+        async (payload) => {
+          const row = payload.new as {
+            id?: string;
+            chat_id?: string;
+            requester_id?: string;
+            responder_id?: string | null;
+            call_type?: "voice" | "video" | "phone";
+            status?: string;
+          };
+
           if (
-            row.requester_id &&
-            row.requester_id !== currentUserRef.current &&
-            row.status === "pending"
+            !row.id ||
+            !row.chat_id ||
+            !row.requester_id ||
+            row.requester_id === currentUserId ||
+            row.status !== "pending" ||
+            !row.call_type
           ) {
+            return;
+          }
+
+          try {
+            const existing = await findActiveCall();
+
+            if (existing && existing.id !== row.id) {
+              await (supabase as any)
+                .from("private_call_requests")
+                .update({
+                  status: "declined",
+                  responder_id: currentUserId,
+                  responded_at: new Date().toISOString(),
+                })
+                .eq("id", row.id)
+                .eq("status", "pending");
+              return;
+            }
+
+            const { data: requester } = await supabase
+              .from("profiles")
+              .select(
+                "id, display_name, username, profile_photo_url, bio, city, status",
+              )
+              .eq("id", row.requester_id)
+              .maybeSingle();
+
             setIncomingCall({
               id: row.id,
+              chatId: row.chat_id,
               requesterId: row.requester_id,
+              requester: (requester ?? null) as Profile | null,
               callType: row.call_type,
             });
+          } catch {
+            // The request remains stored even if the incoming UI cannot hydrate.
           }
         },
       )
@@ -1276,95 +2210,139 @@ export default function PrivateChatScreen() {
           event: "UPDATE",
           schema: "public",
           table: "private_call_requests",
-          filter: `chat_id=eq.${chatId}`,
         },
         (payload) => {
-          const row: any = payload.new;
-          if (
-            row.requester_id === currentUserRef.current &&
-            row.status === "accepted"
-          ) {
-            Alert.alert(
-              "Call accepted",
-              "The other person accepted the call request.",
-            );
+          const row = payload.new as {
+            id?: string;
+            chat_id?: string;
+            requester_id?: string;
+            responder_id?: string | null;
+            call_type?: "voice" | "video" | "phone";
+            status?: string;
+            created_at?: string;
+          };
+
+          if (!row.id || !row.status) return;
+
+          if (activeCall?.id === row.id) {
+            if (row.status === "accepted") {
+              setActiveCall((current) =>
+                current
+                  ? {
+                      ...current,
+                      status: "accepted",
+                      minimized: false,
+                    }
+                  : current,
+              );
+              showNotice("Call accepted", "Connecting…", "success");
+            } else if (
+              row.status === "declined" ||
+              row.status === "cancelled" ||
+              row.status === "ended"
+            ) {
+              setActiveCall(null);
+              activeCallStartedAtRef.current = null;
+              setCallElapsedSeconds(0);
+              showNotice(
+                row.status === "declined"
+                  ? "Call declined"
+                  : row.status === "cancelled"
+                    ? "Call cancelled"
+                    : "Call ended",
+                row.status === "declined"
+                  ? "The other person declined the call."
+                  : row.status === "cancelled"
+                    ? "The call request was cancelled."
+                    : "The call has ended.",
+                row.status === "declined" ? "warning" : "info",
+              );
+            }
           }
-          if (
-            row.requester_id === currentUserRef.current &&
-            row.status === "declined"
-          ) {
-            Alert.alert(
-              "Call declined",
-              "The other person declined the call request.",
-            );
-          }
-          if (row.id === incomingCall?.id && row.status !== "pending")
+
+          if (incomingCall?.id === row.id && row.status !== "pending") {
             setIncomingCall(null);
+          }
         },
       )
       .subscribe();
+
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [chatId, incomingCall?.id]);
+  }, [
+    activeCall?.id,
+    currentUserId,
+    findActiveCall,
+    incomingCall?.id,
+    showNotice,
+  ]);
 
   const respondToCall = useCallback(
     async (requestId: string, status: "accepted" | "declined") => {
+      const call = incomingCall;
+      if (!call || !currentUserId || callBusy) return;
+
+      setCallBusy(true);
+
       try {
-        await supabase
+        if (status === "accepted") {
+          const existing = await findActiveCall();
+
+          if (existing && existing.id !== requestId) {
+            showNotice(
+              "Call already in progress",
+              "End the current call before accepting another one.",
+              "warning",
+            );
+            return;
+          }
+        }
+
+        const { data: updatedRows, error } = await (supabase as any)
           .from("private_call_requests")
           .update({
             status,
             responder_id: currentUserId,
             responded_at: new Date().toISOString(),
           })
-          .eq("id", requestId);
-        const label = status === "accepted" ? "Call accepted" : "Call declined";
-        if (chatId && currentUserId) {
-          const storedBody = encodeBody(label, {
-            kind: "call",
-            payload: {
-              status,
-              label,
-              type: incomingCall?.callType || "voice",
-            },
-          });
-          const { data, error } = await supabase
-            .from("private_messages")
-            .insert({
-              chat_id: chatId,
-              sender_id: currentUserId,
-              message_type: "text",
-              message_body: storedBody,
-              media_url: null,
-            })
-            .select(
-              "id, chat_id, sender_id, message_type, message_body, media_url, created_at, read_at",
-            )
-            .single();
-          if (error) throw error;
-          const item = normalizeMessage(data, currentProfile);
-          setMessages((current) => {
-            const next = [
-              ...current.filter((message) => !message.optimistic),
-              item,
-            ];
-            messageMapRef.current = new Map(
-              next.map((message) => [message.id, message]),
-            );
-            return next;
+          .eq("id", requestId)
+          .eq("status", "pending")
+          .select(
+            "id, chat_id, requester_id, responder_id, call_type, status, created_at",
+          )
+          .limit(1);
+
+        if (error) throw error;
+
+        const updated = updatedRows?.[0];
+        if (!updated) throw new Error("That call is no longer available.");
+
+        setIncomingCall(null);
+
+        if (status === "accepted") {
+          setActiveCall({
+            id: updated.id,
+            chatId: updated.chat_id,
+            peerId: call.requesterId,
+            peer: call.requester,
+            callType: call.callType,
+            status: "accepted",
+            minimized: false,
+            createdAt: updated.created_at,
           });
         }
       } catch (error: any) {
-        Alert.alert(
-          "Call request",
-          error?.message || "Could not update the call request.",
+        showNotice(
+          "Call action failed",
+          error?.message || "Please try again.",
+          "danger",
         );
       } finally {
-        setIncomingCall(null);
+        setCallBusy(false);
       }
     },
-    [chatId, currentProfile, currentUserId, incomingCall?.callType],
+    [callBusy, currentUserId, findActiveCall, incomingCall, showNotice],
   );
 
   useEffect(() => {
@@ -1483,9 +2461,12 @@ export default function PrivateChatScreen() {
         refreshCache(next);
         return next;
       });
+      if (item.message_type === "audio" || item.meta.kind === "document") {
+        void hydrateMedia([item]);
+      }
       return item;
     },
-    [chatId, currentProfile, currentUserId, refreshCache],
+    [chatId, currentProfile, currentUserId, hydrateMedia, refreshCache],
   );
 
   const sendText = useCallback(async () => {
@@ -1531,7 +2512,7 @@ export default function PrivateChatScreen() {
         current.filter((message) => message.id !== optimistic.id),
       );
       setMessageText(body);
-      Alert.alert("Message not sent", "Please try again.");
+      showNotice("Message not sent", "Please try again.", "danger");
     } finally {
       setSending(false);
     }
@@ -1543,15 +2524,17 @@ export default function PrivateChatScreen() {
     persistMessage,
     replyingTo,
     sending,
+    showNotice,
   ]);
 
   const startRecording = useCallback(async () => {
     try {
       const permission = await AudioModule.requestRecordingPermissionsAsync();
       if (!permission.granted) {
-        Alert.alert(
+        showNotice(
           "Microphone permission",
           "Microphone access is required to record a voice message.",
+          "warning",
         );
         return;
       }
@@ -1566,12 +2549,13 @@ export default function PrivateChatScreen() {
       setRecordingSeconds(0);
     } catch (error) {
       console.error("[1Go] Start recording failed:", error);
-      Alert.alert(
+      showNotice(
         "Recording unavailable",
         "The microphone could not be started.",
+        "danger",
       );
     }
-  }, [audioRecorder]);
+  }, [audioRecorder, showNotice]);
 
   const stopRecording = useCallback(
     async (cancel = false) => {
@@ -1617,9 +2601,10 @@ export default function PrivateChatScreen() {
         );
       } catch (error: any) {
         console.error("[1Go] Send audio failed:", error);
-        Alert.alert(
+        showNotice(
           "Voice message failed",
           error?.message || "Please try again.",
+          "danger",
         );
       }
     },
@@ -1630,163 +2615,392 @@ export default function PrivateChatScreen() {
       recording,
       recordingSeconds,
       replyingTo,
+      showNotice,
     ],
   );
 
   const sendImageAsset = useCallback(
-    async (asset: MediaAsset) => {
+    async (asset: MediaAsset, caption = "") => {
+      const senderId = currentUserRef.current;
+      if (!senderId || !chatId) throw new Error("Chat is not ready.");
+
+      const replySnapshot = replyingTo
+        ? {
+            id: replyingTo.id,
+            senderName: profileName(replyingTo.sender),
+            body: displayBody(replyingTo),
+            type: replyingTo.message_type,
+          }
+        : null;
+
+      const optimistic = {
+        ...makeOptimisticMessage({
+          chatId,
+          senderId,
+          type: "image",
+          body: caption || null,
+          mediaUrl: asset.uri,
+          sender: currentProfile,
+          replyTo: replySnapshot,
+        }),
+        optimistic: true,
+      };
+
+      setMessages((current) => [...current, optimistic]);
+      requestAnimationFrame(() =>
+        listRef.current?.scrollToEnd({ animated: true }),
+      );
+
       try {
-        setSending(true);
-        const senderId = currentUserRef.current;
-        if (!senderId) throw new Error("Your account session is not ready.");
-        const ext = (asset.mimeType || "image/jpeg").split("/")[1] || "jpg";
-        const path = `${chatId}/${senderId}/image-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+        const ext =
+          (asset.mimeType || "image/jpeg")
+            .split("/")[1]
+            ?.replace("jpeg", "jpg") || "jpg";
+
+        const path = `${chatId}/${senderId}/image-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 8)}.${ext}`;
+
         const stored = await uploadBinary(
           asset.uri,
           path,
           asset.mimeType || "image/jpeg",
         );
-        const replySnapshot = replyingTo
-          ? {
-              id: replyingTo.id,
-              senderName: profileName(replyingTo.sender),
-              body: displayBody(replyingTo),
-              type: replyingTo.message_type,
-            }
-          : null;
-        await persistMessage({
+
+        const item = await persistMessage({
           type: "image",
-          body: "",
+          body: caption || "",
           mediaUrl: stored,
-          meta: {
-            replyToId: replySnapshot?.id ?? null,
-            replyToSnapshot: replySnapshot,
-          },
+          meta: replySnapshot
+            ? {
+                replyToId: replySnapshot.id,
+                replyToSnapshot: {
+                  senderName: replySnapshot.senderName,
+                  body: replySnapshot.body,
+                  type: replySnapshot.type,
+                },
+              }
+            : {},
         });
+
+        setMessages((current) =>
+          current.filter((message) => message.id !== optimistic.id),
+        );
+
+        setMediaUrls((current) => ({
+          ...current,
+          [item.id]: asset.uri,
+        }));
+
+        void hydrateMedia([item]);
+
         setReplyingTo(null);
         requestAnimationFrame(() =>
           listRef.current?.scrollToEnd({ animated: true }),
         );
-      } catch (error: any) {
-        console.error("[1Go] Send image failed:", error);
-        Alert.alert("Image not sent", error?.message || "Please try again.");
-      } finally {
-        setSending(false);
+      } catch (error) {
+        setMessages((current) =>
+          current.filter((message) => message.id !== optimistic.id),
+        );
+        throw error;
       }
     },
-    [chatId, persistMessage, replyingTo],
+    [chatId, currentProfile, hydrateMedia, persistMessage, replyingTo],
   );
 
-  const pickPhoto = useCallback(async () => {
-    setAttachmentVisible(false);
-    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!permission.granted) {
-      Alert.alert(
-        "Photos permission",
-        "Photo library access is required to choose an image.",
-      );
-      return;
-    }
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ["images"] as any,
-      quality: 0.92,
-      allowsEditing: false,
-      selectionLimit: 1,
-    });
-    if (result.canceled || !result.assets?.[0]) return;
-    const asset = result.assets[0];
-    await sendImageAsset({
-      uri: asset.uri,
-      mimeType: asset.mimeType,
-      width: asset.width,
-      height: asset.height,
-      name: "photo",
-    });
-  }, []);
+  const sendVideoAsset = useCallback(
+    async (asset: PendingMedia, caption = "") => {
+      const senderId = currentUserRef.current;
+      if (!senderId || !chatId) throw new Error("Chat is not ready.");
 
-  const openCamera = useCallback(
-    async (mode: "photo" | "video") => {
-      setAttachmentVisible(false);
-      setCameraMode(mode);
-      const camera = cameraPermission?.granted
-        ? cameraPermission
-        : await requestCameraPermission();
-      if (!camera?.granted) {
-        Alert.alert("Camera permission", "Camera access is required.");
+      const replySnapshot = replyingTo
+        ? {
+            id: replyingTo.id,
+            senderName: profileName(replyingTo.sender),
+            body: displayBody(replyingTo),
+            type: replyingTo.message_type,
+          }
+        : null;
+
+      const optimistic = {
+        ...makeOptimisticMessage({
+          chatId,
+          senderId,
+          type: "video",
+          body: caption || null,
+          mediaUrl: asset.uri,
+          sender: currentProfile,
+          replyTo: replySnapshot,
+        }),
+        optimistic: true,
+      };
+
+      setMessages((current) => [...current, optimistic]);
+      requestAnimationFrame(() =>
+        listRef.current?.scrollToEnd({ animated: true }),
+      );
+
+      try {
+        const contentType =
+          asset.mimeType && asset.mimeType.includes("quicktime")
+            ? "video/quicktime"
+            : "video/mp4";
+        const ext = contentType === "video/quicktime" ? "mov" : "mp4";
+
+        const path = `${chatId}/${senderId}/video-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 8)}.${ext}`;
+
+        const stored = await uploadBinary(asset.uri, path, contentType);
+
+        const item = await persistMessage({
+          type: "video",
+          body: caption || "",
+          mediaUrl: stored,
+          meta: replySnapshot
+            ? {
+                replyToId: replySnapshot.id,
+                replyToSnapshot: {
+                  senderName: replySnapshot.senderName,
+                  body: replySnapshot.body,
+                  type: replySnapshot.type,
+                },
+              }
+            : {},
+        });
+
+        setMessages((current) =>
+          current.filter((message) => message.id !== optimistic.id),
+        );
+
+        setMediaUrls((current) => ({
+          ...current,
+          [item.id]: asset.uri,
+        }));
+
+        void hydrateMedia([item]);
+
+        setReplyingTo(null);
+        requestAnimationFrame(() =>
+          listRef.current?.scrollToEnd({ animated: true }),
+        );
+      } catch (error) {
+        setMessages((current) =>
+          current.filter((message) => message.id !== optimistic.id),
+        );
+        throw error;
+      }
+    },
+    [chatId, currentProfile, hydrateMedia, persistMessage, replyingTo],
+  );
+
+  const sendPendingMedia = useCallback(async () => {
+    const item = pendingMedia;
+    if (!item || sending) return;
+
+    setSending(true);
+
+    try {
+      if (item.kind === "image") {
+        await sendImageAsset(
+          {
+            uri: item.uri,
+            mimeType: item.mimeType,
+            width: item.width,
+            height: item.height,
+          },
+          mediaCaption.trim(),
+        );
+      } else {
+        await sendVideoAsset(item, mediaCaption.trim());
+      }
+
+      setPendingMedia(null);
+      setMediaCaption("");
+    } catch (error: any) {
+      showNotice(
+        item.kind === "image" ? "Photo not sent" : "Video not sent",
+        error?.message || "Please try again.",
+        "danger",
+      );
+    } finally {
+      setSending(false);
+    }
+  }, [
+    mediaCaption,
+    pendingMedia,
+    sending,
+    sendImageAsset,
+    sendVideoAsset,
+    showNotice,
+  ]);
+
+  const pickGalleryMedia = useCallback(async () => {
+    setAttachmentVisible(false);
+
+    try {
+      const permission =
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
+
+      if (!permission.granted) {
+        showNotice(
+          "Photos permission",
+          "Photo library access is required to choose media.",
+          "warning",
+        );
         return;
       }
-      if (mode === "video") {
-        const mic = microphonePermission?.granted
-          ? microphonePermission
-          : await requestMicrophonePermission();
-        if (!mic?.granted) {
-          Alert.alert(
-            "Microphone permission",
-            "Microphone access is required to record video.",
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images", "videos"] as any,
+        quality: 0.92,
+        allowsEditing: false,
+        selectionLimit: 1,
+      });
+
+      if (result.canceled || !result.assets?.[0]) return;
+
+      const asset = result.assets[0];
+      const isVideo =
+        asset.type === "video" || (asset.mimeType || "").startsWith("video/");
+
+      setMediaCaption("");
+      setPendingMedia({
+        kind: isVideo ? "video" : "image",
+        uri: asset.uri,
+        mimeType: asset.mimeType,
+        width: asset.width,
+        height: asset.height,
+        duration: asset.duration ?? undefined,
+      });
+    } catch (error: any) {
+      showNotice(
+        "Media unavailable",
+        error?.message || "Unable to choose media.",
+        "danger",
+      );
+    }
+  }, [showNotice]);
+
+  const openCamera = useCallback(
+    async (mode: "photo" | "video", autoRecord = false) => {
+      setAttachmentVisible(false);
+      setCameraChoiceVisible(false);
+
+      try {
+        const camera = cameraPermission?.granted
+          ? cameraPermission
+          : await requestCameraPermission();
+
+        if (!camera?.granted) {
+          showNotice(
+            "Camera permission",
+            "Camera access is required to use the camera.",
+            "warning",
           );
           return;
         }
+
+        if (mode === "video") {
+          const mic = microphonePermission?.granted
+            ? microphonePermission
+            : await requestMicrophonePermission();
+
+          if (!mic?.granted) {
+            showNotice(
+              "Microphone permission",
+              "Microphone access is required to record video with sound.",
+              "warning",
+            );
+            return;
+          }
+        }
+
+        autoRecordVideoRef.current = autoRecord && mode === "video";
+        setCameraMode(mode);
+        setCameraFacing("back");
+        setCameraReady(false);
+        setVideoRecording(false);
+        setCameraVisible(true);
+      } catch (error: any) {
+        showNotice(
+          "Camera unavailable",
+          error?.message || "Unable to open the camera.",
+          "danger",
+        );
       }
-      setCameraReady(false);
-      setVideoRecording(false);
-      setCameraVisible(true);
     },
     [
       cameraPermission,
       microphonePermission,
       requestCameraPermission,
       requestMicrophonePermission,
+      showNotice,
     ],
   );
 
   const takePhoto = useCallback(async () => {
-    try {
-      if (!cameraRef.current || !cameraReady || cameraMode !== "photo" || videoRecording) {
-        return;
-      }
-
-      const photo = await cameraRef.current.takePictureAsync({ quality: 0.92 });
-      if (!photo?.uri) return;
-
-      setCameraVisible(false);
-      setCameraReady(false);
-
-      await sendImageAsset({
-        uri: photo.uri,
-        mimeType: "image/jpeg",
-        width: photo.width,
-        height: photo.height,
-        name: "camera-photo.jpg",
-      });
-    } catch (error: any) {
-      Alert.alert("Photo failed", error?.message || "Please try again.");
-    }
-  }, [cameraMode, cameraReady, sendImageAsset, videoRecording]);
-
-  const toggleVideo = useCallback(async () => {
-    if (!cameraRef.current || cameraMode !== "video" || !cameraReady) return;
-
-    if (videoRecording) {
-      const startedAt = videoStartedAtRef.current ?? Date.now();
-      const elapsed = Date.now() - startedAt;
-      const minimumElapsed = 700;
-      if (elapsed < minimumElapsed) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, minimumElapsed - elapsed),
-        );
-      }
-      cameraRef.current.stopRecording();
+    if (
+      !cameraRef.current ||
+      !cameraReady ||
+      cameraMode !== "photo" ||
+      videoRecording
+    ) {
       return;
     }
 
     try {
-      // Give the native camera one render cycle after the modal/mode is ready.
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      if (!cameraRef.current || !cameraReady || cameraMode !== "video") return;
+      const photo = await cameraRef.current.takePictureAsync({
+        quality: 0.92,
+      });
 
+      if (!photo?.uri) return;
+
+      autoRecordVideoRef.current = false;
+      setCameraVisible(false);
+      setCameraReady(false);
+      setPendingMedia({
+        kind: "image",
+        uri: photo.uri,
+        mimeType: "image/jpeg",
+        width: photo.width ?? undefined,
+        height: photo.height ?? undefined,
+      });
+      setMediaCaption("");
+    } catch (error: any) {
+      showNotice(
+        "Photo failed",
+        error?.message || "Unable to capture the photo.",
+        "danger",
+      );
+    }
+  }, [cameraMode, cameraReady, showNotice, videoRecording]);
+
+  const startVideoRecording = useCallback(async () => {
+    if (
+      !cameraRef.current ||
+      !cameraReady ||
+      cameraMode !== "video" ||
+      videoRecording
+    ) {
+      return;
+    }
+
+    try {
       videoStartedAtRef.current = Date.now();
       setVideoRecording(true);
-      const result = await cameraRef.current.recordAsync({ maxDuration: 60 });
+
+      const result = await cameraRef.current.recordAsync({
+        maxDuration: 60,
+      });
+
+      const duration = Math.max(
+        1,
+        videoStartedAtRef.current
+          ? Math.floor((Date.now() - videoStartedAtRef.current) / 1000)
+          : 1,
+      );
+
       videoStartedAtRef.current = null;
       setVideoRecording(false);
 
@@ -1796,41 +3010,31 @@ export default function PrivateChatScreen() {
 
       setCameraVisible(false);
       setCameraReady(false);
-      setSending(true);
-
-      const senderId = currentUserRef.current;
-      if (!senderId) throw new Error("Your account session is not ready.");
-      const path = `${chatId}/${senderId}/video-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
-      const stored = await uploadBinary(result.uri, path, "video/mp4");
-      const replySnapshot = replyingTo
-        ? {
-            id: replyingTo.id,
-            senderName: profileName(replyingTo.sender),
-            body: displayBody(replyingTo),
-            type: replyingTo.message_type,
-          }
-        : null;
-      await persistMessage({
-        type: "video",
-        body: "",
-        mediaUrl: stored,
-        meta: {
-          replyToId: replySnapshot?.id ?? null,
-          replyToSnapshot: replySnapshot,
-        },
+      setPendingMedia({
+        kind: "video",
+        uri: result.uri,
+        mimeType: "video/mp4",
+        duration,
       });
-      setReplyingTo(null);
-      requestAnimationFrame(() =>
-        listRef.current?.scrollToEnd({ animated: true }),
-      );
+      setMediaCaption("");
     } catch (error: any) {
       videoStartedAtRef.current = null;
       setVideoRecording(false);
-      Alert.alert("Video failed", error?.message || "Please try again.");
-    } finally {
-      setSending(false);
+      showNotice(
+        "Video failed",
+        error?.message || "Unable to record video.",
+        "danger",
+      );
     }
-  }, [cameraMode, cameraReady, chatId, persistMessage, replyingTo, videoRecording]);
+  }, [cameraMode, cameraReady, showNotice, videoRecording]);
+
+  const toggleVideo = useCallback(async () => {
+    if (videoRecording) {
+      cameraRef.current?.stopRecording();
+      return;
+    }
+    await startVideoRecording();
+  }, [startVideoRecording, videoRecording]);
 
   const pickDocument = useCallback(async () => {
     setAttachmentVisible(false);
@@ -1878,20 +3082,25 @@ export default function PrivateChatScreen() {
       });
       setReplyingTo(null);
     } catch (error: any) {
-      Alert.alert("Document not sent", error?.message || "Please try again.");
+      showNotice(
+        "Document not sent",
+        error?.message || "Please try again.",
+        "danger",
+      );
     } finally {
       setSending(false);
     }
-  }, [chatId, persistMessage, replyingTo]);
+  }, [chatId, persistMessage, replyingTo, showNotice]);
 
   const sendLocation = useCallback(async () => {
     setAttachmentVisible(false);
     try {
       const permission = await Location.requestForegroundPermissionsAsync();
       if (permission.status !== "granted") {
-        Alert.alert(
+        showNotice(
           "Location permission",
           "Location access is required to share your location.",
+          "warning",
         );
         return;
       }
@@ -1899,7 +3108,8 @@ export default function PrivateChatScreen() {
         accuracy: Location.Accuracy.Balanced,
       });
       const { latitude, longitude } = position.coords;
-      const url = `https://maps.google.com/?q=${latitude},${longitude}`;
+      const url = createMapsUrl(latitude, longitude);
+      if (!url) throw new Error("The current location could not be prepared.");
       await persistMessage({
         type: "text",
         body: "Shared location",
@@ -1912,9 +3122,13 @@ export default function PrivateChatScreen() {
         listRef.current?.scrollToEnd({ animated: true }),
       );
     } catch (error: any) {
-      Alert.alert("Location not sent", error?.message || "Please try again.");
+      showNotice(
+        "Location not sent",
+        error?.message || "Please try again.",
+        "danger",
+      );
     }
-  }, [persistMessage]);
+  }, [persistMessage, showNotice]);
 
   const sendEvent = useCallback(async () => {
     if (!eventTitle.trim()) return;
@@ -1937,106 +3151,282 @@ export default function PrivateChatScreen() {
         listRef.current?.scrollToEnd({ animated: true }),
       );
     } catch (error: any) {
-      Alert.alert("Event not sent", error?.message || "Please try again.");
+      showNotice(
+        "Event not sent",
+        error?.message || "Please try again.",
+        "danger",
+      );
     }
-  }, [eventTitle, eventWhen, persistMessage]);
+  }, [eventTitle, eventWhen, persistMessage, showNotice]);
 
-  const blockUser = useCallback(async () => {
-    setMenuVisible(false);
+  const performBlockUser = useCallback(async () => {
     if (!currentUserId || !otherPerson?.id) return;
     try {
-      const { error } = await supabase
+      const existing = await supabase
         .from("user_blocks")
-        .insert({ blocker_id: currentUserId, blocked_id: otherPerson.id });
-      if (error) throw error;
+        .select("blocker_id, blocked_id")
+        .eq("blocker_id", currentUserId)
+        .eq("blocked_id", otherPerson.id)
+        .maybeSingle();
+      if (existing.error) throw existing.error;
+
+      if (!existing.data) {
+        const { error } = await supabase.from("user_blocks").insert({
+          blocker_id: currentUserId,
+          blocked_id: otherPerson.id,
+        });
+        if (error && error.code !== "23505") throw error;
+      }
+
       setBlockedByMe(true);
-      Alert.alert(
-        "User blocked",
-        "You will no longer be able to send messages in this conversation until you unblock them.",
+      showNotice(
+        "Person blocked",
+        `${profileName(otherPerson)} has been blocked. You can unblock them from this chat menu at any time.`,
+        "success",
       );
     } catch (error: any) {
-      Alert.alert(
+      showNotice(
         "Block failed",
-        error?.message || "Apply the private-chat database migration first.",
+        error?.message || "We could not update the block status.",
+        "danger",
       );
     }
-  }, [currentUserId, otherPerson?.id]);
+  }, [currentUserId, otherPerson, showNotice]);
 
-  const reportUser = useCallback(async () => {
+  const requestBlockUser = useCallback(() => {
+    setMenuVisible(false);
+    if (!currentUserId || !otherPerson?.id) return;
+    showConfirm({
+      title: "Block this person?",
+      message: `You will stop receiving messages from ${profileName(otherPerson)}. You can unblock them later from this chat menu.`,
+      confirmLabel: "Block person",
+      danger: true,
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        await performBlockUser();
+      },
+    });
+  }, [currentUserId, otherPerson, performBlockUser, showConfirm]);
+
+  const unblockUser = useCallback(() => {
+    setMenuVisible(false);
+    if (!currentUserId || !otherPerson?.id) return;
+    showConfirm({
+      title: "Unblock this person?",
+      message: `${profileName(otherPerson)} will be able to message you again if other chat controls allow it.`,
+      confirmLabel: "Unblock",
+      onConfirm: async () => {
+        try {
+          const { error } = await supabase
+            .from("user_blocks")
+            .delete()
+            .eq("blocker_id", currentUserId)
+            .eq("blocked_id", otherPerson.id);
+          if (error) throw error;
+          setBlockedByMe(false);
+          setConfirmDialog(null);
+          showNotice(
+            "Person unblocked",
+            `${profileName(otherPerson)} has been unblocked.`,
+            "success",
+          );
+        } catch (error: any) {
+          setConfirmDialog(null);
+          showNotice(
+            "Unblock failed",
+            error?.message || "We could not remove the block.",
+            "danger",
+          );
+        }
+      },
+    });
+  }, [currentUserId, otherPerson, showConfirm, showNotice]);
+
+  const reportUser = useCallback(() => {
     setMenuVisible(false);
     if (!currentUserId || !otherPerson?.id || !chatId) return;
-    try {
-      const { error } = await supabase.from("private_chat_reports").insert({
-        chat_id: chatId,
-        reporter_id: currentUserId,
-        reported_user_id: otherPerson.id,
-        reason: "Reported from private chat",
-      });
-      if (error) throw error;
-      Alert.alert("Report sent", "Your report has been recorded.");
-    } catch (error: any) {
-      Alert.alert(
-        "Report failed",
-        error?.message || "Apply the private-chat database migration first.",
-      );
-    }
-  }, [chatId, currentUserId, otherPerson?.id]);
+    showConfirm({
+      title: "Report this person?",
+      message: "Your report will be sent to 1Go for review.",
+      confirmLabel: "Send report",
+      onConfirm: async () => {
+        try {
+          const { error } = await (supabase as any)
+            .from("private_chat_reports")
+            .insert({
+              chat_id: chatId,
+              reporter_id: currentUserId,
+              reported_user_id: otherPerson.id,
+              reason: "Reported from private chat",
+            });
+          if (error) throw error;
+          setConfirmDialog(null);
+          showNotice(
+            "Report submitted",
+            "Your report has been recorded for review.",
+            "success",
+          );
+        } catch (error: any) {
+          setConfirmDialog(null);
+          showNotice(
+            "Report failed",
+            error?.message || "We could not submit the report.",
+            "danger",
+          );
+        }
+      },
+    });
+  }, [chatId, currentUserId, otherPerson, showConfirm, showNotice]);
 
   const sendCallRequest = useCallback(
     async (type: "voice" | "video" | "phone") => {
       setMenuVisible(false);
-      if (!chatId || !currentUserId) return;
+
+      if (
+        !chatId ||
+        !currentUserId ||
+        !otherPerson?.id ||
+        callBusy ||
+        callActionLockRef.current ||
+        privateCallMutationBusy
+      ) {
+        return;
+      }
+
+      callActionLockRef.current = true;
+      privateCallMutationBusy = true;
+      setCallBusy(true);
+
       try {
-        const { data, error } = await supabase
+        const existing = await findActiveCall();
+
+        if (existing) {
+          showNotice(
+            "Call already in progress",
+            "End the current call before starting another one.",
+            "warning",
+          );
+          return;
+        }
+
+        const { data: insertedRows, error } = await (supabase as any)
           .from("private_call_requests")
           .insert({
             chat_id: chatId,
             requester_id: currentUserId,
+            responder_id: otherPerson.id,
             call_type: type,
             status: "pending",
           })
-          .select("id")
-          .single();
+          .select(
+            "id, chat_id, requester_id, responder_id, call_type, status, created_at",
+          )
+          .limit(1);
+
         if (error) throw error;
-        await persistMessage({
+
+        const request = insertedRows?.[0];
+        if (!request?.id) {
+          throw new Error("The call request could not be created.");
+        }
+
+        setActiveCall({
+          id: request.id,
+          chatId,
+          peerId: otherPerson.id,
+          peer: otherPerson,
+          callType: type,
+          status: "calling",
+          minimized: false,
+          createdAt: request.created_at,
+        });
+
+        const callLabel = `${type === "video" ? "Video" : type === "phone" ? "Phone" : "Voice"} call`;
+        void persistMessage({
           type: "text",
-          body: `${type === "video" ? "Video" : type === "phone" ? "Phone" : "Voice"} call`,
+          body: callLabel,
           meta: {
             kind: "call",
             payload: {
               type,
               status: "Calling…",
-              requestId: data?.id ?? null,
-              label: `${type === "video" ? "Video" : type === "phone" ? "Phone" : "Voice"} call`,
+              requestId: request.id,
+              label: callLabel,
             },
           },
+        }).catch((messageError: any) => {
+          console.warn(
+            "[1Go] Call event could not be added to chat:",
+            messageError?.message,
+          );
         });
-        Alert.alert(
-          "Call request sent",
-          `${profileName(otherPerson)} will receive your call request.`,
-        );
       } catch (error: any) {
         console.error("[1Go] Call request failed:", error);
-        Alert.alert(
+        showNotice(
           "Call unavailable",
-          "The call request could not be created. Make sure the private-call database migration has been applied.",
+          error?.message || "The call request could not be created.",
+          "danger",
         );
+      } finally {
+        privateCallMutationBusy = false;
+        callActionLockRef.current = false;
+        setCallBusy(false);
       }
     },
-    [chatId, currentUserId, otherPerson, persistMessage],
+    [
+      callBusy,
+      chatId,
+      currentUserId,
+      findActiveCall,
+      otherPerson,
+      persistMessage,
+      showNotice,
+    ],
   );
 
-  const beginEditMessage = useCallback((message: Message) => {
-    setSelectedMessage(null);
-    setEditingMessage(message);
-    setEditMessageValue(displayBody(message));
-    setEditVisible(true);
-  }, []);
+  const beginEditMessage = useCallback(
+    (message: Message) => {
+      const ageMs = Date.now() - new Date(message.created_at).getTime();
+
+      if (ageMs > 30 * 60 * 1000) {
+        setSelectedMessage(null);
+        showNotice(
+          "Editing unavailable",
+          "Messages can only be edited within 30 minutes.",
+          "warning",
+        );
+        return;
+      }
+
+      if (message.sender_id !== currentUserId || message.meta.deleted) {
+        return;
+      }
+
+      setSelectedMessage(null);
+      setEditingMessage(message);
+      setEditMessageValue(displayBody(message));
+      setEditVisible(true);
+    },
+    [currentUserId, showNotice],
+  );
 
   const saveEditedMessage = useCallback(async () => {
     const message = editingMessage;
     const body = editMessageValue.trim();
-    if (!message || !body || message.meta.deleted) return;
+
+    if (!message || !body || message.meta.deleted || !currentUserId) return;
+
+    if (Date.now() - new Date(message.created_at).getTime() > 30 * 60 * 1000) {
+      setEditVisible(false);
+      setEditingMessage(null);
+      showNotice(
+        "Editing unavailable",
+        "Messages can only be edited within 30 minutes.",
+        "warning",
+      );
+      return;
+    }
+
     try {
       const meta = { ...message.meta, editedAt: new Date().toISOString() };
       const { data, error } = await supabase
@@ -2047,120 +3437,253 @@ export default function PrivateChatScreen() {
         .select(
           "id, chat_id, sender_id, message_type, message_body, media_url, created_at, read_at",
         )
-        .single();
+        .maybeSingle();
       if (error) throw error;
+      if (!data)
+        throw new Error("The message could not be updated. Please try again.");
       const updated = normalizeMessage(data, currentProfile);
-      setMessages((current) =>
-        current.map((item) => (item.id === updated.id ? updated : item)),
+      const nextMessages = messages.map((item) =>
+        item.id === updated.id ? updated : item,
       );
+      setMessages(nextMessages);
+      messageMapRef.current = new Map(
+        nextMessages.map((item) => [item.id, item]),
+      );
+      refreshCache(nextMessages);
       setEditVisible(false);
       setEditingMessage(null);
+      showNotice("Message edited", "Your message has been updated.", "success");
     } catch (error: any) {
-      Alert.alert("Edit failed", error?.message || "Please try again.");
+      showNotice(
+        "Edit failed",
+        error?.message || "Please try again.",
+        "danger",
+      );
     }
-  }, [currentProfile, currentUserId, editMessageValue, editingMessage]);
+  }, [
+    currentProfile,
+    currentUserId,
+    editMessageValue,
+    editingMessage,
+    messages,
+    refreshCache,
+    showNotice,
+  ]);
 
-  const deleteMessage = useCallback(
-    async (message: Message) => {
+  const deleteForMe = useCallback(
+    (message: Message) => {
+      hiddenForMeRef.current.add(message.id);
+      setMessages((current) =>
+        current.filter((item) => item.id !== message.id),
+      );
+      messageMapRef.current.delete(message.id);
+      setMediaUrls((current) => {
+        const next = { ...current };
+        delete next[message.id];
+        return next;
+      });
+      setDeleteChoiceMessage(null);
       setSelectedMessage(null);
-      Alert.alert(
-        "Delete message?",
-        "This will replace the message with a deleted notice for this conversation.",
-        [
-          { text: "Cancel", style: "cancel" },
-          {
-            text: "Delete",
-            style: "destructive",
-            onPress: async () => {
-              try {
-                const meta = {
-                  ...message.meta,
-                  deleted: true,
-                  editedAt: null,
-                  payload: {
-                    ...(message.meta.payload || {}),
-                    deletedAt: new Date().toISOString(),
-                  },
-                };
-                const { data, error } = await supabase
-                  .from("private_messages")
-                  .update({
-                    message_body: encodeBody("This message was deleted", meta),
-                    media_url: null,
-                  })
-                  .eq("id", message.id)
-                  .eq("sender_id", currentUserId)
-                  .select(
-                    "id, chat_id, sender_id, message_type, message_body, media_url, created_at, read_at",
-                  )
-                  .single();
-                if (error) throw error;
-                const updated = normalizeMessage(data, currentProfile);
-                setMessages((current) =>
-                  current.map((item) =>
-                    item.id === updated.id ? updated : item,
-                  ),
-                );
-                if (mediaUrls[message.id])
-                  setMediaUrls((current) => {
-                    const copy = { ...current };
-                    delete copy[message.id];
-                    return copy;
-                  });
-              } catch (error: any) {
-                Alert.alert(
-                  "Delete failed",
-                  error?.message || "Please try again.",
-                );
-              }
-            },
-          },
-        ],
+      showNotice(
+        "Message deleted",
+        "The message was removed from your chat.",
+        "success",
       );
     },
-    [currentProfile, currentUserId, mediaUrls],
+    [showNotice],
   );
 
-  const reactToMessage = useCallback(
-    async (emoji: string) => {
-      const message = reactionMessage;
-      setReactionMessage(null);
-      setReactionVisible(false);
-      if (!message || !currentUserId) return;
+  const deleteForEveryone = useCallback(
+    async (message: Message) => {
+      if (
+        !currentUserId ||
+        message.sender_id !== currentUserId ||
+        message.meta.deleted
+      ) {
+        return;
+      }
+
+      if (
+        Date.now() - new Date(message.created_at).getTime() >
+        2 * 24 * 60 * 60 * 1000
+      ) {
+        setDeleteChoiceMessage(null);
+        showNotice(
+          "Delete for everyone unavailable",
+          "Messages can only be deleted for everyone within 2 days.",
+          "warning",
+        );
+        return;
+      }
+
       try {
-        const reactions: Record<string, string[]> = {
-          ...(message.meta.reactions || {}),
+        const meta: PrivateMeta = {
+          ...message.meta,
+          deleted: true,
+          editedAt: null,
+          payload: {
+            ...(message.meta.payload || {}),
+            deletedAt: new Date().toISOString(),
+          },
         };
-        const users = new Set(reactions[emoji] || []);
-        if (users.has(currentUserId)) users.delete(currentUserId);
-        else users.add(currentUserId);
-        reactions[emoji] = [...users];
-        if (!reactions[emoji].length) delete reactions[emoji];
-        const meta = { ...message.meta, reactions };
+
         const { data, error } = await supabase
           .from("private_messages")
-          .update({ message_body: encodeBody(message.body || "", meta) })
+          .update({
+            message_body: encodeBody("This message was deleted", meta),
+            media_url: null,
+          })
           .eq("id", message.id)
+          .eq("sender_id", currentUserId)
           .select(
             "id, chat_id, sender_id, message_type, message_body, media_url, created_at, read_at",
           )
-          .single();
+          .maybeSingle();
+
         if (error) throw error;
-        const updated = normalizeMessage(data, message.sender);
+        if (!data) {
+          throw new Error("The message could not be deleted for everyone.");
+        }
+
+        const updated = normalizeMessage(data, currentProfile);
         setMessages((current) =>
           current.map((item) => (item.id === updated.id ? updated : item)),
         );
+        messageMapRef.current.set(updated.id, updated);
+        setMediaUrls((current) => {
+          const next = { ...current };
+          delete next[message.id];
+          return next;
+        });
+        setDeleteChoiceMessage(null);
+        setSelectedMessage(null);
+        showNotice(
+          "Message deleted",
+          "This message was deleted for everyone.",
+          "success",
+        );
       } catch (error: any) {
-        Alert.alert("Reaction failed", error?.message || "Please try again.");
+        setDeleteChoiceMessage(null);
+        showNotice(
+          "Delete failed",
+          error?.message || "Please try again.",
+          "danger",
+        );
       }
     },
-    [currentUserId, reactionMessage],
+    [currentProfile, currentUserId, showNotice],
   );
 
-  const copyMessage = useCallback(async (message: Message) => {
-    setSelectedMessage(null);
-    await Clipboard.setStringAsync(displayBody(message));
-  }, []);
+  const deleteMessage = useCallback(
+    (message: Message) => {
+      if (message.sender_id !== currentUserId || message.meta.deleted) {
+        return;
+      }
+
+      setSelectedMessage(null);
+      setDeleteChoiceMessage(message);
+    },
+    [currentUserId],
+  );
+
+  const reactToMessage = useCallback(
+    async (message: Message, emoji: string) => {
+      if (!currentUserId || message.meta.deleted) return;
+
+      try {
+        const table = (supabase as any).from("private_message_reactions");
+
+        const { data: existing, error: existingError } = await table
+          .select("id")
+          .eq("message_id", message.id)
+          .eq("user_id", currentUserId)
+          .eq("emoji", emoji)
+          .maybeSingle();
+
+        if (existingError) throw existingError;
+
+        if (existing?.id) {
+          const { error } = await table
+            .delete()
+            .eq("id", existing.id)
+            .eq("user_id", currentUserId);
+          if (error) throw error;
+        } else {
+          const { error } = await table.insert({
+            message_id: message.id,
+            chat_id: chatId,
+            user_id: currentUserId,
+            emoji,
+          });
+          if (error && error.code !== "23505") throw error;
+        }
+
+        setMessageReactions((current: ReactionMap): ReactionMap => {
+          const messageReactions = current[message.id] || {};
+          const users = new Set(messageReactions[emoji] || []);
+
+          if (users.has(currentUserId)) users.delete(currentUserId);
+          else users.add(currentUserId);
+
+          const nextEmojiMap: Record<string, string[]> = {
+            ...messageReactions,
+          };
+
+          if (users.size) nextEmojiMap[emoji] = Array.from(users);
+          else delete nextEmojiMap[emoji];
+
+          const next: ReactionMap = {
+            ...current,
+            [message.id]: nextEmojiMap,
+          };
+
+          setMessages((items) =>
+            items.map((item) =>
+              item.id === message.id
+                ? {
+                    ...item,
+                    meta: {
+                      ...item.meta,
+                      reactions: next[message.id],
+                    },
+                  }
+                : item,
+            ),
+          );
+
+          return next;
+        });
+      } catch (error: any) {
+        showNotice(
+          "Reaction failed",
+          error?.message || "Please try again.",
+          "danger",
+        );
+      }
+    },
+    [chatId, currentUserId, showNotice],
+  );
+
+  const copyMessage = useCallback(
+    async (message: Message) => {
+      setSelectedMessage(null);
+      try {
+        await Clipboard.setStringAsync(displayBody(message));
+        showNotice(
+          "Copied",
+          "Message text copied to your clipboard.",
+          "success",
+        );
+      } catch (error: any) {
+        showNotice(
+          "Copy failed",
+          error?.message || "Please try again.",
+          "danger",
+        );
+      }
+    },
+    [showNotice],
+  );
 
   const shareMessage = useCallback(async (message: Message) => {
     setSelectedMessage(null);
@@ -2169,25 +3692,378 @@ export default function PrivateChatScreen() {
     } catch {}
   }, []);
 
+  const loadForwardTargets = useCallback(async () => {
+    if (!currentUserId) return;
+    setForwardLoading(true);
+    try {
+      const { data: memberships, error: membershipError } = await supabase
+        .from("private_chat_members")
+        .select("chat_id")
+        .eq("user_id", currentUserId)
+        .limit(80);
+      if (membershipError) throw membershipError;
+      const ids = [
+        ...new Set(
+          (memberships || []).map((row: any) => row.chat_id).filter(Boolean),
+        ),
+      ]
+        .filter((value) => value !== chatId)
+        .slice(0, 40);
+      if (!ids.length) {
+        setForwardTargets([]);
+        return;
+      }
+      const [
+        { data: chats, error: chatError },
+        { data: members, error: membersError },
+      ] = await Promise.all([
+        supabase.from("private_chats").select("id, name").in("id", ids),
+        supabase
+          .from("private_chat_members")
+          .select("chat_id, user_id")
+          .in("chat_id", ids),
+      ]);
+      if (chatError) throw chatError;
+      if (membersError) throw membersError;
+      const otherIds = [
+        ...new Set(
+          (members || [])
+            .map((row: any) => row.user_id)
+            .filter((id: string) => id !== currentUserId),
+        ),
+      ];
+      const { data: profiles, error: profileError } = otherIds.length
+        ? await supabase
+            .from("profiles")
+            .select("id, display_name, username, profile_photo_url")
+            .in("id", otherIds)
+        : { data: [], error: null };
+      if (profileError) throw profileError;
+      const profileMap = new Map(
+        (profiles || []).map((item: any) => [item.id, item as Profile]),
+      );
+      const result: ForwardTarget[] = [];
+      for (const id of ids) {
+        const member = (members || []).find(
+          (row: any) => row.chat_id === id && row.user_id !== currentUserId,
+        );
+        if (!member) continue;
+        const profile = profileMap.get(member.user_id);
+        if (!profile) continue;
+        result.push({
+          chatId: id,
+          userId: member.user_id,
+          name: profileName(profile),
+          username: profileUsername(profile),
+          avatarUrl: await resolveProfileImage(profileAvatar(profile)),
+        });
+      }
+      setForwardTargets(result);
+    } catch (error: any) {
+      showNotice(
+        "Forwarding unavailable",
+        error?.message || "Could not load your conversations.",
+        "danger",
+      );
+    } finally {
+      setForwardLoading(false);
+    }
+  }, [chatId, currentUserId, showNotice]);
+
+  const forwardMessageToChat = useCallback(
+    async (target: ForwardTarget) => {
+      const message = forwardMessageTarget;
+      if (!message || !currentUserId) return;
+      try {
+        const forwardedBody = encodeBody(message.body || "", {
+          ...message.meta,
+          forwarded: true,
+          payload: {
+            ...(message.meta.payload || {}),
+            forwardedFromChatId: chatId,
+            forwardedFromMessageId: message.id,
+            forwardedFromName: profileName(message.sender),
+          },
+        });
+        const { error } = await supabase.from("private_messages").insert({
+          chat_id: target.chatId,
+          sender_id: currentUserId,
+          message_type: message.message_type,
+          message_body: forwardedBody,
+          media_url: message.media_url,
+        });
+        if (error) throw error;
+        setForwardVisible(false);
+        setForwardMessageTarget(null);
+        setForwardSearch("");
+        showNotice("Message forwarded", `Sent to ${target.name}.`, "success");
+      } catch (error: any) {
+        showNotice(
+          "Forward failed",
+          error?.message || "Please try again.",
+          "danger",
+        );
+      }
+    },
+    [chatId, currentUserId, forwardMessageTarget, showNotice],
+  );
+
   const forwardMessage = useCallback(
     (message: Message) => {
       setSelectedMessage(null);
-      const payload = encodeURIComponent(
-        JSON.stringify({
-          type: message.message_type,
-          body: message.body,
-          mediaPath: message.media_url,
-          mediaUrl: mediaUrls[message.id] || null,
-          sourceChatId: chatId,
-          sourceMessageId: message.id,
-          senderName: profileName(message.sender),
-        }),
-      );
-      router.push(
-        `/(app)/(tabs)/messages?tab=all&forwardPayload=${payload}` as any,
-      );
+      setForwardMessageTarget(message);
+      setForwardSearch("");
+      setForwardVisible(true);
+      if (!forwardTargets.length) void loadForwardTargets();
     },
-    [chatId, mediaUrls],
+    [forwardTargets.length, loadForwardTargets],
+  );
+
+  const setChatBackground = useCallback(
+    async (background: string) => {
+      if (!chatId || !currentUserId) return;
+      try {
+        setChatBackgroundColor(background);
+        setChatWallpaperUrl(null);
+        const { error } = await (supabase as any)
+          .from("conversation_preferences")
+          .upsert(
+            {
+              user_id: currentUserId,
+              conversation_type: "message",
+              conversation_id: chatId,
+              wallpaper_color: background,
+              wallpaper_url: null,
+            },
+            { onConflict: "user_id,conversation_type,conversation_id" },
+          );
+        if (error) throw error;
+        setThemeVisible(false);
+      } catch (error: any) {
+        showNotice(
+          "Theme not saved",
+          error?.message || "Please try again.",
+          "danger",
+        );
+      }
+    },
+    [chatId, currentUserId, showNotice],
+  );
+
+  const pickChatWallpaper = useCallback(async () => {
+    if (!chatId || !currentUserId) return;
+    try {
+      const permission =
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        showNotice(
+          "Photos permission",
+          "Photo library access is required to choose a wallpaper.",
+          "warning",
+        );
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"] as any,
+        quality: 0.9,
+        allowsEditing: true,
+        aspect: [9, 16],
+        selectionLimit: 1,
+      });
+      if (result.canceled || !result.assets?.[0]) return;
+      const asset = result.assets[0];
+      const path = `${chatId}/${currentUserId}/wallpaper-${Date.now()}.jpg`;
+      const stored = await uploadBinary(
+        asset.uri,
+        path,
+        asset.mimeType || "image/jpeg",
+      );
+      const signed = await signMedia(stored);
+      if (!signed) throw new Error("The wallpaper could not be prepared.");
+      const { error } = await (supabase as any)
+        .from("conversation_preferences")
+        .upsert(
+          {
+            user_id: currentUserId,
+            conversation_type: "message",
+            conversation_id: chatId,
+            wallpaper_url: stored,
+            wallpaper_color: null,
+          },
+          { onConflict: "user_id,conversation_type,conversation_id" },
+        );
+      if (error) throw error;
+      setChatWallpaperUrl(signed);
+      setChatBackgroundColor(null);
+      setThemeVisible(false);
+      showNotice(
+        "Wallpaper saved",
+        "Your chat background has been updated.",
+        "success",
+      );
+    } catch (error: any) {
+      showNotice(
+        "Wallpaper failed",
+        error?.message || "Please try again.",
+        "danger",
+      );
+    }
+  }, [chatId, currentUserId, showNotice]);
+
+  const openSharedLocation = useCallback(
+    async (url: string, latitude?: unknown, longitude?: unknown) => {
+      const lat = Number(latitude);
+      const lng = Number(longitude);
+      const hasCoordinates =
+        latitude !== null &&
+        latitude !== undefined &&
+        longitude !== null &&
+        longitude !== undefined &&
+        Number.isFinite(lat) &&
+        Number.isFinite(lng) &&
+        lat >= -90 &&
+        lat <= 90 &&
+        lng >= -180 &&
+        lng <= 180;
+
+      const candidateUrl = (url || "").trim();
+      const secureUrl = candidateUrl.replace(
+        /^http:\/\/(maps\.google\.com|www\.google\.com)/i,
+        "https://$1",
+      );
+      const webUrl = /^https?:\/\//i.test(secureUrl)
+        ? secureUrl
+        : hasCoordinates
+          ? createMapsUrl(lat, lng)
+          : null;
+
+      try {
+        // Android maps apps understand geo: URIs more reliably than a web URL.
+        if (Platform.OS === "android" && hasCoordinates) {
+          try {
+            await Linking.openURL(
+              `geo:${lat},${lng}?q=${lat},${lng}(Shared%20location)`,
+            );
+            return;
+          } catch {
+            // Continue to the HTTPS fallback if no map app handles geo:.
+          }
+        }
+
+        if (webUrl) {
+          await Linking.openURL(webUrl);
+          return;
+        }
+
+        if (/^geo:/i.test(candidateUrl)) {
+          await Linking.openURL(candidateUrl);
+          return;
+        }
+
+        throw new Error(
+          "This shared location does not contain a valid map link.",
+        );
+      } catch (error: any) {
+        console.warn("[1Go] Could not open shared location:", error);
+        showNotice(
+          "Location unavailable",
+          "Could not open this location. Check that a browser or maps app is installed, then try again.",
+          "danger",
+        );
+      }
+    },
+    [showNotice],
+  );
+
+  const openSharedDocument = useCallback(
+    async (item: Message) => {
+      const fileName = String(
+        item.meta.payload?.name || item.body || "shared-file",
+      );
+      const mimeType = getAttachmentMimeType(
+        fileName,
+        item.meta.payload?.mimeType,
+      );
+
+      try {
+        // Re-sign the stored Supabase path when needed so expired links do not break.
+        const remoteUrl = await signMedia(
+          item.media_url || item.meta.payload?.url || null,
+        );
+        if (!remoteUrl) {
+          throw new Error(
+            "The file link could not be prepared. Please try again.",
+          );
+        }
+
+        const baseDirectory =
+          FileSystem.cacheDirectory || FileSystem.documentDirectory;
+        if (!baseDirectory) {
+          throw new Error(
+            "This device does not provide a writable file location.",
+          );
+        }
+
+        const safeName = getSafeAttachmentName(fileName, mimeType);
+        const separator = baseDirectory.endsWith("/") ? "" : "/";
+        const destination = `${baseDirectory}${separator}${Date.now()}-${safeName}`;
+
+        // Most Android document viewers cannot open a private HTTPS storage link
+        // directly. Download to app cache, then grant the viewer read access.
+        const downloaded = await FileSystem.downloadAsync(
+          remoteUrl,
+          destination,
+        );
+        if (!downloaded?.uri) {
+          throw new Error("The attachment could not be downloaded.");
+        }
+
+        if (Platform.OS === "android") {
+          try {
+            const contentUri = await FileSystem.getContentUriAsync(
+              downloaded.uri,
+            );
+            await IntentLauncher.startActivityAsync(
+              "android.intent.action.VIEW",
+              {
+                data: contentUri,
+                flags: 1, // FLAG_GRANT_READ_URI_PERMISSION
+                type: mimeType,
+              },
+            );
+            return;
+          } catch (intentError) {
+            // If Android has no compatible viewer, present its share/open sheet.
+            console.warn(
+              "[1Go] No direct viewer opened the attachment; using share sheet:",
+              intentError,
+            );
+          }
+        }
+
+        if (await Sharing.isAvailableAsync()) {
+          await Sharing.shareAsync(downloaded.uri, {
+            mimeType,
+            dialogTitle: `Open or share ${safeName}`,
+          });
+          return;
+        }
+
+        throw new Error(
+          "No compatible app could open this file. Install a viewer for this file type and try again.",
+        );
+      } catch (error: any) {
+        console.warn("[1Go] Could not open shared attachment:", error);
+        const rawMessage = String(error?.message || "");
+        const friendlyMessage =
+          /no activity|activity not found|no handler|intent/i.test(rawMessage)
+            ? "No app on this device can open this file type. Install a compatible document viewer and try again."
+            : rawMessage ||
+              "Unable to open this attachment. Check your connection and try again.";
+        showNotice("Unable to open attachment", friendlyMessage, "danger");
+      }
+    },
+    [showNotice],
   );
 
   const renderItem = useCallback(
@@ -2221,8 +4097,14 @@ export default function PrivateChatScreen() {
         <MessageBubble
           item={message}
           own={message.sender_id === currentUserId}
-          colors={{ ...colors, primary: chatAccent || colors.primary }}
-          mediaUrl={mediaUrls[message.id] || null}
+          colors={messageColors}
+          mediaUrl={
+            mediaUrls[message.id] ||
+            (/^https?:\/\//i.test(message.media_url || "") &&
+            !(message.media_url || "").includes("/storage/v1/object/")
+              ? message.media_url
+              : null)
+          }
           onLongPress={(selected) => setSelectedMessage(selected)}
           onReply={(selected) => {
             setReplyingTo(selected);
@@ -2231,10 +4113,22 @@ export default function PrivateChatScreen() {
             );
           }}
           onImage={(_, url) => setImagePreview(url)}
+          onLocation={(url, latitude, longitude) => {
+            void openSharedLocation(url, latitude, longitude);
+          }}
+          onDocument={(selected) => {
+            void openSharedDocument(selected);
+          }}
         />
       );
     },
-    [colors, currentUserId, mediaUrls],
+    [
+      messageColors,
+      currentUserId,
+      mediaUrls,
+      openSharedLocation,
+      openSharedDocument,
+    ],
   );
 
   const onScroll = useCallback(
@@ -2294,9 +4188,7 @@ export default function PrivateChatScreen() {
   }
 
   const displayName =
-    profileName(otherPerson) !== "User"
-      ? profileName(otherPerson)
-      : "1Go User";
+    profileName(otherPerson) !== "User" ? profileName(otherPerson) : "1Go User";
   const avatar = otherAvatarUrl || null;
   const canSend = Boolean(messageText.trim()) && !sending;
 
@@ -2325,10 +4217,7 @@ export default function PrivateChatScreen() {
           >
             <Ionicons name="arrow-back" size={22} color={colors.textPrimary} />
           </Pressable>
-          <Pressable
-            onPress={() => setProfileModalVisible(true)}
-            style={styles.headerIdentity}
-          >
+          <Pressable onPress={openOtherProfile} style={styles.headerIdentity}>
             <Image
               source={avatar ? { uri: avatar } : FALLBACK_AVATAR}
               style={styles.headerAvatar}
@@ -2466,7 +4355,23 @@ export default function PrivateChatScreen() {
           </View>
         ) : null}
 
-        <View style={styles.listWrap}>
+        <View
+          style={[
+            styles.listWrap,
+            { backgroundColor: chatBackgroundColor || colors.background },
+          ]}
+        >
+          {chatWallpaperUrl ? (
+            <>
+              <ImageBackground
+                source={{ uri: chatWallpaperUrl }}
+                resizeMode="cover"
+                style={styles.chatWallpaperImage}
+                imageStyle={styles.chatWallpaperImageInner}
+              />
+              <View pointerEvents="none" style={styles.chatWallpaperOverlay} />
+            </>
+          ) : null}
           <FlatList
             ref={listRef}
             data={listItems}
@@ -2477,7 +4382,11 @@ export default function PrivateChatScreen() {
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.messagesContent}
-            removeClippedSubviews={false}
+            removeClippedSubviews={Platform.OS === "android"}
+            initialNumToRender={18}
+            maxToRenderPerBatch={10}
+            updateCellsBatchingPeriod={40}
+            windowSize={9}
             onContentSizeChange={() => {
               if (!showJump)
                 requestAnimationFrame(() =>
@@ -2564,35 +4473,7 @@ export default function PrivateChatScreen() {
           </View>
         ) : null}
 
-        {blockedByMe || blockedByThem ? null : recording ? (
-          <View
-            style={[
-              styles.recordingBar,
-              {
-                backgroundColor: colors.surface,
-                borderTopColor: colors.divider,
-              },
-            ]}
-          >
-            <View style={styles.recordingDot} />
-            <Text style={[styles.recordingText, { color: colors.textPrimary }]}>
-              Recording 0:{String(recordingSeconds).padStart(2, "0")}
-            </Text>
-            <Pressable onPress={() => stopRecording(true)}>
-              <Ionicons
-                name="trash-outline"
-                size={21}
-                color={colors.textSecondary}
-              />
-            </Pressable>
-            <Pressable
-              onPress={() => stopRecording(false)}
-              style={[styles.recordStop, { backgroundColor: colors.primary }]}
-            >
-              <Ionicons name="send" size={17} color="#fff" />
-            </Pressable>
-          </View>
-        ) : (
+        {blockedByMe || blockedByThem ? null : (
           <View
             style={[
               styles.composer,
@@ -2605,7 +4486,8 @@ export default function PrivateChatScreen() {
           >
             <Pressable
               onPress={() => setAttachmentVisible(true)}
-              style={styles.composerIcon}
+              disabled={recording}
+              style={[styles.composerIcon, recording && { opacity: 0.45 }]}
               hitSlop={5}
             >
               <Ionicons
@@ -2617,7 +4499,8 @@ export default function PrivateChatScreen() {
             <TextInput
               value={messageText}
               onChangeText={setMessageText}
-              placeholder="Message"
+              editable={!recording}
+              placeholder={recording ? "Recording voice message…" : "Message"}
               placeholderTextColor={colors.textSecondary}
               multiline
               style={[
@@ -2631,7 +4514,8 @@ export default function PrivateChatScreen() {
             />
             <Pressable
               onPress={() => setEmojiVisible(true)}
-              style={styles.composerIcon}
+              disabled={recording}
+              style={[styles.composerIcon, recording && { opacity: 0.45 }]}
               hitSlop={5}
             >
               <Ionicons
@@ -2646,14 +4530,15 @@ export default function PrivateChatScreen() {
                   cameraLongPressRef.current = false;
                   return;
                 }
-                void openCamera("photo");
+                setCameraChoiceVisible(true);
               }}
               onLongPress={() => {
                 cameraLongPressRef.current = true;
-                void openCamera("video");
+                void openCamera("video", true);
               }}
+              disabled={recording}
               delayLongPress={320}
-              style={styles.composerIcon}
+              style={[styles.composerIcon, recording && { opacity: 0.45 }]}
               hitSlop={5}
             >
               <Ionicons
@@ -2663,15 +4548,24 @@ export default function PrivateChatScreen() {
               />
             </Pressable>
             <Pressable
-              onPress={canSend ? sendText : startRecording}
-              onLongPress={!canSend ? startRecording : undefined}
+              onPress={() => {
+                if (recording) {
+                  void stopRecording(false);
+                } else if (canSend) {
+                  void sendText();
+                } else {
+                  void startRecording();
+                }
+              }}
+              onLongPress={!canSend && !recording ? startRecording : undefined}
               disabled={sending}
               delayLongPress={260}
               style={[
                 styles.sendButton,
                 {
-                  backgroundColor:
-                    canSend || recording
+                  backgroundColor: recording
+                    ? colors.warning
+                    : canSend
                       ? chatAccent || colors.primary
                       : colors.disabledBackground,
                 },
@@ -2679,6 +4573,13 @@ export default function PrivateChatScreen() {
             >
               {sending ? (
                 <ActivityIndicator size="small" color="#fff" />
+              ) : recording ? (
+                <View style={styles.recordingButtonContent}>
+                  <Ionicons name="stop" size={12} color="#fff" />
+                  <Text style={styles.recordingTimerText}>
+                    {`0:${String(recordingSeconds).padStart(2, "0")}`}
+                  </Text>
+                </View>
               ) : (
                 <Ionicons
                   name={canSend ? "send" : "mic"}
@@ -2690,6 +4591,51 @@ export default function PrivateChatScreen() {
           </View>
         )}
       </KeyboardAvoidingView>
+
+      <Modal
+        visible={cameraChoiceVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setCameraChoiceVisible(false)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setCameraChoiceVisible(false)}
+        >
+          <Pressable
+            style={[
+              styles.sheet,
+              {
+                backgroundColor: colors.surface,
+                paddingBottom: Math.max(18, insets.bottom + 14),
+              },
+            ]}
+            onPress={(event) => event.stopPropagation()}
+          >
+            <View
+              style={[styles.sheetHandle, { backgroundColor: colors.border }]}
+            />
+            <Text style={[styles.sheetTitle, { color: colors.textPrimary }]}>
+              Camera
+            </Text>
+
+            <View style={styles.cameraChoiceRow}>
+              <AttachAction
+                icon="camera-outline"
+                label="Take photo"
+                color={colors.primary}
+                onPress={() => void openCamera("photo")}
+              />
+              <AttachAction
+                icon="videocam-outline"
+                label="Record video"
+                color={colors.primary}
+                onPress={() => void openCamera("video")}
+              />
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       <Modal
         visible={cameraVisible}
@@ -2707,7 +4653,17 @@ export default function PrivateChatScreen() {
             style={StyleSheet.absoluteFill}
             facing={cameraFacing}
             mode={cameraMode === "photo" ? "picture" : "video"}
-            onCameraReady={() => setCameraReady(true)}
+            onCameraReady={() => {
+              setCameraReady(true);
+              if (
+                cameraMode === "video" &&
+                autoRecordVideoRef.current &&
+                !videoRecording
+              ) {
+                autoRecordVideoRef.current = false;
+                requestAnimationFrame(() => void startVideoRecording());
+              }
+            }}
           />
           <SafeAreaView style={styles.cameraOverlay}>
             <View style={styles.cameraTopBar}>
@@ -2763,16 +4719,126 @@ export default function PrivateChatScreen() {
                 />
               </Pressable>
               {cameraMode === "photo" ? (
-                <Pressable onPress={takePhoto} disabled={!cameraReady} style={styles.captureTapHint}>
+                <Pressable
+                  onPress={takePhoto}
+                  disabled={!cameraReady}
+                  style={styles.captureTapHint}
+                >
                   <Text style={styles.cameraHint}>Tap to take photo</Text>
                 </Pressable>
               ) : (
-                <Pressable onPress={toggleVideo} disabled={!cameraReady} style={styles.captureTapHint}>
+                <Pressable
+                  onPress={toggleVideo}
+                  disabled={!cameraReady}
+                  style={styles.captureTapHint}
+                >
                   <Text style={styles.cameraHint}>
                     {videoRecording ? "Tap to stop" : "Tap to record"}
                   </Text>
                 </Pressable>
               )}
+            </View>
+          </SafeAreaView>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={Boolean(pendingMedia)}
+        animationType="slide"
+        presentationStyle="fullScreen"
+        onRequestClose={() => {
+          if (sending) return;
+          setPendingMedia(null);
+          setMediaCaption("");
+        }}
+      >
+        <View
+          style={[
+            styles.mediaPreviewScreen,
+            { backgroundColor: colors.background },
+          ]}
+        >
+          <SafeAreaView style={styles.mediaPreviewSafe}>
+            <View style={styles.mediaPreviewHeader}>
+              <Pressable
+                onPress={() => {
+                  if (sending) return;
+                  setPendingMedia(null);
+                  setMediaCaption("");
+                }}
+                style={styles.cameraCircle}
+              >
+                <Ionicons name="close" size={22} color={colors.textPrimary} />
+              </Pressable>
+
+              <Text
+                style={[
+                  styles.mediaPreviewTitle,
+                  { color: colors.textPrimary },
+                ]}
+              >
+                {pendingMedia?.kind === "video"
+                  ? "Video preview"
+                  : "Photo preview"}
+              </Text>
+
+              <View style={styles.cameraCircle} />
+            </View>
+
+            <View style={styles.mediaPreviewContent}>
+              {pendingMedia?.kind === "image" ? (
+                <Image
+                  source={{ uri: pendingMedia.uri }}
+                  style={styles.mediaPreviewImage}
+                  resizeMode="contain"
+                />
+              ) : pendingMedia?.kind === "video" ? (
+                <PreviewVideo uri={pendingMedia.uri} />
+              ) : null}
+            </View>
+
+            <View
+              style={[
+                styles.mediaPreviewComposer,
+                {
+                  backgroundColor: colors.surface,
+                  borderTopColor: colors.border,
+                },
+              ]}
+            >
+              <TextInput
+                value={mediaCaption}
+                onChangeText={setMediaCaption}
+                placeholder="Add a caption"
+                placeholderTextColor={colors.textSecondary}
+                multiline
+                style={[
+                  styles.mediaPreviewCaption,
+                  {
+                    color: colors.textPrimary,
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
+                  },
+                ]}
+              />
+
+              <Pressable
+                disabled={sending}
+                onPress={() => void sendPendingMedia()}
+                style={[
+                  styles.cameraSend,
+                  {
+                    backgroundColor: colors.primary,
+                    opacity: sending ? 0.6 : 1,
+                  },
+                ]}
+              >
+                {sending ? (
+                  <ActivityIndicator color="#fff" />
+                ) : (
+                  <Ionicons name="send" size={20} color="#fff" />
+                )}
+              </Pressable>
             </View>
           </SafeAreaView>
         </View>
@@ -2807,21 +4873,24 @@ export default function PrivateChatScreen() {
             <View style={styles.attachGrid}>
               <AttachAction
                 icon="images-outline"
-                label="Gallery"
+                label="Photos & videos"
                 color={colors.primary}
-                onPress={pickPhoto}
+                onPress={pickGalleryMedia}
               />
               <AttachAction
                 icon="camera-outline"
                 label="Camera"
                 color={colors.primary}
-                onPress={() => openCamera("photo")}
+                onPress={() => {
+                  setAttachmentVisible(false);
+                  setCameraChoiceVisible(true);
+                }}
               />
               <AttachAction
                 icon="videocam-outline"
                 label="Video"
                 color={colors.primary}
-                onPress={() => openCamera("video")}
+                onPress={() => void openCamera("video")}
               />
               <AttachAction
                 icon="document-outline"
@@ -2876,20 +4945,24 @@ export default function PrivateChatScreen() {
               Emoji
             </Text>
             <ScrollView contentContainerStyle={styles.emojiGrid}>
-              {"😀 😃 😄 😁 😂 🤣 😊 😍 🥰 😎 😘 😜 🤔 😴 😭 😡 👍 👎 👌 ✌️ 🤞 👋 🙏 👏 🙌 ❤️ 💕 💔 🔥 🎉 ⭐ ✅ ❌ 💯 🚀 😂 😮 😢 🤍 🫶 💪 👀 🎉 🎊 🥳"
-                .split(" ")
-                .map((emoji) => (
-                  <Pressable
-                    key={emoji}
-                    onPress={() => {
-                      setMessageText((value) => `${value}${emoji}`);
-                      setEmojiVisible(false);
-                    }}
-                    style={styles.emojiPickerButton}
-                  >
-                    <Text style={styles.emojiPickerText}>{emoji}</Text>
-                  </Pressable>
-                ))}
+              {Array.from(
+                new Set(
+                  "😀 😃 😄 😁 😂 🤣 😊 😍 🥰 😎 😘 😜 🤔 😴 😭 😡 👍 👎 👌 ✌️ 🤞 👋 🙏 👏 🙌 ❤️ 💕 💔 🔥 🎉 ⭐ ✅ ❌ 💯 🚀 😂 😮 😢 🤍 🫶 💪 👀 🎉 🎊 🥳".split(
+                    " ",
+                  ),
+                ),
+              ).map((emoji) => (
+                <Pressable
+                  key={emoji}
+                  onPress={() => {
+                    setMessageText((value) => `${value}${emoji}`);
+                    setEmojiVisible(false);
+                  }}
+                  style={styles.emojiPickerButton}
+                >
+                  <Text style={styles.emojiPickerText}>{emoji}</Text>
+                </Pressable>
+              ))}
             </ScrollView>
           </Pressable>
         </Pressable>
@@ -2985,6 +5058,51 @@ export default function PrivateChatScreen() {
             >
               {selectedMessage ? displayBody(selectedMessage) : "Message"}
             </Text>
+            {selectedMessage && !selectedMessage.meta.deleted ? (
+              <View style={styles.inlineReactionBar}>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.inlineReactionContent}
+                >
+                  {reactionChoices.map((emoji) => {
+                    const selected = Boolean(
+                      currentUserId &&
+                      (selectedMessage.meta.reactions?.[emoji] || []).includes(
+                        currentUserId,
+                      ),
+                    );
+
+                    return (
+                      <Pressable
+                        key={emoji}
+                        onPress={() => {
+                          const value = selectedMessage;
+                          setSelectedMessage(null);
+                          if (value) {
+                            void reactToMessage(value, emoji);
+                          }
+                        }}
+                        style={[
+                          styles.inlineReactionButton,
+                          {
+                            backgroundColor: selected
+                              ? `${colors.primary}18`
+                              : colors.background,
+                            borderColor: selected
+                              ? colors.primary
+                              : colors.border,
+                          },
+                        ]}
+                      >
+                        <Text style={styles.inlineReactionEmoji}>{emoji}</Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            ) : null}
+
             <ActionRow
               icon="arrow-undo-outline"
               label="Reply"
@@ -2995,22 +5113,13 @@ export default function PrivateChatScreen() {
                 if (value) setReplyingTo(value);
               }}
             />
-            <ActionRow
-              icon="happy-outline"
-              label="React"
-              colors={colors}
-              onPress={() => {
-                const value = selectedMessage;
-                setSelectedMessage(null);
-                setReactionMessage(value);
-                setReactionVisible(true);
-              }}
-            />
             {selectedMessage &&
             selectedMessage.sender_id === currentUserId &&
             !selectedMessage.meta.deleted &&
             (selectedMessage.message_type === "text" ||
-              selectedMessage.message_type === "image") ? (
+              selectedMessage.message_type === "image") &&
+            Date.now() - new Date(selectedMessage.created_at).getTime() <=
+              30 * 60 * 1000 ? (
               <ActionRow
                 icon="create-outline"
                 label="Edit"
@@ -3056,43 +5165,117 @@ export default function PrivateChatScreen() {
       </Modal>
 
       <Modal
-        visible={reactionVisible}
+        visible={Boolean(deleteChoiceMessage)}
         transparent
         animationType="fade"
-        onRequestClose={() => setReactionVisible(false)}
+        onRequestClose={() => setDeleteChoiceMessage(null)}
       >
-        <Pressable
-          style={styles.modalBackdrop}
-          onPress={() => {
-            setReactionVisible(false);
-          }}
-        >
+        <View style={styles.noticeBackdrop}>
           <View
             style={[
-              styles.reactionSheet,
-              { backgroundColor: colors.surface, borderColor: colors.border },
+              styles.deleteChoiceCard,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+              },
             ]}
           >
-            <Text style={[styles.actionTitle, { color: colors.textPrimary }]}>
-              React
-            </Text>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.reactionPickerRow}
+            <View
+              style={[
+                styles.noticeIcon,
+                { backgroundColor: `${colors.primary}14` },
+              ]}
             >
-              {reactionChoices.map((emoji) => (
-                <Pressable
-                  key={emoji}
-                  onPress={() => reactToMessage(emoji)}
-                  style={styles.reactionPickerButton}
+              <Ionicons name="trash-outline" size={23} color={colors.primary} />
+            </View>
+
+            <Text style={[styles.noticeTitle, { color: colors.textPrimary }]}>
+              Delete message
+            </Text>
+            <Text
+              style={[styles.noticeMessage, { color: colors.textSecondary }]}
+            >
+              Choose how you want this message removed.
+            </Text>
+
+            <Pressable
+              onPress={() =>
+                deleteChoiceMessage &&
+                void deleteForEveryone(deleteChoiceMessage)
+              }
+              style={[styles.deleteOption, { borderColor: colors.border }]}
+            >
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[
+                    styles.deleteOptionTitle,
+                    { color: colors.textPrimary },
+                  ]}
                 >
-                  <Text style={styles.reactionPickerEmoji}>{emoji}</Text>
-                </Pressable>
-              ))}
-            </ScrollView>
+                  Delete for everyone
+                </Text>
+                <Text
+                  style={[
+                    styles.deleteOptionSub,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Remove this message from the conversation.
+                </Text>
+              </View>
+              <Ionicons
+                name="people-outline"
+                size={20}
+                color={colors.primary}
+              />
+            </Pressable>
+
+            <Pressable
+              onPress={() =>
+                deleteChoiceMessage && deleteForMe(deleteChoiceMessage)
+              }
+              style={[styles.deleteOption, { borderColor: colors.border }]}
+            >
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[
+                    styles.deleteOptionTitle,
+                    { color: colors.textPrimary },
+                  ]}
+                >
+                  Delete for me
+                </Text>
+                <Text
+                  style={[
+                    styles.deleteOptionSub,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Remove your copy of this message.
+                </Text>
+              </View>
+              <Ionicons
+                name="person-outline"
+                size={20}
+                color={colors.textSecondary}
+              />
+            </Pressable>
+
+            <Pressable
+              onPress={() => setDeleteChoiceMessage(null)}
+              style={styles.deleteCancel}
+            >
+              <Text
+                style={[
+                  styles.noticeSecondaryText,
+                  { color: colors.textPrimary },
+                ]}
+              >
+                Cancel
+              </Text>
+            </Pressable>
           </View>
-        </Pressable>
+        </View>
       </Modal>
 
       <Modal
@@ -3159,164 +5342,414 @@ export default function PrivateChatScreen() {
           style={styles.modalBackdrop}
           onPress={() => setMenuVisible(false)}
         >
-          <Pressable
-            style={[
-              styles.actionSheet,
-              {
-                backgroundColor: colors.surface,
-                paddingBottom: Math.max(16, insets.bottom + 10),
-              },
-            ]}
-            onPress={(event) => event.stopPropagation()}
+          <Animated.View
+            style={{ transform: [{ translateY: menuSheetTranslateY }] }}
           >
-            <View
-              style={[styles.sheetHandle, { backgroundColor: colors.border }]}
-            />
-            <Text style={[styles.actionTitle, { color: colors.textPrimary }]}>
-              {displayName}
-            </Text>
-            <ActionRow
-              icon="search-outline"
-              label="Search"
-              colors={colors}
-              onPress={() => {
-                setMenuVisible(false);
-                setSearchVisible(true);
-              }}
-            />
-            <ActionRow
-              icon="person-outline"
-              label="View profile"
-              colors={colors}
-              onPress={() => {
-                setMenuVisible(false);
-                setProfileModalVisible(true);
-              }}
-            />
-            <ActionRow
-              icon="call-outline"
-              label="Voice call"
-              colors={colors}
-              onPress={() => sendCallRequest("voice")}
-            />
-            <ActionRow
-              icon="videocam-outline"
-              label="Video call"
-              colors={colors}
-              onPress={() => sendCallRequest("video")}
-            />
-            <ActionRow
-              icon="phone-portrait-outline"
-              label="Phone call"
-              colors={colors}
-              onPress={() => sendCallRequest("phone")}
-            />
-            <ActionRow
-              icon="play-outline"
-              label="Play chat"
-              colors={colors}
-              onPress={() => {
-                setMenuVisible(false);
-                requestAnimationFrame(() =>
-                  listRef.current?.scrollToEnd({ animated: false }),
-                );
-              }}
-            />
-            <ActionRow
-              icon="download-outline"
-              label="Export chat"
-              colors={colors}
-              onPress={async () => {
-                setMenuVisible(false);
-                await Share.share({
-                  message: messages
-                    .map(
-                      (m) =>
-                        `${m.sender_id === currentUserId ? "You" : displayName}: ${displayBody(m)}`,
-                    )
-                    .join("\n"),
-                });
-              }}
-            />
-            <ActionRow
-              icon="color-palette-outline"
-              label="Chat theme"
-              colors={colors}
-              onPress={() => {
-                setMenuVisible(false);
-                setThemeVisible(true);
-              }}
-            />
-            <ActionRow
-              icon="flag-outline"
-              label="Report"
-              colors={colors}
-              onPress={reportUser}
-            />
-            <ActionRow
-              icon="ban-outline"
-              label={blockedByMe ? "Blocked" : "Block"}
-              danger
-              colors={colors}
-              onPress={blockUser}
-            />
-          </Pressable>
+            <Pressable
+              style={[
+                styles.actionSheet,
+                {
+                  backgroundColor: colors.surface,
+                  paddingBottom: Math.max(16, insets.bottom + 10),
+                },
+              ]}
+              onPress={(event) => event.stopPropagation()}
+            >
+              <View
+                style={styles.sheetDragArea}
+                {...menuSheetPanResponder.panHandlers}
+              >
+                <View
+                  style={[
+                    styles.sheetHandle,
+                    { backgroundColor: colors.border, marginBottom: 0 },
+                  ]}
+                />
+              </View>
+              <Text style={[styles.actionTitle, { color: colors.textPrimary }]}>
+                {displayName}
+              </Text>
+              <ActionRow
+                icon="search-outline"
+                label="Search"
+                colors={colors}
+                onPress={() => {
+                  setMenuVisible(false);
+                  setSearchVisible(true);
+                }}
+              />
+              <ActionRow
+                icon="person-outline"
+                label="View profile"
+                colors={colors}
+                onPress={openOtherProfile}
+              />
+              <ActionRow
+                icon="call-outline"
+                label={activeCall ? "Voice call unavailable" : "Voice call"}
+                colors={colors}
+                onPress={() => {
+                  if (activeCall) {
+                    showNotice(
+                      "Call already in progress",
+                      "End the current call before starting another one.",
+                      "warning",
+                    );
+                    return;
+                  }
+                  void sendCallRequest("voice");
+                }}
+              />
+              <ActionRow
+                icon="videocam-outline"
+                label={activeCall ? "Video call unavailable" : "Video call"}
+                colors={colors}
+                onPress={() => {
+                  if (activeCall) {
+                    showNotice(
+                      "Call already in progress",
+                      "End the current call before starting another one.",
+                      "warning",
+                    );
+                    return;
+                  }
+                  void sendCallRequest("video");
+                }}
+              />
+              <ActionRow
+                icon="phone-portrait-outline"
+                label={activeCall ? "Phone call unavailable" : "Phone call"}
+                colors={colors}
+                onPress={() => {
+                  if (activeCall) {
+                    showNotice(
+                      "Call already in progress",
+                      "End the current call before starting another one.",
+                      "warning",
+                    );
+                    return;
+                  }
+                  void sendCallRequest("phone");
+                }}
+              />
+              <ActionRow
+                icon="play-outline"
+                label="Play chat"
+                colors={colors}
+                onPress={() => {
+                  setMenuVisible(false);
+                  requestAnimationFrame(() =>
+                    listRef.current?.scrollToEnd({ animated: false }),
+                  );
+                }}
+              />
+              <ActionRow
+                icon="download-outline"
+                label="Export chat"
+                colors={colors}
+                onPress={async () => {
+                  setMenuVisible(false);
+                  await Share.share({
+                    message: messages
+                      .map(
+                        (m) =>
+                          `${m.sender_id === currentUserId ? "You" : displayName}: ${displayBody(m)}`,
+                      )
+                      .join("\n"),
+                  });
+                }}
+              />
+              <ActionRow
+                icon="color-palette-outline"
+                label="Chat theme"
+                colors={colors}
+                onPress={() => {
+                  setMenuVisible(false);
+                  setThemeVisible(true);
+                }}
+              />
+              <ActionRow
+                icon="flag-outline"
+                label="Report"
+                colors={colors}
+                onPress={reportUser}
+              />
+              <ActionRow
+                icon="ban-outline"
+                label={
+                  blockedByMe
+                    ? "Unblock"
+                    : blockedByThem
+                      ? "Blocked you"
+                      : "Block"
+                }
+                danger={!blockedByThem}
+                colors={colors}
+                onPress={
+                  blockedByMe
+                    ? unblockUser
+                    : blockedByThem
+                      ? () => setMenuVisible(false)
+                      : requestBlockUser
+                }
+              />
+            </Pressable>
+          </Animated.View>
         </Pressable>
       </Modal>
 
-      <Modal
-        visible={Boolean(incomingCall)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setIncomingCall(null)}
-      >
-        <View style={styles.modalBackdrop}>
+      {activeCall?.minimized ? (
+        <View pointerEvents="box-none" style={styles.callMiniHost}>
           <View
-            style={[styles.incomingCall, { backgroundColor: colors.surface }]}
+            style={[
+              styles.callMiniBar,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+              },
+            ]}
           >
             <View
-              style={[
-                styles.incomingCallIcon,
-                { backgroundColor: colors.primary },
-              ]}
+              style={[styles.callMiniIcon, { backgroundColor: colors.primary }]}
             >
               <Ionicons
-                name={incomingCall?.callType === "video" ? "videocam" : "call"}
-                size={25}
+                name={activeCall.callType === "video" ? "videocam" : "call"}
+                size={16}
                 color="#fff"
               />
             </View>
-            <Text style={[styles.profileName, { color: colors.textPrimary }]}>
-              {profileName(otherPerson)}
-            </Text>
-            <Text
-              style={[styles.profilePrivate, { color: colors.textSecondary }]}
+
+            <Pressable
+              onPress={() =>
+                setActiveCall((current) =>
+                  current ? { ...current, minimized: false } : current,
+                )
+              }
+              style={{ flex: 1 }}
             >
-              {incomingCall?.callType === "video"
-                ? "Incoming video call"
-                : incomingCall?.callType === "phone"
-                  ? "Incoming phone call"
-                  : "Incoming voice call"}
-            </Text>
-            <View style={styles.callActions}>
+              <Text
+                style={[styles.callMiniTitle, { color: colors.textPrimary }]}
+                numberOfLines={1}
+              >
+                {profileName(activeCall.peer)}
+              </Text>
+              <Text
+                style={[styles.callMiniSub, { color: colors.textSecondary }]}
+              >
+                {activeCall.status === "calling"
+                  ? "Calling…"
+                  : formatCallElapsed(callElapsedSeconds)}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => void endActiveCall()}
+              disabled={callBusy}
+              style={[styles.callMiniEnd, { opacity: callBusy ? 0.6 : 1 }]}
+            >
+              <Ionicons name="call" size={17} color="#fff" />
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      <Modal
+        visible={Boolean(incomingCall) && !activeCall}
+        animationType="slide"
+        presentationStyle="fullScreen"
+        onRequestClose={() => setIncomingCall(null)}
+      >
+        <View
+          style={[styles.callScreen, { backgroundColor: colors.background }]}
+        >
+          <SafeAreaView style={styles.callSafe}>
+            <View style={styles.callTopRow}>
+              <View style={styles.callBackButton} />
+              <Text
+                style={[styles.callStatusTop, { color: colors.textSecondary }]}
+              >
+                Incoming call
+              </Text>
+              <View style={styles.callBackButton} />
+            </View>
+
+            <View style={styles.callCenter}>
+              <View style={styles.callPulse}>
+                <Image
+                  source={
+                    incomingCall?.requester?.profile_photo_url
+                      ? {
+                          uri: incomingCall.requester.profile_photo_url,
+                        }
+                      : FALLBACK_AVATAR
+                  }
+                  style={styles.callAvatar}
+                />
+              </View>
+              <Text style={[styles.callName, { color: colors.textPrimary }]}>
+                {profileName(incomingCall?.requester)}
+              </Text>
+              <Text style={[styles.callType, { color: colors.textSecondary }]}>
+                {incomingCall?.callType === "video"
+                  ? "Incoming video call"
+                  : incomingCall?.callType === "phone"
+                    ? "Incoming phone call"
+                    : "Incoming voice call"}
+              </Text>
+            </View>
+
+            <View style={styles.callControlsRow}>
               <Pressable
                 onPress={() =>
-                  incomingCall && respondToCall(incomingCall.id, "declined")
+                  incomingCall &&
+                  void respondToCall(incomingCall.id, "declined")
                 }
-                style={[styles.callAction, { backgroundColor: "#dc2626" }]}
+                disabled={callBusy}
+                style={[styles.callEndButton, { backgroundColor: "#DC2626" }]}
               >
-                <Ionicons name="close" size={24} color="#fff" />
+                <Ionicons name="close" size={28} color="#fff" />
               </Pressable>
+
               <Pressable
                 onPress={() =>
-                  incomingCall && respondToCall(incomingCall.id, "accepted")
+                  incomingCall &&
+                  void respondToCall(incomingCall.id, "accepted")
                 }
-                style={[styles.callAction, { backgroundColor: "#16a34a" }]}
+                disabled={callBusy}
+                style={[
+                  styles.callAcceptButton,
+                  { backgroundColor: "#16A34A" },
+                ]}
               >
-                <Ionicons name="call" size={24} color="#fff" />
+                <Ionicons
+                  name={
+                    incomingCall?.callType === "video" ? "videocam" : "call"
+                  }
+                  size={28}
+                  color="#fff"
+                />
               </Pressable>
             </View>
-          </View>
+          </SafeAreaView>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={Boolean(activeCall) && !activeCall?.minimized}
+        animationType="slide"
+        presentationStyle="fullScreen"
+        onRequestClose={() =>
+          setActiveCall((current) =>
+            current ? { ...current, minimized: true } : current,
+          )
+        }
+      >
+        <View
+          style={[styles.callScreen, { backgroundColor: colors.background }]}
+        >
+          <SafeAreaView style={styles.callSafe}>
+            <View style={styles.callTopRow}>
+              <Pressable
+                onPress={() =>
+                  setActiveCall((current) =>
+                    current ? { ...current, minimized: true } : current,
+                  )
+                }
+                style={styles.callBackButton}
+              >
+                <Ionicons
+                  name="chevron-down"
+                  size={22}
+                  color={colors.textPrimary}
+                />
+              </Pressable>
+
+              <Text
+                style={[styles.callStatusTop, { color: colors.textSecondary }]}
+              >
+                {activeCall?.status === "calling"
+                  ? "Calling…"
+                  : formatCallElapsed(callElapsedSeconds)}
+              </Text>
+
+              <View style={styles.callBackButton} />
+            </View>
+
+            <View style={styles.callCenter}>
+              <View style={styles.callPulse}>
+                <Image
+                  source={
+                    activeCall?.peer?.profile_photo_url
+                      ? {
+                          uri: activeCall.peer.profile_photo_url,
+                        }
+                      : FALLBACK_AVATAR
+                  }
+                  style={styles.callAvatar}
+                />
+              </View>
+
+              <Text style={[styles.callName, { color: colors.textPrimary }]}>
+                {profileName(activeCall?.peer)}
+              </Text>
+
+              <Text style={[styles.callType, { color: colors.textSecondary }]}>
+                {activeCall?.callType === "video"
+                  ? "Video call"
+                  : activeCall?.callType === "phone"
+                    ? "Phone call"
+                    : "Voice call"}
+              </Text>
+
+              <Text
+                style={[styles.callConnecting, { color: colors.textSecondary }]}
+              >
+                {activeCall?.status === "calling"
+                  ? "Waiting for them to answer"
+                  : "Connecting…"}
+              </Text>
+            </View>
+
+            <View style={styles.callControlsRow}>
+              <View
+                style={[
+                  styles.callControlButton,
+                  {
+                    backgroundColor: colors.surface,
+                    borderColor: colors.border,
+                  },
+                ]}
+              >
+                <Ionicons name="mic" size={22} color={colors.textPrimary} />
+              </View>
+
+              {activeCall?.callType === "video" ? (
+                <View
+                  style={[
+                    styles.callControlButton,
+                    {
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name="videocam"
+                    size={22}
+                    color={colors.textPrimary}
+                  />
+                </View>
+              ) : null}
+
+              <Pressable
+                onPress={() => void endActiveCall()}
+                disabled={callBusy}
+                style={[styles.callEndButton, { backgroundColor: "#DC2626" }]}
+              >
+                <Ionicons name="call" size={25} color="#fff" />
+              </Pressable>
+            </View>
+          </SafeAreaView>
         </View>
       </Modal>
 
@@ -3363,8 +5796,13 @@ export default function PrivateChatScreen() {
             <Text
               style={[styles.profilePrivate, { color: colors.textSecondary }]}
             >
-              Choose an accent for this chat. It is local to this device until
-              chat settings are added to the database.
+              Personalize this conversation with an accent, a clean background
+              color, or your own wallpaper.
+            </Text>
+            <Text
+              style={[styles.themeSectionTitle, { color: colors.textPrimary }]}
+            >
+              Accent
             </Text>
             {[colors.primary, "#7C3AED", "#DB2777", "#059669"].map((accent) => (
               <Pressable
@@ -3381,60 +5819,404 @@ export default function PrivateChatScreen() {
                 <Text
                   style={[styles.actionRowText, { color: colors.textPrimary }]}
                 >
-                  {accent === colors.primary ? "1Go Azure" : "Accent"}
+                  {accent === colors.primary
+                    ? "Electric Azure"
+                    : "Custom accent"}
                 </Text>
                 {chatAccent === accent ? (
                   <Ionicons name="checkmark" size={18} color={accent} />
                 ) : null}
               </Pressable>
             ))}
+            <Text
+              style={[styles.themeSectionTitle, { color: colors.textPrimary }]}
+            >
+              Background
+            </Text>
+            <View style={styles.backgroundSwatchRow}>
+              {[
+                "#0B1020",
+                "#141A2D",
+                "#F7F9FC",
+                "#EEF4FF",
+                "#F4F7F6",
+                "#FFF5F7",
+              ].map((background) => (
+                <Pressable
+                  key={background}
+                  onPress={() => void setChatBackground(background)}
+                  style={[
+                    styles.backgroundSwatch,
+                    { backgroundColor: background },
+                  ]}
+                >
+                  {chatBackgroundColor === background ? (
+                    <Ionicons
+                      name="checkmark"
+                      size={16}
+                      color={
+                        background === "#F7F9FC" ||
+                        background === "#EEF4FF" ||
+                        background === "#F4F7F6" ||
+                        background === "#FFF5F7"
+                          ? "#111827"
+                          : "#fff"
+                      }
+                    />
+                  ) : null}
+                </Pressable>
+              ))}
+            </View>
+            <Pressable
+              onPress={() => void pickChatWallpaper()}
+              style={[styles.wallpaperButton, { borderColor: colors.border }]}
+            >
+              <Ionicons name="image-outline" size={20} color={colors.primary} />
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[styles.actionRowText, { color: colors.textPrimary }]}
+                >
+                  Choose wallpaper
+                </Text>
+                <Text
+                  style={[
+                    styles.wallpaperSubtext,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Use a photo from your gallery
+                </Text>
+              </View>
+              <Ionicons
+                name="chevron-forward"
+                size={17}
+                color={colors.textSecondary}
+              />
+            </Pressable>
           </Pressable>
         </Pressable>
       </Modal>
 
       <Modal
-        visible={profileModalVisible}
+        visible={forwardVisible}
         transparent
-        animationType="fade"
-        onRequestClose={() => setProfileModalVisible(false)}
+        animationType="slide"
+        onRequestClose={() => {
+          setForwardVisible(false);
+          setForwardMessageTarget(null);
+        }}
       >
         <Pressable
           style={styles.modalBackdrop}
-          onPress={() => setProfileModalVisible(false)}
+          onPress={() => {
+            setForwardVisible(false);
+            setForwardMessageTarget(null);
+          }}
         >
           <Pressable
-            style={[styles.profileDialog, { backgroundColor: colors.surface }]}
+            style={[
+              styles.forwardSheet,
+              {
+                backgroundColor: colors.surface,
+                paddingBottom: Math.max(16, insets.bottom + 10),
+              },
+            ]}
             onPress={(event) => event.stopPropagation()}
           >
-            <Image
-              source={avatar ? { uri: avatar } : FALLBACK_AVATAR}
-              style={styles.profileAvatarLarge}
+            <View
+              style={[styles.sheetHandle, { backgroundColor: colors.border }]}
             />
-            <Text style={[styles.profileName, { color: colors.textPrimary }]}>
-              {displayName}
+            <Text style={[styles.sheetTitle, { color: colors.textPrimary }]}>
+              Forward message
             </Text>
-            {profileUsername(otherPerson) ? (
-              <Text
-                style={[
-                  styles.profileUsername,
-                  { color: colors.textSecondary },
-                ]}
-              >
-                @{profileUsername(otherPerson)}
-              </Text>
-            ) : null}
-            <Pressable
-              onPress={() => setProfileModalVisible(false)}
+            <View
               style={[
-                styles.primaryButton,
-                { backgroundColor: colors.primary },
+                styles.forwardPreview,
+                {
+                  backgroundColor: colors.background,
+                  borderColor: colors.border,
+                },
               ]}
             >
-              <Text style={styles.primaryButtonText}>Close</Text>
-            </Pressable>
+              <Text
+                numberOfLines={2}
+                style={[
+                  styles.forwardPreviewText,
+                  { color: colors.textPrimary },
+                ]}
+              >
+                {forwardMessageTarget
+                  ? displayBody(forwardMessageTarget)
+                  : "Message"}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.forwardSearch,
+                {
+                  backgroundColor: colors.background,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <Ionicons name="search" size={17} color={colors.textSecondary} />
+              <TextInput
+                value={forwardSearch}
+                onChangeText={setForwardSearch}
+                placeholder="Search conversations"
+                placeholderTextColor={colors.textSecondary}
+                style={[styles.searchInput, { color: colors.textPrimary }]}
+              />
+            </View>
+            {forwardLoading ? (
+              <View style={styles.forwardLoading}>
+                <ActivityIndicator color={colors.primary} />
+              </View>
+            ) : (
+              <FlatList
+                data={forwardTargets.filter((target) => {
+                  const q = forwardSearch.trim().toLowerCase();
+                  return (
+                    !q ||
+                    target.name.toLowerCase().includes(q) ||
+                    target.username.toLowerCase().includes(q)
+                  );
+                })}
+                keyExtractor={(target) => target.chatId}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
+                style={styles.forwardList}
+                renderItem={({ item }) => (
+                  <Pressable
+                    onPress={() => void forwardMessageToChat(item)}
+                    style={styles.forwardTargetRow}
+                  >
+                    <Image
+                      source={
+                        item.avatarUrl
+                          ? { uri: item.avatarUrl }
+                          : FALLBACK_AVATAR
+                      }
+                      style={styles.forwardAvatar}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <Text
+                        style={[
+                          styles.actionRowText,
+                          { color: colors.textPrimary },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {item.name}
+                      </Text>
+                      {item.username ? (
+                        <Text
+                          style={[
+                            styles.forwardUsername,
+                            { color: colors.textSecondary },
+                          ]}
+                          numberOfLines={1}
+                        >
+                          @{item.username}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <Ionicons
+                      name="arrow-forward-circle-outline"
+                      size={22}
+                      color={colors.primary}
+                    />
+                  </Pressable>
+                )}
+                ListEmptyComponent={
+                  <View style={styles.forwardEmpty}>
+                    <Ionicons
+                      name="chatbubbles-outline"
+                      size={34}
+                      color={colors.textSecondary}
+                    />
+                    <Text
+                      style={[
+                        styles.forwardEmptyText,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      No other conversations found.
+                    </Text>
+                  </View>
+                }
+              />
+            )}
           </Pressable>
         </Pressable>
       </Modal>
+
+      <Modal
+        visible={Boolean(confirmDialog)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setConfirmDialog(null)}
+      >
+        <View style={styles.noticeBackdrop}>
+          <View
+            style={[
+              styles.noticeCard,
+              { backgroundColor: colors.surface, borderColor: colors.border },
+            ]}
+          >
+            <View
+              style={[
+                styles.noticeIcon,
+                {
+                  backgroundColor: confirmDialog?.danger
+                    ? "rgba(220,38,38,.12)"
+                    : `${colors.primary}18`,
+                },
+              ]}
+            >
+              <Ionicons
+                name={
+                  confirmDialog?.danger
+                    ? "warning-outline"
+                    : "help-circle-outline"
+                }
+                size={24}
+                color={confirmDialog?.danger ? "#DC2626" : colors.primary}
+              />
+            </View>
+            <Text style={[styles.noticeTitle, { color: colors.textPrimary }]}>
+              {confirmDialog?.title}
+            </Text>
+            <Text
+              style={[styles.noticeMessage, { color: colors.textSecondary }]}
+            >
+              {confirmDialog?.message}
+            </Text>
+            <View style={styles.noticeActions}>
+              <Pressable
+                onPress={() => setConfirmDialog(null)}
+                style={[
+                  styles.noticeSecondaryButton,
+                  { borderColor: colors.border },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.noticeSecondaryText,
+                    { color: colors.textPrimary },
+                  ]}
+                >
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  void confirmDialog?.onConfirm();
+                }}
+                style={[
+                  styles.noticePrimaryButton,
+                  {
+                    backgroundColor: confirmDialog?.danger
+                      ? "#DC2626"
+                      : colors.primary,
+                  },
+                ]}
+              >
+                <Text style={styles.noticePrimaryText}>
+                  {confirmDialog?.confirmLabel || "Continue"}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {notice ? (
+        <View pointerEvents="box-none" style={styles.noticeToastHost}>
+          <View
+            style={[
+              styles.noticeToast,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.noticeToastIcon,
+                {
+                  backgroundColor:
+                    notice.tone === "danger"
+                      ? "rgba(220,38,38,.12)"
+                      : notice.tone === "warning"
+                        ? "rgba(217,119,6,.12)"
+                        : notice.tone === "success"
+                          ? "rgba(22,163,74,.12)"
+                          : `${colors.primary}14`,
+                },
+              ]}
+            >
+              <Ionicons
+                name={
+                  notice.tone === "danger"
+                    ? "close-circle-outline"
+                    : notice.tone === "warning"
+                      ? "alert-circle-outline"
+                      : notice.tone === "success"
+                        ? "checkmark-circle-outline"
+                        : "information-circle-outline"
+                }
+                size={20}
+                color={
+                  notice.tone === "danger"
+                    ? "#DC2626"
+                    : notice.tone === "warning"
+                      ? "#D97706"
+                      : notice.tone === "success"
+                        ? "#16A34A"
+                        : colors.primary
+                }
+              />
+            </View>
+
+            <View style={{ flex: 1 }}>
+              <Text
+                style={[styles.noticeToastTitle, { color: colors.textPrimary }]}
+                numberOfLines={1}
+              >
+                {notice.title}
+              </Text>
+              <Text
+                style={[
+                  styles.noticeToastMessage,
+                  { color: colors.textSecondary },
+                ]}
+                numberOfLines={2}
+              >
+                {notice.message}
+              </Text>
+            </View>
+
+            {notice.onAction ? (
+              <Pressable
+                onPress={() => {
+                  const fn = notice.onAction;
+                  setNotice(null);
+                  fn?.();
+                }}
+                hitSlop={8}
+              >
+                <Text
+                  style={[styles.noticeToastAction, { color: colors.primary }]}
+                >
+                  {notice.actionLabel || "Open"}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
     </SafeAreaView>
   );
 }
@@ -3547,8 +6329,30 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
   },
   emojiMessage: { fontSize: 45, lineHeight: 54 },
-  imageMessage: { width: 235, height: 235, borderRadius: 12 },
-  caption: { marginTop: 7, fontSize: 13, lineHeight: 18 },
+  mediaMessageBubble: {
+    backgroundColor: "transparent",
+    borderWidth: 0,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+    borderRadius: 12,
+  },
+  imageMessage: { borderRadius: 12, backgroundColor: "transparent" },
+  imagePlaceholder: {
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 12,
+    overflow: "hidden",
+  },
+  captionContainer: {
+    alignSelf: "flex-start",
+    maxWidth: "100%",
+    marginTop: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  caption: { fontSize: 13, lineHeight: 18 },
   deletedText: { fontSize: 13, fontStyle: "italic" },
   messageFooter: {
     flexDirection: "row",
@@ -3579,22 +6383,24 @@ const styles = StyleSheet.create({
   reactionEmoji: { fontSize: 13 },
   reactionCount: { fontSize: 10, marginLeft: 3 },
   audioBubble: {
-    width: 230,
-    minHeight: 58,
+    minWidth: 172,
+    maxWidth: 235,
+    minHeight: 55,
     borderRadius: 16,
     borderWidth: 1,
     flexDirection: "row",
     alignItems: "center",
-    padding: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
   },
   audioPlay: {
-    width: 35,
-    height: 35,
-    borderRadius: 18,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     alignItems: "center",
     justifyContent: "center",
   },
-  audioContent: { flex: 1, marginLeft: 9 },
+  audioContent: { flex: 1, minWidth: 118, marginLeft: 8 },
   audioTitleLine: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -3602,14 +6408,24 @@ const styles = StyleSheet.create({
   },
   audioTitle: { fontSize: 12.5, fontWeight: "700" },
   audioTime: { fontSize: 10 },
-  audioTrack: { height: 4, borderRadius: 2, marginTop: 8, overflow: "hidden" },
-  audioFill: { height: 4, borderRadius: 2 },
+  audioTrack: {
+    width: "100%",
+    height: 3,
+    borderRadius: 2,
+    marginTop: 5,
+    overflow: "hidden",
+  },
+  audioFill: { height: 3, borderRadius: 2 },
   videoBubble: {
     width: 250,
     height: 210,
     borderRadius: 14,
     overflow: "hidden",
     borderWidth: 1,
+  },
+  videoPlaceholder: {
+    alignItems: "center",
+    justifyContent: "center",
   },
   videoView: { flex: 1 },
   locationCard: {
@@ -3707,6 +6523,16 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  recordingButtonContent: {
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  recordingTimerText: {
+    marginTop: 1,
+    color: "#FFFFFF",
+    fontSize: 7,
+    fontWeight: "800",
+  },
   recordingBar: {
     minHeight: 60,
     paddingHorizontal: 12,
@@ -3787,6 +6613,12 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
     padding: 18,
+  },
+  sheetDragArea: {
+    height: 30,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: -4,
   },
   sheetHandle: {
     width: 38,
@@ -3903,6 +6735,215 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  callMiniHost: {
+    position: "absolute",
+    left: 12,
+    right: 12,
+    bottom: 92,
+    zIndex: 900,
+  },
+  callMiniBar: {
+    minHeight: 56,
+    borderRadius: 15,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+    shadowColor: "#000",
+    shadowOpacity: 0.16,
+    shadowRadius: 10,
+    elevation: 6,
+  },
+  callMiniIcon: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  callMiniTitle: { fontSize: 12.5, fontWeight: "800" },
+  callMiniSub: { fontSize: 10.5, marginTop: 2 },
+  callMiniEnd: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#DC2626",
+  },
+  callScreen: { flex: 1 },
+  callSafe: {
+    flex: 1,
+    paddingHorizontal: 24,
+    justifyContent: "space-between",
+  },
+  callTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingTop: 8,
+  },
+  callBackButton: {
+    width: 40,
+    height: 40,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  callStatusTop: {
+    textAlign: "center",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  callCenter: {
+    alignItems: "center",
+    justifyContent: "center",
+    flex: 1,
+  },
+  callPulse: {
+    width: 124,
+    height: 124,
+    borderRadius: 62,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(37,99,235,.10)",
+    marginBottom: 18,
+  },
+  callAvatar: {
+    width: 110,
+    height: 110,
+    borderRadius: 55,
+  },
+  callName: { fontSize: 25, fontWeight: "800", textAlign: "center" },
+  callType: { fontSize: 13, marginTop: 6, textAlign: "center" },
+  callConnecting: {
+    maxWidth: 280,
+    textAlign: "center",
+    marginTop: 16,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  callControlsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 18,
+    paddingBottom: 24,
+  },
+  callEndButton: {
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  callAcceptButton: {
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  callControlButton: {
+    width: 50,
+    height: 50,
+    borderRadius: 25,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  inlineReactionBar: { marginBottom: 8 },
+  inlineReactionContent: {
+    gap: 7,
+    paddingVertical: 3,
+    paddingHorizontal: 1,
+  },
+  inlineReactionButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+  },
+  inlineReactionEmoji: { fontSize: 23 },
+  deleteChoiceCard: {
+    width: "100%",
+    maxWidth: 420,
+    borderRadius: 20,
+    padding: 18,
+    borderWidth: 1,
+  },
+  deleteOption: {
+    minHeight: 62,
+    borderRadius: 15,
+    borderWidth: 1,
+    paddingHorizontal: 13,
+    marginTop: 9,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  deleteOptionTitle: { fontSize: 13, fontWeight: "800" },
+  deleteOptionSub: {
+    fontSize: 11,
+    marginTop: 3,
+    lineHeight: 15,
+  },
+  deleteCancel: { alignItems: "center", paddingTop: 15 },
+  mediaPreviewScreen: { flex: 1 },
+  mediaPreviewSafe: { flex: 1 },
+  mediaPreviewHeader: {
+    height: 58,
+    paddingHorizontal: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  mediaPreviewTitle: { fontSize: 16, fontWeight: "800" },
+  mediaPreviewContent: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 12,
+  },
+  mediaPreviewImage: { width: "100%", height: "100%" },
+  previewVideo: {
+    width: "100%",
+    height: "100%",
+    maxHeight: 620,
+  },
+  mediaPreviewComposer: {
+    minHeight: 76,
+    padding: 10,
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: 8,
+    borderTopWidth: 1,
+  },
+  mediaPreviewCaption: {
+    flex: 1,
+    minHeight: 44,
+    maxHeight: 92,
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+  },
+  cameraSend: {
+    width: 46,
+    height: 46,
+    borderRadius: 15,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  cameraChoiceRow: {
+    flexDirection: "row",
+    alignItems: "stretch",
+    gap: 10,
+    marginTop: 8,
+  },
   cameraScreen: { flex: 1, backgroundColor: "#000" },
   cameraOverlay: { flex: 1, justifyContent: "space-between" },
   cameraTopBar: {
@@ -3975,6 +7016,179 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   blockBannerText: { flex: 1, fontSize: 11.5 },
+  chatWallpaperImage: { ...StyleSheet.absoluteFill },
+  chatWallpaperImageInner: { opacity: 0.28 },
+  chatWallpaperOverlay: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "rgba(0,0,0,.08)",
+  },
+  forwardSheet: {
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    padding: 18,
+    maxHeight: "78%",
+  },
+  forwardPreview: {
+    borderWidth: 1,
+    borderRadius: 13,
+    padding: 11,
+    marginBottom: 10,
+  },
+  forwardPreviewText: { fontSize: 12.5, lineHeight: 18 },
+  forwardSearch: {
+    minHeight: 44,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  forwardList: { marginTop: 8 },
+  forwardTargetRow: {
+    minHeight: 61,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 11,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "rgba(127,127,127,.12)",
+  },
+  forwardAvatar: { width: 42, height: 42, borderRadius: 21 },
+  forwardUsername: { fontSize: 10.5, marginTop: 2 },
+  forwardLoading: {
+    minHeight: 170,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  forwardEmpty: {
+    minHeight: 180,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 22,
+    gap: 8,
+  },
+  forwardEmptyText: { fontSize: 12.5, textAlign: "center" },
+  noticeBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(5,10,20,.62)",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 24,
+  },
+  noticeCard: {
+    width: "100%",
+    maxWidth: 390,
+    borderRadius: 22,
+    borderWidth: 1,
+    padding: 20,
+    shadowColor: "#000",
+    shadowOpacity: 0.22,
+    shadowRadius: 18,
+    shadowOffset: { width: 0, height: 8 },
+    elevation: 8,
+  },
+  noticeToastHost: {
+    position: "absolute",
+    left: 12,
+    right: 12,
+    bottom: 92,
+    zIndex: 1000,
+    alignItems: "center",
+  },
+  noticeToast: {
+    width: "100%",
+    maxWidth: 430,
+    minHeight: 54,
+    borderRadius: 13,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+    shadowColor: "#000",
+    shadowOpacity: 0.12,
+    shadowRadius: 9,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 5,
+  },
+  noticeToastIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  noticeToastTitle: { fontSize: 12, fontWeight: "700" },
+  noticeToastMessage: {
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: 1,
+  },
+  noticeToastAction: { fontSize: 11, fontWeight: "700" },
+  noticeIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 13,
+  },
+  noticeTitle: { fontSize: 17, fontWeight: "800" },
+  noticeMessage: { fontSize: 13, lineHeight: 19, marginTop: 6 },
+  noticeActions: { flexDirection: "row", gap: 9, marginTop: 18 },
+  noticePrimaryButton: {
+    minHeight: 43,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 16,
+    marginTop: 18,
+    flex: 1,
+  },
+  noticePrimaryText: { color: "#fff", fontSize: 12.5, fontWeight: "800" },
+  noticeSecondaryButton: {
+    minHeight: 43,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 16,
+    flex: 1,
+  },
+  noticeSecondaryText: { fontSize: 12.5, fontWeight: "800" },
+  themeSectionTitle: {
+    fontSize: 12,
+    fontWeight: "800",
+    marginTop: 7,
+    marginBottom: 2,
+  },
+  backgroundSwatchRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 10,
+    paddingVertical: 10,
+  },
+  backgroundSwatch: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderColor: "rgba(127,127,127,.15)",
+  },
+  wallpaperButton: {
+    minHeight: 56,
+    borderWidth: 1,
+    borderRadius: 13,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 12,
+    marginTop: 5,
+  },
+  wallpaperSubtext: { fontSize: 10.5, marginTop: 2 },
   themeDialog: { marginHorizontal: 26, borderRadius: 20, padding: 20 },
   themeChoice: {
     minHeight: 48,

@@ -1,17 +1,27 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
-  Alert,
+  BackHandler,
   Image,
+  Keyboard,
+  KeyboardAvoidingView,
   Linking,
   Modal,
   Pressable,
+  Platform,
   RefreshControl,
   ScrollView,
   Share,
   StyleSheet,
   TextInput,
   Text,
+  ToastAndroid,
   useColorScheme,
   useWindowDimensions,
   View,
@@ -21,7 +31,14 @@ import {
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { router, useLocalSearchParams } from "expo-router";
+import * as Clipboard from "expo-clipboard";
+import * as ExpoLinking from "expo-linking";
+import {
+  router,
+  useFocusEffect,
+  useLocalSearchParams,
+  useNavigation,
+} from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
 
 import { themes, type ThemeColors } from "@/theme/colors";
@@ -33,8 +50,14 @@ type ProfileRecord = Record<string, any>;
 type PostItem = {
   id: string;
   body: string;
+  roomId: string | null;
+  roomIsMember: boolean;
+  roomStatus: RoomItem["status"] | null;
+  topicId: string | null;
+  visibility: string;
   createdAt: string;
   mediaUrl: string | null;
+  mediaPath: string | null;
   mediaType: string | null;
   likes: number;
   comments: number;
@@ -65,10 +88,50 @@ type RoomItem = {
 
 type CommentItem = {
   id: string;
+  postId: string;
+  authorId: string;
   body: string;
   createdAt: string;
   authorName: string;
   authorUsername: string | null;
+  avatarUrl: string | null;
+  parentCommentId: string | null;
+  likes: number;
+  likedByMe: boolean;
+};
+
+type CommentNode = CommentItem & {
+  children: CommentNode[];
+};
+
+type ShareDestinationMode = "menu" | "room" | "message";
+
+type InAppDialogButton = {
+  text: string;
+  onPress?: () => void;
+  style?: "default" | "cancel" | "destructive";
+};
+
+type InAppDialogState = {
+  title: string;
+  message: string;
+  buttons: InAppDialogButton[];
+} | null;
+
+type ProfileActionSheetState =
+  | { kind: "post-options"; post: PostItem }
+  | { kind: "delete-post-confirm"; post: PostItem }
+  | { kind: "comment-options"; comment: CommentItem }
+  | { kind: "delete-comment-confirm"; comment: CommentItem }
+  | { kind: "report-post"; post: PostItem }
+  | { kind: "report-comment"; comment: CommentItem }
+  | null;
+
+type DirectShareTarget = {
+  chatId: string;
+  userId: string;
+  name: string;
+  username: string | null;
   avatarUrl: string | null;
 };
 
@@ -83,6 +146,33 @@ const PROFILE_BUCKET = "profile-media";
 const ROOM_BUCKET = "room-media";
 const SIGNED_URL_SECONDS = 60 * 60;
 const FALLBACK_AVATAR = require("@/assets/images/icon.png");
+
+const signedUrlCache = new Map<
+  string,
+  { url: string | null; expiresAt: number }
+>();
+
+function buildCommentTree(rows: CommentItem[]) {
+  const byId = new Map<string, CommentNode>();
+  const roots: CommentNode[] = [];
+
+  rows.forEach((row) => {
+    byId.set(row.id, { ...row, children: [] });
+  });
+
+  rows.forEach((row) => {
+    const node = byId.get(row.id);
+    if (!node) return;
+
+    if (row.parentCommentId && byId.has(row.parentCommentId)) {
+      byId.get(row.parentCommentId)!.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  });
+
+  return roots;
+}
 
 function firstString(
   row: ProfileRecord | null | undefined,
@@ -173,15 +263,25 @@ async function resolvePrivateUrl(bucket: string, value: string | null) {
   const path = storagePathFromValue(value, bucket);
   if (!path) return null;
 
+  const cacheKey = `${bucket}:${path}`;
+  const cached = signedUrlCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now() + 60_000) {
+    return cached.url;
+  }
+
   const { data, error } = await supabase.storage
     .from(bucket)
     .createSignedUrl(path, SIGNED_URL_SECONDS);
 
-  if (error || !data?.signedUrl) return null;
-  return data.signedUrl;
+  const url = error || !data?.signedUrl ? null : data.signedUrl;
+  signedUrlCache.set(cacheKey, {
+    url,
+    expiresAt: Date.now() + SIGNED_URL_SECONDS * 1000,
+  });
+  return url;
 }
 
-function profileAvatarValue(profile: ProfileRecord) {
+function profileAvatarValue(profile: ProfileRecord | null | undefined) {
   return firstString(profile, [
     "profile_photo_url",
     "avatar_url",
@@ -190,14 +290,8 @@ function profileAvatarValue(profile: ProfileRecord) {
   ]);
 }
 
-function getRoomImageValue(room: ProfileRecord) {
-  return firstString(room, [
-    "image_url",
-    "room_image_url",
-    "thumbnail_url",
-    "photo_url",
-    "cover_image_url",
-  ]);
+function getRoomImageValue(room: ProfileRecord | null | undefined) {
+  return firstString(room, ["image_url"]);
 }
 
 async function resolveRoomImage(value: string | null) {
@@ -207,7 +301,7 @@ async function resolveRoomImage(value: string | null) {
   return resolvePrivateUrl(ROOM_BUCKET, value);
 }
 
-function displayName(profile: ProfileRecord) {
+function displayName(profile: ProfileRecord | null | undefined) {
   return firstString(
     profile,
     ["display_name", "full_name", "name", "username"],
@@ -215,12 +309,12 @@ function displayName(profile: ProfileRecord) {
   );
 }
 
-function username(profile: ProfileRecord) {
+function username(profile: ProfileRecord | null | undefined) {
   const value = firstString(profile, ["username", "user_name"]);
   return value ? `@${value.replace(/^@+/, "")}` : "@user";
 }
 
-function interestName(row: ProfileRecord) {
+function interestName(row: ProfileRecord | null | undefined) {
   return firstString(row, [
     "interest_name",
     "name",
@@ -239,7 +333,10 @@ export default function OtherUserProfileScreen() {
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { session } = useAuth();
-  const { id: routeId } = useLocalSearchParams<{ id?: string | string[] }>();
+  const { id: routeId } = useLocalSearchParams<{
+    id?: string | string[];
+    post?: string | string[];
+  }>();
 
   const targetParam = Array.isArray(routeId) ? routeId[0] : routeId;
 
@@ -276,6 +373,20 @@ export default function OtherUserProfileScreen() {
   const [commentLoading, setCommentLoading] = useState(false);
   const [commentSubmitting, setCommentSubmitting] = useState(false);
   const [postComments, setPostComments] = useState<CommentItem[]>([]);
+  const [replyTarget, setReplyTarget] = useState<CommentItem | null>(null);
+  const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
+  const [commentKeyboardVisible, setCommentKeyboardVisible] = useState(false);
+  const commentInputRef = useRef<TextInput>(null);
+
+  const [shareModalPostId, setShareModalPostId] = useState<string | null>(null);
+  const [shareMode, setShareMode] = useState<ShareDestinationMode>("menu");
+  const [shareRooms, setShareRooms] = useState<RoomItem[]>([]);
+  const [directShareTargets, setDirectShareTargets] = useState<
+    DirectShareTarget[]
+  >([]);
+  const [directShareLoading, setDirectShareLoading] = useState(false);
+  const [shareSubmitting, setShareSubmitting] = useState(false);
+  const [blockedByMe, setBlockedByMe] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -288,9 +399,89 @@ export default function OtherUserProfileScreen() {
   const [peopleLoading, setPeopleLoading] = useState(false);
 
   const [moreVisible, setMoreVisible] = useState(false);
+  const [inAppDialog, setInAppDialog] = useState<InAppDialogState>(null);
+  const [profileActionSheet, setProfileActionSheet] =
+    useState<ProfileActionSheetState>(null);
+  const showInAppDialog = useCallback(
+    (title: string, message?: string, buttons?: InAppDialogButton[]) => {
+      setInAppDialog({
+        title,
+        message: message ?? "",
+        buttons: buttons?.length ? buttons : [{ text: "OK" }],
+      });
+    },
+    [],
+  );
+  const closeInAppDialog = useCallback(() => setInAppDialog(null), []);
 
   const currentUserId = session?.userId ?? null;
   const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
+
+  useEffect(() => {
+    const showEvent =
+      Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
+    const hideEvent =
+      Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
+    const showSubscription = Keyboard.addListener(showEvent, () =>
+      setCommentKeyboardVisible(true),
+    );
+    const hideSubscription = Keyboard.addListener(hideEvent, () =>
+      setCommentKeyboardVisible(false),
+    );
+
+    return () => {
+      showSubscription.remove();
+      hideSubscription.remove();
+    };
+  }, []);
+
+  const focusCommentComposer = useCallback(() => {
+    requestAnimationFrame(() => commentInputRef.current?.focus());
+  }, []);
+
+  const navigation = useNavigation();
+
+  const handleBack = useCallback(() => {
+    // Pop this screen from its own stack first. A root-level router.back()
+    // can target a stale nested tab route and leave the app on a blank screen.
+    const currentState = navigation.getState?.();
+    if (currentState?.type === "stack" && currentState.index > 0) {
+      navigation.goBack();
+      return;
+    }
+
+    // If this screen is the first item in its local stack, look for the nearest
+    // parent stack that still has a previous screen and pop that stack once.
+    let parent = navigation.getParent?.();
+    while (parent) {
+      const parentState = parent.getState?.();
+      if (parentState?.type === "stack" && parentState.index > 0) {
+        parent.goBack();
+        return;
+      }
+      parent = parent.getParent?.();
+    }
+
+    // There is no previous stack entry (for example, the profile was opened
+    // directly). Use a real tab route rather than leaving a blank stack view.
+    router.replace("/(app)/(tabs)/profile");
+  }, [navigation]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (Platform.OS !== "android") return undefined;
+
+      const subscription = BackHandler.addEventListener(
+        "hardwareBackPress",
+        () => {
+          handleBack();
+          return true;
+        },
+      );
+
+      return () => subscription.remove();
+    }, [handleBack]),
+  );
 
   const loadProfile = useCallback(
     async (showRefresh = false) => {
@@ -362,6 +553,7 @@ export default function OtherUserProfileScreen() {
           roomMembershipResult,
           interestsResult,
           organizationResult,
+          blockStateResult,
         ] = await Promise.all([
           supabase
             .from("user_follows")
@@ -383,7 +575,7 @@ export default function OtherUserProfileScreen() {
           supabase
             .from("posts")
             .select(
-              "id, author_user_id, body, created_at, updated_at, visibility, room_id",
+              "id, author_user_id, body, created_at, updated_at, visibility, room_id, topic_id",
             )
             .eq("author_user_id", targetId)
             .eq("visibility", "public")
@@ -403,6 +595,13 @@ export default function OtherUserProfileScreen() {
             .eq("owner_id", targetId)
             .eq("status", "active")
             .order("created_at", { ascending: false }),
+
+          supabase
+            .from("user_blocks")
+            .select("id")
+            .eq("blocker_id", currentUserId)
+            .eq("blocked_id", targetId)
+            .maybeSingle(),
         ]);
 
         if (followerCountResult.error) throw followerCountResult.error;
@@ -416,11 +615,18 @@ export default function OtherUserProfileScreen() {
         if (postsResult.error) throw postsResult.error;
         if (roomMembershipResult.error) throw roomMembershipResult.error;
         if (organizationResult.error) throw organizationResult.error;
+        if (
+          blockStateResult.error &&
+          blockStateResult.error.code !== "PGRST116"
+        ) {
+          throw blockStateResult.error;
+        }
 
         setFollowers(followerCountResult.count ?? 0);
         setFollowing(followingCountResult.count ?? 0);
         setPostCount(postsResult.count ?? postsResult.data?.length ?? 0);
         setIsFollowing(Boolean(followStateResult.data));
+        setBlockedByMe(Boolean(blockStateResult.data));
 
         const interestValues = (interestsResult.data ?? [])
           .map((item: ProfileRecord) => interestName(item))
@@ -430,6 +636,15 @@ export default function OtherUserProfileScreen() {
 
         const postRows = postsResult.data ?? [];
         const postIds = postRows.map((item: any) => String(item.id));
+        const postRoomIds = [
+          ...new Set(
+            postRows
+              .map((item: any) => (item.room_id ? String(item.room_id) : ""))
+              .filter(Boolean),
+          ),
+        ];
+        const postRoomStatusById = new Map<string, RoomItem["status"]>();
+        const viewerMemberRoomIds = new Set<string>();
 
         let reactionRows: any[] = [];
         let commentRows: any[] = [];
@@ -437,26 +652,66 @@ export default function OtherUserProfileScreen() {
         let shareRows: any[] = [];
 
         if (postIds.length) {
-          const [reactionResult, commentResult, mediaResult, shareResult] =
-            await Promise.all([
-              supabase
-                .from("post_reactions")
-                .select("post_id, user_id, reaction_type")
-                .in("post_id", postIds),
-              supabase
-                .from("comments")
-                .select("post_id")
-                .in("post_id", postIds),
-              supabase
-                .from("post_media")
-                .select("post_id, media_url, media_type, sort_order")
-                .in("post_id", postIds)
-                .order("sort_order", { ascending: true }),
-              supabase
-                .from("post_shares")
-                .select("post_id")
-                .in("post_id", postIds),
-            ]);
+          const [
+            reactionResult,
+            commentResult,
+            mediaResult,
+            shareResult,
+            postRoomsResult,
+            postRoomMembershipResult,
+          ] = await Promise.all([
+            supabase
+              .from("post_reactions")
+              .select("post_id, user_id, reaction_type")
+              .in("post_id", postIds),
+            supabase.from("comments").select("post_id").in("post_id", postIds),
+            supabase
+              .from("post_media")
+              .select("post_id, media_url, media_type, sort_order")
+              .in("post_id", postIds)
+              .order("sort_order", { ascending: true }),
+            supabase
+              .from("post_shares")
+              .select("post_id")
+              .in("post_id", postIds),
+            postRoomIds.length
+              ? supabase
+                  .from("rooms")
+                  .select("id, start_time, expires_at")
+                  .in("id", postRoomIds)
+              : Promise.resolve({ data: [], error: null }),
+            postRoomIds.length
+              ? supabase
+                  .from("room_members")
+                  .select("room_id, status")
+                  .eq("user_id", currentUserId)
+                  .in("room_id", postRoomIds)
+              : Promise.resolve({ data: [], error: null }),
+          ]);
+
+          if (postRoomsResult.error) {
+            console.error(
+              "[1Go Other Profile] Post room status load failed:",
+              postRoomsResult.error,
+            );
+          } else {
+            (postRoomsResult.data ?? []).forEach((room: ProfileRecord) => {
+              postRoomStatusById.set(String(room.id), roomStatus(room));
+            });
+          }
+
+          if (postRoomMembershipResult.error) {
+            console.error(
+              "[1Go Other Profile] Post room membership load failed:",
+              postRoomMembershipResult.error,
+            );
+          } else {
+            (postRoomMembershipResult.data ?? []).forEach((membership: any) => {
+              if (String(membership.status ?? "active") === "active") {
+                viewerMemberRoomIds.add(String(membership.room_id));
+              }
+            });
+          }
 
           if (reactionResult.error)
             console.error(
@@ -509,8 +764,20 @@ export default function OtherUserProfileScreen() {
             return {
               id: String(post.id),
               body: safeText(post.body),
+              roomId: post.room_id ? String(post.room_id) : null,
+              roomIsMember: post.room_id
+                ? viewerMemberRoomIds.has(String(post.room_id))
+                : false,
+              roomStatus: post.room_id
+                ? (postRoomStatusById.get(String(post.room_id)) ?? null)
+                : null,
+              topicId: post.topic_id ? String(post.topic_id) : null,
+              visibility: String(post.visibility || "public"),
               createdAt: String(post.created_at),
               mediaUrl,
+              mediaPath: postMedia?.media_url
+                ? String(postMedia.media_url)
+                : null,
               mediaType: postMedia?.media_type
                 ? String(postMedia.media_type)
                 : null,
@@ -556,7 +823,9 @@ export default function OtherUserProfileScreen() {
           const [roomResult, viewerMembershipResult] = await Promise.all([
             supabase
               .from("rooms")
-              .select("*")
+              .select(
+                "id, name, description, image_url, status, current_participants, start_time, expires_at, updated_at, created_at",
+              )
               .in("id", targetRoomIds)
               .order("updated_at", { ascending: false }),
             supabase
@@ -592,7 +861,7 @@ export default function OtherUserProfileScreen() {
                     firstString(room, ["description", "summary"]) || null,
                   // Room images must come from the room record / room-media bucket only.
                   imageUrl: await resolveRoomImage(
-                    getRoomImageValue(room) || null,
+                    firstString(room, ["image_url"]) || null,
                   ),
                   people:
                     typeof room.current_participants === "number"
@@ -610,7 +879,7 @@ export default function OtherUserProfileScreen() {
         }
       } catch (error) {
         console.error("[1Go Other Profile] Failed to load:", error);
-        Alert.alert(
+        showInAppDialog(
           "Unable to load profile",
           error instanceof Error
             ? error.message
@@ -621,7 +890,7 @@ export default function OtherUserProfileScreen() {
         setRefreshing(false);
       }
     },
-    [currentUserId, targetParam],
+    [currentUserId, targetParam, showInAppDialog],
   );
 
   useEffect(() => {
@@ -692,7 +961,7 @@ export default function OtherUserProfileScreen() {
         setPeople(rows.filter(Boolean) as PersonItem[]);
       } catch (error) {
         console.error("[1Go Other Profile] Failed to load people:", error);
-        Alert.alert(
+        showInAppDialog(
           "Unable to load list",
           error instanceof Error ? error.message : "Please try again.",
         );
@@ -700,7 +969,7 @@ export default function OtherUserProfileScreen() {
         setPeopleLoading(false);
       }
     },
-    [profileId],
+    [profileId, showInAppDialog],
   );
 
   const openPeople = (kind: "followers" | "following") => {
@@ -738,7 +1007,7 @@ export default function OtherUserProfileScreen() {
       setIsFollowing(!next);
       setFollowers((current) => Math.max(0, current + (next ? -1 : 1)));
 
-      Alert.alert(
+      showInAppDialog(
         next ? "Unable to follow" : "Unable to unfollow",
         error instanceof Error ? error.message : "Please try again.",
       );
@@ -774,7 +1043,7 @@ export default function OtherUserProfileScreen() {
       });
     } catch (error) {
       console.error("[1Go Other Profile] Failed to open message:", error);
-      Alert.alert(
+      showInAppDialog(
         "Unable to open conversation",
         error instanceof Error ? error.message : "Please try again.",
       );
@@ -834,13 +1103,13 @@ export default function OtherUserProfileScreen() {
         }
       } catch (error) {
         console.error("[1Go Other Profile] Like toggle failed:", error);
-        Alert.alert(
+        showInAppDialog(
           "Could not update like",
           error instanceof Error ? error.message : "Please try again.",
         );
       }
     },
-    [currentUserId, updatePost],
+    [currentUserId, updatePost, showInAppDialog],
   );
 
   const loadPostComments = useCallback(
@@ -850,20 +1119,53 @@ export default function OtherUserProfileScreen() {
       try {
         const { data: commentRows, error: commentError } = await supabase
           .from("comments")
-          .select("id, author_id, body, created_at")
+          .select(
+            "id, post_id, author_id, body, parent_comment_id, created_at, updated_at",
+          )
           .eq("post_id", postId)
           .order("created_at", { ascending: true });
         if (commentError) throw commentError;
 
+        const rows = commentRows ?? [];
+        const commentIds = rows
+          .map((row: any) => String(row.id))
+          .filter(Boolean);
+
+        let reactionRows: any[] = [];
+        if (commentIds.length) {
+          const { data, error } = await supabase
+            .from("comment_reactions")
+            .select("comment_id, user_id, reaction_type")
+            .in("comment_id", commentIds);
+          // Comment content must remain usable even if the optional reaction table/policy is unavailable.
+          if (!error) reactionRows = data ?? [];
+          else
+            console.warn(
+              "[1Go Other Profile] Comment reactions unavailable:",
+              error.message,
+            );
+        }
+
+        const commentLikeCounts = new Map<string, number>();
+        const commentLikedByMe = new Set<string>();
+        reactionRows.forEach((reaction: any) => {
+          if (String(reaction.reaction_type || "like") !== "like") return;
+          const id = String(reaction.comment_id);
+          commentLikeCounts.set(id, (commentLikeCounts.get(id) ?? 0) + 1);
+          if (String(reaction.user_id) === currentUserId)
+            commentLikedByMe.add(id);
+        });
+
         const authorIds = [
           ...new Set(
-            (commentRows ?? [])
+            rows
               .map((row: any) => row.author_id)
               .filter(
                 (value: unknown): value is string => typeof value === "string",
               ),
           ),
         ];
+
         let authorRows: ProfileRecord[] = [];
         if (authorIds.length) {
           const { data, error } = await supabase
@@ -873,14 +1175,18 @@ export default function OtherUserProfileScreen() {
           if (error) throw error;
           authorRows = (data ?? []) as ProfileRecord[];
         }
+
         const authorMap = new Map(
           authorRows.map((row) => [String(row.id), row]),
         );
+
         const prepared = await Promise.all(
-          (commentRows ?? []).map(async (row: any) => {
+          rows.map(async (row: any) => {
             const author = authorMap.get(String(row.author_id));
             return {
               id: String(row.id),
+              postId: String(row.post_id),
+              authorId: String(row.author_id),
               body: String(row.body ?? ""),
               createdAt: String(row.created_at ?? ""),
               authorName: firstString(
@@ -894,13 +1200,18 @@ export default function OtherUserProfileScreen() {
                 PROFILE_BUCKET,
                 author ? profileAvatarValue(author) || null : null,
               ),
+              parentCommentId: row.parent_comment_id
+                ? String(row.parent_comment_id)
+                : null,
+              likes: commentLikeCounts.get(String(row.id)) ?? 0,
+              likedByMe: commentLikedByMe.has(String(row.id)),
             } satisfies CommentItem;
           }),
         );
         setPostComments(prepared);
       } catch (error) {
         console.error("[1Go Other Profile] Comments load failed:", error);
-        Alert.alert(
+        showInAppDialog(
           "Could not load comments",
           error instanceof Error ? error.message : "Please try again.",
         );
@@ -908,18 +1219,29 @@ export default function OtherUserProfileScreen() {
         setCommentLoading(false);
       }
     },
-    [currentUserId],
+    [currentUserId, showInAppDialog],
   );
 
   const openComments = useCallback(
     (postId: string) => {
       setCommentModalPostId(postId);
       setCommentText("");
+      setReplyTarget(null);
+      setEditingCommentId(null);
       setPostComments([]);
       void loadPostComments(postId);
     },
     [loadPostComments],
   );
+
+  const closeComments = useCallback(() => {
+    Keyboard.dismiss();
+    setCommentModalPostId(null);
+    setCommentText("");
+    setReplyTarget(null);
+    setEditingCommentId(null);
+    setCommentKeyboardVisible(false);
+  }, []);
 
   const submitComment = useCallback(async () => {
     if (!currentUserId || !commentModalPostId) return;
@@ -927,22 +1249,40 @@ export default function OtherUserProfileScreen() {
     if (!body || commentSubmitting) return;
     setCommentSubmitting(true);
     try {
-      const { error } = await supabase.from("comments").insert({
+      if (editingCommentId) {
+        const { error } = await supabase
+          .from("comments")
+          .update({ body, updated_at: new Date().toISOString() })
+          .eq("id", editingCommentId)
+          .eq("author_id", currentUserId);
+        if (error) throw error;
+        setEditingCommentId(null);
+        setCommentText("");
+        await loadPostComments(commentModalPostId);
+        return;
+      }
+
+      const insertPayload: Record<string, string> = {
         post_id: commentModalPostId,
         author_id: currentUserId,
         body,
-      });
+      };
+      if (replyTarget?.id) insertPayload.parent_comment_id = replyTarget.id;
+
+      const { error } = await supabase.from("comments").insert(insertPayload);
       if (error) throw error;
+
       setCommentText("");
+      setReplyTarget(null);
       updatePost(commentModalPostId, (current) => ({
         ...current,
         comments: current.comments + 1,
       }));
       await loadPostComments(commentModalPostId);
     } catch (error) {
-      console.error("[1Go Other Profile] Comment insert failed:", error);
-      Alert.alert(
-        "Could not add comment",
+      console.error("[1Go Other Profile] Comment save failed:", error);
+      showInAppDialog(
+        "Could not save comment",
         error instanceof Error ? error.message : "Please try again.",
       );
     } finally {
@@ -950,41 +1290,774 @@ export default function OtherUserProfileScreen() {
     }
   }, [
     commentModalPostId,
-    commentText,
     commentSubmitting,
+    commentText,
     currentUserId,
+    editingCommentId,
     loadPostComments,
+    replyTarget,
     updatePost,
+    ,
+    showInAppDialog,
   ]);
 
-  const sharePost = useCallback(
+  const toggleCommentLike = useCallback(
+    async (comment: CommentItem) => {
+      if (!currentUserId) return;
+      try {
+        if (comment.likedByMe) {
+          const { error } = await supabase
+            .from("comment_reactions")
+            .delete()
+            .eq("comment_id", comment.id)
+            .eq("user_id", currentUserId);
+          if (error) throw error;
+          setPostComments((items) =>
+            items.map((item) =>
+              item.id === comment.id
+                ? {
+                    ...item,
+                    likedByMe: false,
+                    likes: Math.max(0, item.likes - 1),
+                  }
+                : item,
+            ),
+          );
+        } else {
+          const { error } = await supabase.from("comment_reactions").insert({
+            comment_id: comment.id,
+            user_id: currentUserId,
+            reaction_type: "like",
+          });
+          if (error) throw error;
+          setPostComments((items) =>
+            items.map((item) =>
+              item.id === comment.id
+                ? { ...item, likedByMe: true, likes: item.likes + 1 }
+                : item,
+            ),
+          );
+        }
+      } catch (error) {
+        console.error("[1Go Other Profile] Comment reaction failed:", error);
+        showInAppDialog(
+          "Comment reaction unavailable",
+          "Comment likes are not available until the comment reaction table is enabled in your database.",
+        );
+      }
+    },
+    [currentUserId, showInAppDialog],
+  );
+
+  const editComment = useCallback(
+    (comment: CommentItem) => {
+      if (comment.authorId !== currentUserId) return;
+      setEditingCommentId(comment.id);
+      setReplyTarget(null);
+      setCommentText(comment.body);
+      focusCommentComposer();
+    },
+    [currentUserId, focusCommentComposer],
+  );
+
+  const performDeleteComment = useCallback(
+    async (comment: CommentItem) => {
+      if (!currentUserId || comment.authorId !== currentUserId) return;
+      try {
+        const { error } = await supabase
+          .from("comments")
+          .delete()
+          .eq("id", comment.id)
+          .eq("author_id", currentUserId);
+        if (error) throw error;
+        setPostComments((items) =>
+          items.filter((item) => item.id !== comment.id),
+        );
+        setPosts((items) =>
+          items.map((post) =>
+            post.id === comment.postId
+              ? { ...post, comments: Math.max(0, post.comments - 1) }
+              : post,
+          ),
+        );
+        if (commentModalPostId) await loadPostComments(commentModalPostId);
+      } catch (error) {
+        showInAppDialog(
+          "Could not delete comment",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    },
+    [commentModalPostId, currentUserId, loadPostComments, showInAppDialog],
+  );
+
+  const deleteComment = useCallback(
+    (comment: CommentItem) => {
+      if (comment.authorId !== currentUserId) return;
+      setProfileActionSheet({ kind: "delete-comment-confirm", comment });
+    },
+    [currentUserId],
+  );
+
+  const reportComment = useCallback(
+    (comment: CommentItem) => {
+      if (!currentUserId) return;
+      setProfileActionSheet({ kind: "report-comment", comment });
+    },
+    [currentUserId],
+  );
+
+  const commentOptions = useCallback((comment: CommentItem) => {
+    setProfileActionSheet({ kind: "comment-options", comment });
+  }, []);
+
+  const reportPost = useCallback((post: PostItem) => {
+    setProfileActionSheet({ kind: "report-post", post });
+  }, []);
+
+  const hidePost = useCallback(
     async (post: PostItem) => {
       if (!currentUserId) return;
       try {
-        const result = await Share.share({
-          message: post.body
-            ? `Check out this post on 1Go:\n\n${post.body}`
-            : "Check out this post on 1Go.",
+        const { error } = await supabase
+          .from("post_hides")
+          .insert({ post_id: post.id, user_id: currentUserId });
+        if (error && error.code !== "23505") throw error;
+        setPosts((items) => items.filter((item) => item.id !== post.id));
+      } catch (error) {
+        showInAppDialog(
+          "Could not hide post",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    },
+    [currentUserId, showInAppDialog],
+  );
+
+  const performDeletePost = useCallback(
+    async (post: PostItem) => {
+      if (!currentUserId || profileId !== currentUserId) return;
+      try {
+        const { error } = await supabase
+          .from("posts")
+          .delete()
+          .eq("id", post.id)
+          .eq("author_user_id", currentUserId);
+        if (error) throw error;
+        setPosts((items) => items.filter((item) => item.id !== post.id));
+        setPostCount((count) => Math.max(0, count - 1));
+      } catch (error) {
+        showInAppDialog(
+          "Could not delete post",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    },
+    [currentUserId, profileId, showInAppDialog],
+  );
+
+  const postOptions = useCallback((post: PostItem) => {
+    setProfileActionSheet({ kind: "post-options", post });
+  }, []);
+
+  const submitActionSheetReportReason = useCallback(
+    async (reason: string) => {
+      const target = profileActionSheet;
+      if (!currentUserId || !target) return;
+      if (target.kind !== "report-post" && target.kind !== "report-comment")
+        return;
+      setProfileActionSheet(null);
+      try {
+        if (target.kind === "report-post") {
+          const { error } = await supabase.from("reports").insert({
+            reporter_id: currentUserId,
+            reported_user_id: profileId,
+            post_id: target.post.id,
+            reason,
+          });
+          if (error) throw error;
+        } else {
+          const { error } = await supabase.from("reports").insert({
+            reporter_id: currentUserId,
+            reported_user_id: target.comment.authorId,
+            comment_id: target.comment.id,
+            reason,
+          });
+          if (error) throw error;
+        }
+      } catch (error) {
+        showInAppDialog(
+          "Could not submit report",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    },
+    [currentUserId, profileActionSheet, profileId, showInAppDialog],
+  );
+
+  const commentTree = useMemo(
+    () => buildCommentTree(postComments),
+    [postComments],
+  );
+
+  const profileActionSheetTitle =
+    profileActionSheet?.kind === "delete-post-confirm"
+      ? "Delete this post?"
+      : profileActionSheet?.kind === "delete-comment-confirm"
+        ? "Delete this comment?"
+        : profileActionSheet?.kind === "post-options"
+          ? "Post options"
+          : profileActionSheet?.kind === "comment-options"
+            ? "Comment options"
+            : profileActionSheet?.kind === "report-post"
+              ? "Report post"
+              : profileActionSheet?.kind === "report-comment"
+                ? "Report comment"
+                : "";
+
+  const profileActionSheetSubtitle =
+    profileActionSheet?.kind === "delete-post-confirm"
+      ? "This action cannot be undone."
+      : profileActionSheet?.kind === "delete-comment-confirm"
+        ? "Your comment and its replies will be removed."
+        : profileActionSheet?.kind === "post-options"
+          ? "Choose what you would like to do with this post."
+          : profileActionSheet?.kind === "comment-options"
+            ? profileActionSheet.comment.authorId === currentUserId
+              ? "Manage your comment."
+              : "Let us know if this comment breaks our rules."
+            : profileActionSheet?.kind === "report-post"
+              ? "Why are you reporting this post?"
+              : profileActionSheet?.kind === "report-comment"
+                ? "Choose the reason that best describes the issue."
+                : "";
+
+  const profileReportReasons: Array<{
+    label: string;
+    description: string;
+    icon: React.ComponentProps<typeof Ionicons>["name"];
+  }> = [
+    {
+      label: "Spam",
+      description: "Repeated, misleading, or unwanted content.",
+      icon: "mail-unread-outline",
+    },
+    {
+      label: "Harassment or bullying",
+      description: "Targeted abuse or intimidation.",
+      icon: "hand-left-outline",
+    },
+    {
+      label: "Hate speech",
+      description: "Attacks against a person or group.",
+      icon: "people-outline",
+    },
+    {
+      label: "Violence or threats",
+      description: "Threats or promotion of harm.",
+      icon: "warning-outline",
+    },
+    {
+      label: "Inappropriate content",
+      description: "Content that violates community rules.",
+      icon: "flag-outline",
+    },
+    {
+      label: "Other",
+      description: "Another concern not listed above.",
+      icon: "ellipsis-horizontal-circle-outline",
+    },
+  ];
+
+  const closeShareModal = useCallback(() => {
+    setShareModalPostId(null);
+    setShareMode("menu");
+    setShareRooms([]);
+    setDirectShareTargets([]);
+    setDirectShareLoading(false);
+    setShareSubmitting(false);
+  }, []);
+
+  const sharePost = useCallback((post: PostItem) => {
+    setShareModalPostId(post.id);
+    setShareMode("menu");
+    setShareRooms([]);
+    setDirectShareTargets([]);
+    setDirectShareLoading(false);
+    setShareSubmitting(false);
+  }, []);
+
+  const getShareLink = useCallback(
+    (post: PostItem) =>
+      ExpoLinking.createURL(
+        `profile/${encodeURIComponent(profileId || "")}?post=${encodeURIComponent(post.id)}`,
+      ),
+    [profileId],
+  );
+
+  const recordPostShare = useCallback(
+    async (postId: string) => {
+      if (!currentUserId) return;
+      const { error } = await supabase.from("post_shares").insert({
+        post_id: postId,
+        user_id: currentUserId,
+      });
+      if (error) throw error;
+      updatePost(postId, (current) => ({
+        ...current,
+        shares: current.shares + 1,
+      }));
+    },
+    [currentUserId, updatePost],
+  );
+
+  const extensionForMedia = useCallback((post: PostItem) => {
+    const source = post.mediaPath || "";
+    const fromPath = source.split("?")[0].split("/").pop() || "";
+    const pathExtension = fromPath.includes(".")
+      ? fromPath.split(".").pop()?.toLowerCase() || "bin"
+      : "";
+    if (pathExtension) return pathExtension;
+    if (post.mediaType?.toLowerCase().includes("video")) return "mp4";
+    if (post.mediaType?.toLowerCase().includes("png")) return "png";
+    return "jpg";
+  }, []);
+
+  const copyPostMedia = useCallback(
+    async (
+      post: PostItem,
+      destinationBucket: string,
+      destinationPath: string,
+    ) => {
+      if (!post.mediaPath) return null;
+      let arrayBuffer: ArrayBuffer;
+
+      if (post.mediaUrl && /^https?:\/\//i.test(post.mediaUrl)) {
+        const response = await fetch(post.mediaUrl);
+        if (!response.ok)
+          throw new Error("The post media could not be downloaded.");
+        arrayBuffer = await response.arrayBuffer();
+      } else if (/^https?:\/\//i.test(post.mediaPath)) {
+        const response = await fetch(post.mediaPath);
+        if (!response.ok)
+          throw new Error("The post media could not be downloaded.");
+        arrayBuffer = await response.arrayBuffer();
+      } else {
+        const { data, error } = await supabase.storage
+          .from(PROFILE_BUCKET)
+          .download(storagePathFromValue(post.mediaPath, PROFILE_BUCKET));
+        if (error || !data) {
+          throw error || new Error("The post media could not be read.");
+        }
+        arrayBuffer = await data.arrayBuffer();
+      }
+
+      const { error: uploadError } = await supabase.storage
+        .from(destinationBucket)
+        .upload(destinationPath, arrayBuffer, {
+          contentType:
+            post.mediaType ||
+            (post.mediaType?.toLowerCase().includes("video")
+              ? "video/mp4"
+              : "image/jpeg"),
+          cacheControl: "3600",
+          upsert: false,
         });
-        if (result.action !== Share.sharedAction) return;
-        const { error } = await supabase.from("post_shares").insert({
-          post_id: post.id,
-          user_id: currentUserId,
+      if (uploadError) throw uploadError;
+      return destinationPath;
+    },
+    [],
+  );
+
+  const shareAsPost = useCallback(
+    async (post: PostItem) => {
+      if (!currentUserId || shareSubmitting) return;
+      setShareSubmitting(true);
+      try {
+        const { data: insertedPost, error: postError } = await supabase
+          .from("posts")
+          .insert({
+            author_user_id: currentUserId,
+            room_id: post.roomId,
+            topic_id: post.topicId,
+            body: post.body,
+            visibility: post.visibility || "public",
+          })
+          .select("id, created_at")
+          .single();
+        if (postError) throw postError;
+        if (!insertedPost) throw new Error("The new post was not created.");
+
+        if (post.mediaPath) {
+          const sharedMediaPath = await copyPostMedia(
+            post,
+            PROFILE_BUCKET,
+            `posts/${currentUserId}/shared-${Date.now()}-${Math.random()
+              .toString(36)
+              .slice(2, 8)}.${extensionForMedia(post)}`,
+          );
+          const { error: mediaError } = await supabase
+            .from("post_media")
+            .insert({
+              post_id: insertedPost.id,
+              media_url: sharedMediaPath,
+              media_type: post.mediaType || null,
+              sort_order: 0,
+            });
+          if (mediaError) {
+            await supabase.from("posts").delete().eq("id", insertedPost.id);
+            if (sharedMediaPath) {
+              await supabase.storage
+                .from(PROFILE_BUCKET)
+                .remove([sharedMediaPath]);
+            }
+            throw mediaError;
+          }
+        }
+
+        await recordPostShare(post.id);
+        closeShareModal();
+        showInAppDialog(
+          "Post shared",
+          "The post has been added to your profile.",
+        );
+      } catch (error) {
+        console.error("[1Go Other Profile] Share as post failed:", error);
+        showInAppDialog(
+          "Could not share as post",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setShareSubmitting(false);
+      }
+    },
+    [
+      closeShareModal,
+      copyPostMedia,
+      currentUserId,
+      extensionForMedia,
+      recordPostShare,
+      shareSubmitting,
+      ,
+      showInAppDialog,
+    ],
+  );
+
+  const loadShareRooms = useCallback(async () => {
+    if (!currentUserId || shareSubmitting) return;
+    setDirectShareLoading(true);
+    try {
+      const { data: memberRows, error: memberError } = await supabase
+        .from("room_members")
+        .select("room_id, status")
+        .eq("user_id", currentUserId)
+        .in("status", ["active", "muted"]);
+      if (memberError) throw memberError;
+
+      const roomIds = [
+        ...new Set(
+          (memberRows ?? [])
+            .map((row: any) => String(row.room_id))
+            .filter(Boolean),
+        ),
+      ];
+      if (!roomIds.length) {
+        setShareRooms([]);
+        return;
+      }
+
+      const { data, error } = await supabase
+        .from("rooms")
+        .select(
+          "id, name, description, image_url, status, current_participants, start_time, expires_at, updated_at",
+        )
+        .in("id", roomIds)
+        .order("updated_at", { ascending: false });
+      if (error) throw error;
+
+      const nextRooms = await Promise.all(
+        (data ?? []).map(
+          async (room: ProfileRecord) =>
+            ({
+              id: String(room.id),
+              name: firstString(room, ["name"], "Room"),
+              description: firstString(room, ["description"]) || null,
+              imageUrl: await resolveRoomImage(
+                firstString(room, ["image_url"]) || null,
+              ),
+              people: Number(room.current_participants || 0),
+              status: roomStatus(room),
+              isMember: true,
+            }) satisfies RoomItem,
+        ),
+      );
+      setShareRooms(nextRooms);
+    } catch (error) {
+      console.error("[1Go Other Profile] Share rooms failed:", error);
+      showInAppDialog(
+        "Unable to load rooms",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    } finally {
+      setDirectShareLoading(false);
+    }
+  }, [currentUserId, shareSubmitting, showInAppDialog]);
+
+  const loadDirectShareTargets = useCallback(async () => {
+    if (!currentUserId || directShareLoading || shareSubmitting) return;
+    setDirectShareLoading(true);
+    try {
+      const { data: memberRows, error: memberError } = await supabase
+        .from("private_chat_members")
+        .select("chat_id, user_id")
+        .eq("user_id", currentUserId);
+      if (memberError) throw memberError;
+
+      const chatIds = [
+        ...new Set(
+          (memberRows ?? [])
+            .map((row: any) => String(row.chat_id))
+            .filter(Boolean),
+        ),
+      ];
+      if (!chatIds.length) {
+        setDirectShareTargets([]);
+        return;
+      }
+
+      const [chatResult, membersResult] = await Promise.all([
+        supabase
+          .from("private_chats")
+          .select("id, chat_type")
+          .in("id", chatIds)
+          .eq("chat_type", "direct"),
+        supabase
+          .from("private_chat_members")
+          .select("chat_id, user_id")
+          .in("chat_id", chatIds),
+      ]);
+      if (chatResult.error) throw chatResult.error;
+      if (membersResult.error) throw membersResult.error;
+
+      const directChatIds = new Set(
+        (chatResult.data ?? []).map((chat: any) => String(chat.id)),
+      );
+      const otherUserIds = [
+        ...new Set(
+          (membersResult.data ?? [])
+            .filter(
+              (row: any) =>
+                directChatIds.has(String(row.chat_id)) &&
+                String(row.user_id) !== currentUserId,
+            )
+            .map((row: any) => String(row.user_id)),
+        ),
+      ];
+      if (!otherUserIds.length) {
+        setDirectShareTargets([]);
+        return;
+      }
+
+      const { data: profileRows, error: profileError } = await supabase
+        .from("profiles")
+        .select("id, display_name, username, profile_photo_url")
+        .in("id", otherUserIds);
+      if (profileError) throw profileError;
+
+      const profileMap = new Map(
+        (profileRows ?? []).map((row: any) => [String(row.id), row]),
+      );
+      const targetsByUser = new Map<string, DirectShareTarget>();
+      (membersResult.data ?? []).forEach((row: any) => {
+        const chatId = String(row.chat_id);
+        const userId = String(row.user_id);
+        if (!directChatIds.has(chatId) || userId === currentUserId) return;
+        const profileRow = profileMap.get(userId);
+        if (!profileRow) return;
+        targetsByUser.set(userId, {
+          chatId,
+          userId,
+          name: firstString(
+            profileRow,
+            ["display_name", "username"],
+            "1Go User",
+          ),
+          username:
+            firstString(profileRow, ["username"]).replace(/^@+/, "") || null,
+          avatarUrl: null,
+        });
+      });
+
+      const resolvedTargets = await Promise.all(
+        [...targetsByUser.values()].map(async (target) => {
+          const profileRow = profileMap.get(target.userId);
+          return {
+            ...target,
+            avatarUrl: await resolvePrivateUrl(
+              PROFILE_BUCKET,
+              profileRow ? profileAvatarValue(profileRow) || null : null,
+            ),
+          } satisfies DirectShareTarget;
+        }),
+      );
+
+      setDirectShareTargets(
+        resolvedTargets.sort((a, b) => a.name.localeCompare(b.name)),
+      );
+    } catch (error) {
+      console.error("[1Go Other Profile] Direct share targets failed:", error);
+      showInAppDialog(
+        "Unable to load messages",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    } finally {
+      setDirectShareLoading(false);
+    }
+  }, [currentUserId, directShareLoading, shareSubmitting, showInAppDialog]);
+
+  const shareToRoom = useCallback(
+    async (post: PostItem, roomId: string) => {
+      if (!currentUserId || shareSubmitting) return;
+      setShareSubmitting(true);
+      try {
+        let mediaPath: string | null = null;
+        const messageType = post.mediaPath
+          ? post.mediaType?.toLowerCase().startsWith("video")
+            ? "video"
+            : "image"
+          : "text";
+        if (post.mediaPath) {
+          mediaPath = await copyPostMedia(
+            post,
+            ROOM_BUCKET,
+            `${roomId}/${currentUserId}/shared-${Date.now()}-${Math.random()
+              .toString(36)
+              .slice(2, 8)}.${extensionForMedia(post)}`,
+          );
+        }
+        const { error } = await supabase.from("room_messages").insert({
+          room_id: roomId,
+          sender_id: currentUserId,
+          message_type: messageType,
+          message_body: post.body || null,
+          media_url: mediaPath,
         });
         if (error) throw error;
-        updatePost(post.id, (current) => ({
-          ...current,
-          shares: current.shares + 1,
-        }));
+        await recordPostShare(post.id);
+        closeShareModal();
+        showInAppDialog("Shared to room", "The post was sent to the room.");
       } catch (error) {
-        console.error("[1Go Other Profile] Share failed:", error);
-        Alert.alert(
+        console.error("[1Go Other Profile] Share to room failed:", error);
+        showInAppDialog(
+          "Could not share to room",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setShareSubmitting(false);
+      }
+    },
+    [
+      closeShareModal,
+      copyPostMedia,
+      currentUserId,
+      extensionForMedia,
+      recordPostShare,
+      shareSubmitting,
+      ,
+      showInAppDialog,
+    ],
+  );
+
+  const shareToMessage = useCallback(
+    async (post: PostItem, target: DirectShareTarget) => {
+      if (!currentUserId || shareSubmitting) return;
+      setShareSubmitting(true);
+      try {
+        let mediaPath: string | null = null;
+        const messageType = post.mediaPath
+          ? post.mediaType?.toLowerCase().startsWith("video")
+            ? "video"
+            : "image"
+          : "text";
+        if (post.mediaPath) {
+          mediaPath = await copyPostMedia(
+            post,
+            "private-chat-media",
+            `${target.chatId}/${currentUserId}/shared-${Date.now()}-${Math.random()
+              .toString(36)
+              .slice(2, 8)}.${extensionForMedia(post)}`,
+          );
+        }
+        const { error } = await supabase.from("private_messages").insert({
+          chat_id: target.chatId,
+          sender_id: currentUserId,
+          message_type: messageType,
+          message_body: post.body || null,
+          media_url: mediaPath,
+        });
+        if (error) throw error;
+        await recordPostShare(post.id);
+        closeShareModal();
+        showInAppDialog("Message sent", `Shared with ${target.name}.`);
+      } catch (error) {
+        console.error("[1Go Other Profile] Share to message failed:", error);
+        showInAppDialog(
+          "Could not share to message",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setShareSubmitting(false);
+      }
+    },
+    [
+      closeShareModal,
+      copyPostMedia,
+      currentUserId,
+      extensionForMedia,
+      recordPostShare,
+      shareSubmitting,
+      ,
+      showInAppDialog,
+    ],
+  );
+
+  const copyPostLink = useCallback(
+    async (post: PostItem) => {
+      try {
+        const link = getShareLink(post);
+        await Clipboard.setStringAsync(link);
+        await recordPostShare(post.id);
+        closeShareModal();
+        showInAppDialog("Link copied", "The post link is ready to share.");
+      } catch (error) {
+        console.error("[1Go Other Profile] Copy link failed:", error);
+        showInAppDialog(
+          "Could not copy link",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    },
+    [closeShareModal, getShareLink, recordPostShare, showInAppDialog],
+  );
+
+  const shareMore = useCallback(
+    async (post: PostItem) => {
+      try {
+        const link = getShareLink(post);
+        const message = [post.body?.trim(), link].filter(Boolean).join("\n\n");
+        const result = await Share.share({ message });
+        if (result.action !== Share.sharedAction) return;
+        await recordPostShare(post.id);
+        closeShareModal();
+      } catch (error) {
+        console.error("[1Go Other Profile] More share failed:", error);
+        showInAppDialog(
           "Could not share post",
           error instanceof Error ? error.message : "Please try again.",
         );
       }
     },
-    [currentUserId, updatePost],
+    [closeShareModal, getShareLink, recordPostShare, showInAppDialog],
   );
 
   const handleRoomPress = (roomId: string) => {
@@ -996,28 +2069,126 @@ export default function OtherUserProfileScreen() {
 
   const handleJoinRoom = async (roomId: string) => {
     if (!currentUserId) return;
-
     const { error } = await supabase.from("room_members").insert({
       room_id: roomId,
       user_id: currentUserId,
     });
-
     if (error && error.code !== "23505") {
-      Alert.alert("Unable to join room", error.message || "Please try again.");
+      showInAppDialog(
+        "Unable to join room",
+        error.message || "Please try again.",
+      );
       return;
     }
-
     setRooms((current) =>
       current.map((room) =>
         room.id === roomId ? { ...room, isMember: true } : room,
       ),
     );
-
     router.push({
       pathname: "/(app)/room-chat/[id]",
       params: { id: roomId },
     });
   };
+
+  const reportProfile = useCallback(
+    (reason: string) => {
+      if (!currentUserId || !profileId) return;
+      void (async () => {
+        try {
+          const { error } = await supabase.from("reports").insert({
+            reporter_id: currentUserId,
+            reported_user_id: profileId,
+            reason,
+            description: `Profile reported from ${displayName(profile)}.`,
+          });
+          if (error) throw error;
+          setMoreVisible(false);
+          showInAppDialog("Report sent", "Thank you. We recorded your report.");
+        } catch (error) {
+          showInAppDialog(
+            "Report failed",
+            error instanceof Error ? error.message : "Please try again.",
+          );
+        }
+      })();
+    },
+    [currentUserId, profileId, showInAppDialog],
+  );
+
+  const blockProfile = useCallback(() => {
+    if (!currentUserId || !profileId || blockedByMe) return;
+    showInAppDialog(
+      "Block this person?",
+      "They will no longer be able to start a private conversation with you.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Block",
+          style: "destructive",
+          onPress: () => {
+            void (async () => {
+              try {
+                const { error } = await supabase.from("user_blocks").insert({
+                  blocker_id: currentUserId,
+                  blocked_id: profileId,
+                });
+                if (error && error.code !== "23505") throw error;
+                setBlockedByMe(true);
+                setMoreVisible(false);
+                showInAppDialog(
+                  "User blocked",
+                  "This person has been blocked.",
+                );
+              } catch (error) {
+                showInAppDialog(
+                  "Block failed",
+                  error instanceof Error ? error.message : "Please try again.",
+                );
+              }
+            })();
+          },
+        },
+      ],
+    );
+  }, [blockedByMe, currentUserId, profileId, showInAppDialog]);
+
+  const copyProfileLink = useCallback(async () => {
+    if (!profileId) return;
+    try {
+      const link = ExpoLinking.createURL(
+        `profile/${encodeURIComponent(profileId)}`,
+      );
+      await Clipboard.setStringAsync(link);
+      setMoreVisible(false);
+      showInAppDialog("Link copied", "The profile link is ready to share.");
+    } catch (error) {
+      showInAppDialog(
+        "Could not copy link",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    }
+  }, [profileId, showInAppDialog]);
+
+  const shareProfile = useCallback(async () => {
+    if (!profileId) return;
+    try {
+      const link = ExpoLinking.createURL(
+        `profile/${encodeURIComponent(profileId)}`,
+      );
+      const result = await Share.share({
+        message: `Check out ${displayName(profile)} on 1Go.\n\n${link}`,
+      });
+      if (result.action === Share.sharedAction) {
+        setMoreVisible(false);
+      }
+    } catch (error) {
+      showInAppDialog(
+        "Could not share profile",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    }
+  }, [profileId, profile, showInAppDialog]);
 
   const activeRoom = useMemo(
     () => rooms.find((room) => room.status === "Live now") ?? rooms[0] ?? null,
@@ -1031,14 +2202,6 @@ export default function OtherUserProfileScreen() {
   const language = firstString(profile, ["language"]);
   const joinedAt = firstString(profile, ["created_at"]);
   const verified = firstBoolean(profile, ["is_verified", "verified"]);
-
-  const handleBack = () => {
-    if (router.canGoBack()) {
-      router.back();
-      return;
-    }
-    router.replace("/(app)/(tabs)/profile");
-  };
 
   if (loading && !profile) {
     return (
@@ -1301,25 +2464,14 @@ export default function OtherUserProfileScreen() {
                   onPress={() => handleRoomPress(activeRoom.id)}
                   style={styles.currentRoomMain}
                 >
-                  {activeRoom.imageUrl ? (
-                    <Image
-                      source={{ uri: activeRoom.imageUrl }}
-                      style={styles.roomIcon}
-                    />
-                  ) : (
-                    <View
-                      style={[
-                        styles.roomIcon,
-                        { backgroundColor: colors.disabledBackground },
-                      ]}
-                    >
-                      <Ionicons
-                        name="radio-outline"
-                        size={22}
-                        color={colors.primary}
-                      />
-                    </View>
-                  )}
+                  <Image
+                    source={
+                      activeRoom.imageUrl
+                        ? { uri: activeRoom.imageUrl }
+                        : FALLBACK_AVATAR
+                    }
+                    style={styles.roomIcon}
+                  />
 
                   <View style={styles.roomText}>
                     <Text
@@ -1423,6 +2575,7 @@ export default function OtherUserProfileScreen() {
                   onLike={() => void togglePostLike(post)}
                   onComment={() => openComments(post.id)}
                   onShare={() => void sharePost(post)}
+                  onOptions={() => postOptions(post)}
                 />
               ))}
             </View>
@@ -1455,25 +2608,12 @@ export default function OtherUserProfileScreen() {
                     },
                   ]}
                 >
-                  {room.imageUrl ? (
-                    <Image
-                      source={{ uri: room.imageUrl }}
-                      style={styles.roomIconLarge}
-                    />
-                  ) : (
-                    <View
-                      style={[
-                        styles.roomIconLarge,
-                        { backgroundColor: colors.disabledBackground },
-                      ]}
-                    >
-                      <Ionicons
-                        name="radio-outline"
-                        size={24}
-                        color={colors.primary}
-                      />
-                    </View>
-                  )}
+                  <Image
+                    source={
+                      room.imageUrl ? { uri: room.imageUrl } : FALLBACK_AVATAR
+                    }
+                    style={styles.roomIconLarge}
+                  />
 
                   <View style={styles.roomCardText}>
                     <Text
@@ -1750,26 +2890,48 @@ export default function OtherUserProfileScreen() {
 
       <Modal
         visible={commentModalPostId !== null}
-        transparent
         animationType="slide"
-        onRequestClose={() => setCommentModalPostId(null)}
+        transparent
+        statusBarTranslucent={Platform.OS === "android"}
+        navigationBarTranslucent={Platform.OS === "android"}
+        onRequestClose={closeComments}
       >
-        <View style={styles.modalRoot}>
+        <KeyboardAvoidingView
+          style={styles.commentModalRoot}
+          // Keep the composer above the keyboard on both platforms while the
+          // bottom sheet remains anchored to the keyboard's top edge.
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          keyboardVerticalOffset={0}
+        >
           <Pressable
             style={styles.modalBackdropAbsolute}
-            onPress={() => setCommentModalPostId(null)}
+            onPress={closeComments}
           />
 
           <View
             style={[
-              styles.editSheet,
+              styles.commentSheet,
               {
                 backgroundColor: colors.surface,
-                maxHeight: "82%",
+                // Preserve the original partial-height sheet at the top while
+                // keeping its lower edge flush with the modal/keyboard.
+                minHeight: 0,
+                paddingBottom: commentKeyboardVisible
+                  ? 4
+                  : Math.max(insets.bottom, 8),
               },
             ]}
           >
-            <View style={styles.sheetHeader}>
+            <View
+              style={[styles.sheetHandle, { backgroundColor: colors.border }]}
+            />
+
+            <View
+              style={[
+                styles.sheetHeader,
+                { borderBottomColor: colors.divider },
+              ]}
+            >
               <View>
                 <Text
                   style={[styles.sheetTitle, { color: colors.textPrimary }]}
@@ -1778,81 +2940,53 @@ export default function OtherUserProfileScreen() {
                 </Text>
                 <Text
                   style={[
-                    styles.peopleCountHint,
+                    styles.sheetSubtitle,
                     { color: colors.textSecondary },
                   ]}
                 >
-                  Join the conversation
+                  Continue the conversation
                 </Text>
               </View>
-
-              <Pressable
-                onPress={() => setCommentModalPostId(null)}
-                hitSlop={10}
-              >
+              <Pressable onPress={closeComments} hitSlop={10}>
                 <Ionicons name="close" size={24} color={colors.textSecondary} />
               </Pressable>
             </View>
 
             {commentLoading ? (
-              <View style={styles.peopleLoading}>
-                <ActivityIndicator size="small" color={colors.primary} />
+              <View style={styles.commentLoadingState}>
+                <ActivityIndicator color={colors.primary} />
+                <Text
+                  style={[
+                    styles.commentStateText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Loading comments…
+                </Text>
               </View>
-            ) : postComments.length ? (
+            ) : commentTree.length ? (
               <ScrollView
                 style={styles.commentsList}
+                contentContainerStyle={styles.commentListContent}
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
               >
-                {postComments.map((comment) => (
-                  <View key={comment.id} style={styles.commentRow}>
-                    <Image
-                      source={
-                        comment.avatarUrl
-                          ? { uri: comment.avatarUrl }
-                          : FALLBACK_AVATAR
-                      }
-                      style={styles.commentAvatar}
-                    />
-                    <View style={styles.commentContent}>
-                      <View style={styles.commentAuthorRow}>
-                        <Text
-                          style={[
-                            styles.commentAuthor,
-                            { color: colors.textPrimary },
-                          ]}
-                        >
-                          {comment.authorName}
-                        </Text>
-                        {comment.authorUsername ? (
-                          <Text
-                            style={[
-                              styles.commentUsername,
-                              { color: colors.textSecondary },
-                            ]}
-                          >
-                            @{comment.authorUsername}
-                          </Text>
-                        ) : null}
-                      </View>
-                      <Text
-                        style={[
-                          styles.commentBody,
-                          { color: colors.textPrimary },
-                        ]}
-                      >
-                        {comment.body}
-                      </Text>
-                      <Text
-                        style={[
-                          styles.commentTime,
-                          { color: colors.textSecondary },
-                        ]}
-                      >
-                        {formatRelativeTime(comment.createdAt)}
-                      </Text>
-                    </View>
-                  </View>
+                {commentTree.map((node) => (
+                  <CommentNodeView
+                    key={node.id}
+                    node={node}
+                    depth={0}
+                    colors={colors}
+                    currentUserId={currentUserId}
+                    onReply={(comment) => {
+                      setEditingCommentId(null);
+                      setReplyTarget(comment);
+                      setCommentText("");
+                      focusCommentComposer();
+                    }}
+                    onLike={(comment) => void toggleCommentLike(comment)}
+                    onOptions={commentOptions}
+                  />
                 ))}
               </ScrollView>
             ) : (
@@ -1873,10 +3007,87 @@ export default function OtherUserProfileScreen() {
                     { color: colors.textSecondary },
                   ]}
                 >
-                  Be the first person to comment.
+                  Start the conversation.
                 </Text>
               </View>
             )}
+
+            {editingCommentId ? (
+              <View
+                style={[
+                  styles.replyingBar,
+                  {
+                    backgroundColor: colors.background,
+                    borderTopColor: colors.divider,
+                  },
+                ]}
+              >
+                <View style={styles.replyingBarTextWrap}>
+                  <Ionicons
+                    name="create-outline"
+                    size={15}
+                    color={colors.primary}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.replyingBarText,
+                      { color: colors.textSecondary },
+                    ]}
+                  >
+                    Editing your comment
+                  </Text>
+                </View>
+                <Pressable
+                  onPress={() => {
+                    setEditingCommentId(null);
+                    setCommentText("");
+                  }}
+                  hitSlop={8}
+                >
+                  <Ionicons
+                    name="close-circle-outline"
+                    size={20}
+                    color={colors.textSecondary}
+                  />
+                </Pressable>
+              </View>
+            ) : null}
+            {!editingCommentId && replyTarget ? (
+              <View
+                style={[
+                  styles.replyingBar,
+                  {
+                    backgroundColor: colors.background,
+                    borderTopColor: colors.divider,
+                  },
+                ]}
+              >
+                <View style={styles.replyingBarTextWrap}>
+                  <Ionicons
+                    name="return-down-forward-outline"
+                    size={15}
+                    color={colors.primary}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.replyingBarText,
+                      { color: colors.textSecondary },
+                    ]}
+                  >
+                    Replying to {replyTarget.authorName}
+                  </Text>
+                </View>
+                <Pressable onPress={() => setReplyTarget(null)} hitSlop={8}>
+                  <Ionicons
+                    name="close-circle-outline"
+                    size={20}
+                    color={colors.textSecondary}
+                  />
+                </Pressable>
+              </View>
+            ) : null}
 
             <View
               style={[
@@ -1888,15 +3099,24 @@ export default function OtherUserProfileScreen() {
               ]}
             >
               <TextInput
+                ref={commentInputRef}
                 value={commentText}
                 onChangeText={setCommentText}
-                placeholder="Write a comment…"
+                placeholder={
+                  editingCommentId
+                    ? "Edit your comment…"
+                    : replyTarget
+                      ? "Write a reply…"
+                      : "Write a comment…"
+                }
                 placeholderTextColor={colors.textSecondary}
                 multiline
+                blurOnSubmit={false}
+                returnKeyType="default"
+                textAlignVertical="top"
                 maxLength={1000}
                 style={[styles.commentInput, { color: colors.textPrimary }]}
               />
-
               <Pressable
                 disabled={!commentText.trim() || commentSubmitting}
                 onPress={() => void submitComment()}
@@ -1914,13 +3134,300 @@ export default function OtherUserProfileScreen() {
                   <ActivityIndicator color="#FFFFFF" size="small" />
                 ) : (
                   <Ionicons
-                    name="send"
+                    name={editingCommentId ? "checkmark" : "send"}
                     size={18}
                     color={commentText.trim() ? "#FFFFFF" : colors.disabledText}
                   />
                 )}
               </Pressable>
             </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      <Modal
+        visible={shareModalPostId !== null}
+        animationType="slide"
+        transparent
+        onRequestClose={closeShareModal}
+      >
+        <View style={styles.shareModalRoot}>
+          <Pressable
+            style={styles.shareModalBackdrop}
+            onPress={closeShareModal}
+          />
+          <View
+            style={[styles.shareSheet, { backgroundColor: colors.surface }]}
+          >
+            <View style={styles.sheetHeader}>
+              <View style={styles.shareSheetTitleWrap}>
+                {shareMode !== "menu" ? (
+                  <Pressable
+                    onPress={() => setShareMode("menu")}
+                    hitSlop={8}
+                    style={styles.shareBackButton}
+                  >
+                    <Ionicons
+                      name="chevron-back"
+                      size={22}
+                      color={colors.textPrimary}
+                    />
+                  </Pressable>
+                ) : null}
+                <View style={styles.shareSheetTitleTextWrap}>
+                  <Text
+                    style={[styles.sheetTitle, { color: colors.textPrimary }]}
+                  >
+                    {shareMode === "menu"
+                      ? "Share"
+                      : shareMode === "room"
+                        ? "Share to a room"
+                        : "Share as a message"}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.shareSheetSubtitle,
+                      { color: colors.textSecondary },
+                    ]}
+                  >
+                    {shareMode === "menu"
+                      ? "Choose how you want to share this post"
+                      : shareMode === "room"
+                        ? "Select a room you are currently in"
+                        : "Select a person from your direct messages"}
+                  </Text>
+                </View>
+              </View>
+              <Pressable onPress={closeShareModal} hitSlop={10}>
+                <Ionicons name="close" size={24} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+
+            {shareMode === "menu" ? (
+              <View style={styles.shareOptionList}>
+                <ShareOption
+                  icon="create-outline"
+                  title="Share as a post"
+                  description="Publish the post to your profile with its content and media."
+                  colors={colors}
+                  disabled={shareSubmitting}
+                  onPress={() => {
+                    const post = posts.find(
+                      (item) => item.id === shareModalPostId,
+                    );
+                    if (post) void shareAsPost(post);
+                  }}
+                />
+                <ShareOption
+                  icon="radio-outline"
+                  title="Share to a room"
+                  description="Send the post, image or video into a room you joined."
+                  colors={colors}
+                  disabled={shareSubmitting}
+                  onPress={() => {
+                    setShareMode("room");
+                    void loadShareRooms();
+                  }}
+                />
+                <ShareOption
+                  icon="chatbubble-ellipses-outline"
+                  title="Share as a message"
+                  description="Send it privately to someone in your direct messages."
+                  colors={colors}
+                  disabled={shareSubmitting}
+                  onPress={() => {
+                    setShareMode("message");
+                    void loadDirectShareTargets();
+                  }}
+                />
+                <ShareOption
+                  icon="link-outline"
+                  title="Copy link"
+                  description="Copy a direct 1Go app link to this post."
+                  colors={colors}
+                  disabled={shareSubmitting}
+                  onPress={() => {
+                    const post = posts.find(
+                      (item) => item.id === shareModalPostId,
+                    );
+                    if (post) void copyPostLink(post);
+                  }}
+                />
+                <ShareOption
+                  icon="ellipsis-horizontal-circle-outline"
+                  title="More"
+                  description="Use your device sharing options."
+                  colors={colors}
+                  disabled={shareSubmitting}
+                  onPress={() => {
+                    const post = posts.find(
+                      (item) => item.id === shareModalPostId,
+                    );
+                    if (post) void shareMore(post);
+                  }}
+                />
+              </View>
+            ) : shareMode === "room" ? (
+              <ScrollView
+                style={styles.shareDestinationList}
+                showsVerticalScrollIndicator={false}
+              >
+                {directShareLoading ? (
+                  <View style={styles.shareLoadingState}>
+                    <ActivityIndicator color={colors.primary} />
+                    <Text
+                      style={[
+                        styles.shareLoadingText,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      Loading your rooms…
+                    </Text>
+                  </View>
+                ) : shareRooms.length ? (
+                  shareRooms.map((room) => (
+                    <Pressable
+                      key={room.id}
+                      disabled={shareSubmitting}
+                      onPress={() => {
+                        const post = posts.find(
+                          (item) => item.id === shareModalPostId,
+                        );
+                        if (post) void shareToRoom(post, room.id);
+                      }}
+                      style={[
+                        styles.shareDestinationRow,
+                        { borderBottomColor: colors.divider },
+                      ]}
+                    >
+                      <Image
+                        source={
+                          room.imageUrl
+                            ? { uri: room.imageUrl }
+                            : FALLBACK_AVATAR
+                        }
+                        style={styles.shareDestinationAvatar}
+                        fadeDuration={0}
+                      />
+                      <View style={styles.shareDestinationTextWrap}>
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.shareDestinationName,
+                            { color: colors.textPrimary },
+                          ]}
+                        >
+                          {room.name}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.shareDestinationMeta,
+                            { color: colors.textSecondary },
+                          ]}
+                        >
+                          {room.people}{" "}
+                          {room.people === 1 ? "person" : "people"}
+                        </Text>
+                      </View>
+                      <Ionicons
+                        name="send-outline"
+                        size={20}
+                        color={colors.primary}
+                      />
+                    </Pressable>
+                  ))
+                ) : (
+                  <ShareEmptyState
+                    icon="radio-outline"
+                    title="No rooms yet"
+                    text="Join a room before sharing a post there."
+                    colors={colors}
+                  />
+                )}
+              </ScrollView>
+            ) : (
+              <ScrollView
+                style={styles.shareDestinationList}
+                showsVerticalScrollIndicator={false}
+              >
+                {directShareLoading ? (
+                  <View style={styles.shareLoadingState}>
+                    <ActivityIndicator color={colors.primary} />
+                    <Text
+                      style={[
+                        styles.shareLoadingText,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      Loading your messages…
+                    </Text>
+                  </View>
+                ) : directShareTargets.length ? (
+                  directShareTargets.map((target) => (
+                    <Pressable
+                      key={target.userId}
+                      disabled={shareSubmitting}
+                      onPress={() => {
+                        const post = posts.find(
+                          (item) => item.id === shareModalPostId,
+                        );
+                        if (post) void shareToMessage(post, target);
+                      }}
+                      style={[
+                        styles.shareDestinationRow,
+                        { borderBottomColor: colors.divider },
+                      ]}
+                    >
+                      <Image
+                        source={
+                          target.avatarUrl
+                            ? { uri: target.avatarUrl }
+                            : FALLBACK_AVATAR
+                        }
+                        style={styles.shareDestinationAvatar}
+                        fadeDuration={0}
+                      />
+                      <View style={styles.shareDestinationTextWrap}>
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.shareDestinationName,
+                            { color: colors.textPrimary },
+                          ]}
+                        >
+                          {target.name}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.shareDestinationMeta,
+                            { color: colors.textSecondary },
+                          ]}
+                        >
+                          {target.username
+                            ? `@${target.username}`
+                            : "Direct message"}
+                        </Text>
+                      </View>
+                      <Ionicons
+                        name="send-outline"
+                        size={20}
+                        color={colors.primary}
+                      />
+                    </Pressable>
+                  ))
+                ) : (
+                  <ShareEmptyState
+                    icon="chatbubble-ellipses-outline"
+                    title="No direct messages"
+                    text="Start a direct conversation before sharing a post privately."
+                    colors={colors}
+                  />
+                )}
+              </ScrollView>
+            )}
           </View>
         </View>
       </Modal>
@@ -2057,16 +3564,13 @@ export default function OtherUserProfileScreen() {
           <View
             style={[
               styles.moreMenu,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-              },
+              { backgroundColor: colors.surface, borderColor: colors.border },
             ]}
           >
             <Pressable
               onPress={() => {
                 setMoreVisible(false);
-                Alert.alert("Username", username(profile));
+                showInAppDialog("Username", username(profile));
               }}
               style={styles.moreItem}
             >
@@ -2081,10 +3585,788 @@ export default function OtherUserProfileScreen() {
                 View username
               </Text>
             </Pressable>
+            <Pressable
+              onPress={() => void shareProfile()}
+              style={styles.moreItem}
+            >
+              <Ionicons
+                name="share-social-outline"
+                size={20}
+                color={colors.textPrimary}
+              />
+              <Text
+                style={[styles.moreItemText, { color: colors.textPrimary }]}
+              >
+                Share profile
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void copyProfileLink()}
+              style={styles.moreItem}
+            >
+              <Ionicons
+                name="link-outline"
+                size={20}
+                color={colors.textPrimary}
+              />
+              <Text
+                style={[styles.moreItemText, { color: colors.textPrimary }]}
+              >
+                Copy profile link
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() =>
+                showInAppDialog(
+                  "Report profile",
+                  "Why are you reporting this profile?",
+                  [
+                    { text: "Spam", onPress: () => reportProfile("Spam") },
+                    {
+                      text: "Harassment or bullying",
+                      onPress: () => reportProfile("Harassment or bullying"),
+                    },
+                    {
+                      text: "Inappropriate content",
+                      onPress: () => reportProfile("Inappropriate content"),
+                    },
+                    { text: "Other", onPress: () => reportProfile("Other") },
+                    { text: "Cancel", style: "cancel" },
+                  ],
+                )
+              }
+              style={styles.moreItem}
+            >
+              <Ionicons
+                name="flag-outline"
+                size={20}
+                color={colors.textPrimary}
+              />
+              <Text
+                style={[styles.moreItemText, { color: colors.textPrimary }]}
+              >
+                Report
+              </Text>
+            </Pressable>
+            <Pressable onPress={blockProfile} style={styles.moreItem}>
+              <Ionicons name="ban-outline" size={20} color="#dc2626" />
+              <Text style={[styles.moreItemText, { color: "#dc2626" }]}>
+                {blockedByMe ? "Blocked" : "Block"}
+              </Text>
+            </Pressable>
           </View>
         </Pressable>
       </Modal>
+
+      <Modal
+        visible={inAppDialog !== null}
+        transparent
+        animationType="slide"
+        statusBarTranslucent={Platform.OS === "android"}
+        navigationBarTranslucent={Platform.OS === "android"}
+        onRequestClose={closeInAppDialog}
+      >
+        <View style={styles.inAppDialogRoot}>
+          <Pressable
+            style={styles.inAppDialogBackdrop}
+            onPress={closeInAppDialog}
+            accessibilityRole="button"
+            accessibilityLabel="Close notification"
+          />
+          <View
+            style={[
+              styles.inAppDialogSheet,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+                paddingBottom: Math.max(insets.bottom, 16),
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.inAppDialogHandle,
+                { backgroundColor: colors.border },
+              ]}
+            />
+            <View style={styles.inAppDialogHeader}>
+              <View
+                style={[
+                  styles.inAppDialogLeadIcon,
+                  { backgroundColor: colors.disabledBackground },
+                ]}
+              >
+                <Ionicons
+                  name={
+                    inAppDialog?.title.toLowerCase().includes("report")
+                      ? "flag-outline"
+                      : inAppDialog?.title.toLowerCase().includes("block")
+                        ? "shield-checkmark-outline"
+                        : inAppDialog?.title.toLowerCase().includes("fail") ||
+                            inAppDialog?.title
+                              .toLowerCase()
+                              .includes("unable") ||
+                            inAppDialog?.title
+                              .toLowerCase()
+                              .includes("could not")
+                          ? "alert-circle-outline"
+                          : "information-circle-outline"
+                  }
+                  size={23}
+                  color={colors.primary}
+                />
+              </View>
+              <View style={styles.inAppDialogHeadingWrap}>
+                <Text
+                  style={[
+                    styles.inAppDialogTitle,
+                    { color: colors.textPrimary },
+                  ]}
+                >
+                  {inAppDialog?.title ?? ""}
+                </Text>
+                {inAppDialog?.message ? (
+                  <Text
+                    style={[
+                      styles.inAppDialogMessage,
+                      { color: colors.textSecondary },
+                    ]}
+                  >
+                    {inAppDialog.message}
+                  </Text>
+                ) : null}
+              </View>
+              <Pressable
+                onPress={closeInAppDialog}
+                hitSlop={10}
+                style={[
+                  styles.inAppDialogClose,
+                  { backgroundColor: colors.background },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Close"
+              >
+                <Ionicons name="close" size={18} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+
+            <View style={styles.inAppDialogActions}>
+              {inAppDialog?.buttons.map((button, index) => {
+                const destructive = button.style === "destructive";
+                const cancel = button.style === "cancel";
+                const singleButton = inAppDialog.buttons.length === 1;
+
+                return (
+                  <Pressable
+                    key={`${button.text}-${index}`}
+                    onPress={() => {
+                      closeInAppDialog();
+                      button.onPress?.();
+                    }}
+                    style={({ pressed }) => [
+                      singleButton
+                        ? styles.inAppDialogPrimaryButton
+                        : styles.inAppDialogAction,
+                      singleButton
+                        ? { backgroundColor: colors.primary }
+                        : {
+                            backgroundColor: colors.background,
+                            borderColor: colors.border,
+                          },
+                      pressed ? { opacity: 0.78 } : null,
+                    ]}
+                    accessibilityRole="button"
+                  >
+                    {singleButton ? (
+                      <Text style={styles.inAppDialogPrimaryButtonText}>
+                        {button.text}
+                      </Text>
+                    ) : (
+                      <>
+                        <View
+                          style={[
+                            styles.inAppDialogActionIcon,
+                            {
+                              backgroundColor: destructive
+                                ? "rgba(220,38,38,0.10)"
+                                : colors.disabledBackground,
+                            },
+                          ]}
+                        >
+                          <Ionicons
+                            name={
+                              destructive
+                                ? "trash-outline"
+                                : cancel
+                                  ? "close-circle-outline"
+                                  : button.text.toLowerCase().includes("report")
+                                    ? "flag-outline"
+                                    : "chevron-forward-circle-outline"
+                            }
+                            size={20}
+                            color={destructive ? "#DC2626" : colors.primary}
+                          />
+                        </View>
+                        <Text
+                          style={[
+                            styles.inAppDialogActionText,
+                            {
+                              color: destructive
+                                ? "#DC2626"
+                                : colors.textPrimary,
+                            },
+                          ]}
+                        >
+                          {button.text}
+                        </Text>
+                        <Ionicons
+                          name="chevron-forward"
+                          size={16}
+                          color={colors.textSecondary}
+                        />
+                      </>
+                    )}
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={profileActionSheet !== null}
+        animationType="slide"
+        transparent
+        statusBarTranslucent={Platform.OS === "android"}
+        navigationBarTranslucent={Platform.OS === "android"}
+        onRequestClose={() => setProfileActionSheet(null)}
+      >
+        <View style={styles.profileActionModalRoot}>
+          <Pressable
+            style={styles.profileActionModalBackdrop}
+            onPress={() => setProfileActionSheet(null)}
+            accessibilityRole="button"
+            accessibilityLabel="Close action menu"
+          />
+          <View
+            style={[
+              styles.profileActionSheet,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+                paddingBottom: Math.max(insets.bottom, 16),
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.profileActionSheetHandle,
+                { backgroundColor: colors.border },
+              ]}
+            />
+            <View style={styles.profileActionSheetHeader}>
+              <View style={styles.profileActionSheetHeadingWrap}>
+                <Text
+                  style={[
+                    styles.profileActionSheetTitle,
+                    { color: colors.textPrimary },
+                  ]}
+                >
+                  {profileActionSheetTitle}
+                </Text>
+                <Text
+                  style={[
+                    styles.profileActionSheetSubtitle,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  {profileActionSheetSubtitle}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setProfileActionSheet(null)}
+                hitSlop={10}
+                style={[
+                  styles.profileActionSheetClose,
+                  { backgroundColor: colors.background },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Close"
+              >
+                <Ionicons name="close" size={19} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+
+            {profileActionSheet?.kind === "post-options" ? (
+              <View style={styles.profileActionSheetOptions}>
+                {profileId === currentUserId ? (
+                  <>
+                    <ProfileActionOption
+                      icon="eye-off-outline"
+                      title="Hide post"
+                      description="Remove this post from your view."
+                      colors={colors}
+                      onPress={() => {
+                        const post = profileActionSheet.post;
+                        setProfileActionSheet(null);
+                        void hidePost(post);
+                      }}
+                    />
+                    <ProfileActionOption
+                      icon="trash-outline"
+                      title="Delete post"
+                      description="Permanently remove this post."
+                      danger
+                      colors={colors}
+                      onPress={() =>
+                        setProfileActionSheet({
+                          kind: "delete-post-confirm",
+                          post: profileActionSheet.post,
+                        })
+                      }
+                    />
+                  </>
+                ) : (
+                  <>
+                    <ProfileActionOption
+                      icon="flag-outline"
+                      title="Report post"
+                      description="Tell us about content that breaks our rules."
+                      colors={colors}
+                      onPress={() => reportPost(profileActionSheet.post)}
+                    />
+                    <ProfileActionOption
+                      icon="eye-off-outline"
+                      title="Hide post"
+                      description="Remove this post from your view."
+                      colors={colors}
+                      onPress={() => {
+                        const post = profileActionSheet.post;
+                        setProfileActionSheet(null);
+                        void hidePost(post);
+                      }}
+                    />
+                  </>
+                )}
+                <ProfileActionOption
+                  icon="close-circle-outline"
+                  title="Cancel"
+                  description="Return to the feed."
+                  colors={colors}
+                  onPress={() => setProfileActionSheet(null)}
+                />
+              </View>
+            ) : profileActionSheet?.kind === "delete-post-confirm" ? (
+              <View style={styles.profileActionSheetOptions}>
+                <ProfileActionOption
+                  icon="arrow-back-circle-outline"
+                  title="Cancel"
+                  description="Keep this post."
+                  colors={colors}
+                  onPress={() =>
+                    setProfileActionSheet({
+                      kind: "post-options",
+                      post: profileActionSheet.post,
+                    })
+                  }
+                />
+                <ProfileActionOption
+                  icon="trash-outline"
+                  title="Delete post"
+                  description="This cannot be undone."
+                  danger
+                  colors={colors}
+                  onPress={() => {
+                    const post = profileActionSheet.post;
+                    setProfileActionSheet(null);
+                    void performDeletePost(post);
+                  }}
+                />
+              </View>
+            ) : profileActionSheet?.kind === "comment-options" ? (
+              <View style={styles.profileActionSheetOptions}>
+                {profileActionSheet.comment.authorId === currentUserId ? (
+                  <>
+                    <ProfileActionOption
+                      icon="create-outline"
+                      title="Edit comment"
+                      description="Update the text you posted."
+                      colors={colors}
+                      onPress={() => {
+                        const comment = profileActionSheet.comment;
+                        setProfileActionSheet(null);
+                        editComment(comment);
+                      }}
+                    />
+                    <ProfileActionOption
+                      icon="trash-outline"
+                      title="Delete comment"
+                      description="Remove your comment and its replies."
+                      danger
+                      colors={colors}
+                      onPress={() => deleteComment(profileActionSheet.comment)}
+                    />
+                  </>
+                ) : (
+                  <ProfileActionOption
+                    icon="flag-outline"
+                    title="Report comment"
+                    description="Let us know about a problem with this comment."
+                    colors={colors}
+                    onPress={() => reportComment(profileActionSheet.comment)}
+                  />
+                )}
+                <ProfileActionOption
+                  icon="close-circle-outline"
+                  title="Cancel"
+                  description="Return to the conversation."
+                  colors={colors}
+                  onPress={() => setProfileActionSheet(null)}
+                />
+              </View>
+            ) : profileActionSheet?.kind === "delete-comment-confirm" ? (
+              <View style={styles.profileActionSheetOptions}>
+                <ProfileActionOption
+                  icon="arrow-back-circle-outline"
+                  title="Cancel"
+                  description="Keep your comment."
+                  colors={colors}
+                  onPress={() =>
+                    setProfileActionSheet({
+                      kind: "comment-options",
+                      comment: profileActionSheet.comment,
+                    })
+                  }
+                />
+                <ProfileActionOption
+                  icon="trash-outline"
+                  title="Delete comment"
+                  description="This cannot be undone."
+                  danger
+                  colors={colors}
+                  onPress={() => {
+                    const comment = profileActionSheet.comment;
+                    setProfileActionSheet(null);
+                    void performDeleteComment(comment);
+                  }}
+                />
+              </View>
+            ) : profileActionSheet?.kind === "report-post" ||
+              profileActionSheet?.kind === "report-comment" ? (
+              <View style={styles.profileActionSheetOptions}>
+                {profileReportReasons.map((item) => (
+                  <ProfileActionOption
+                    key={item.label}
+                    icon={item.icon}
+                    title={item.label}
+                    description={item.description}
+                    colors={colors}
+                    onPress={() =>
+                      void submitActionSheetReportReason(item.label)
+                    }
+                  />
+                ))}
+                <ProfileActionOption
+                  icon="close-circle-outline"
+                  title="Cancel"
+                  description="Return without reporting."
+                  colors={colors}
+                  onPress={() => setProfileActionSheet(null)}
+                />
+              </View>
+            ) : null}
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
+  );
+}
+
+function ProfileActionOption({
+  icon,
+  title,
+  description,
+  colors,
+  danger = false,
+  onPress,
+}: {
+  icon: React.ComponentProps<typeof Ionicons>["name"];
+  title: string;
+  description: string;
+  colors: ThemeColors;
+  danger?: boolean;
+  onPress: () => void;
+}) {
+  const dangerColor = "#DC2626";
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      style={({ pressed }) => [
+        styles.profileActionOption,
+        {
+          backgroundColor: pressed
+            ? colors.disabledBackground
+            : colors.background,
+          borderColor: colors.border,
+          opacity: pressed ? 0.88 : 1,
+        },
+      ]}
+    >
+      <View
+        style={[
+          styles.profileActionOptionIcon,
+          { backgroundColor: danger ? "rgba(220,38,38,0.10)" : colors.surface },
+        ]}
+      >
+        <Ionicons
+          name={icon}
+          size={20}
+          color={danger ? dangerColor : colors.primary}
+        />
+      </View>
+      <View style={styles.profileActionOptionTextWrap}>
+        <Text
+          style={[
+            styles.profileActionOptionTitle,
+            { color: danger ? dangerColor : colors.textPrimary },
+          ]}
+        >
+          {title}
+        </Text>
+        <Text
+          style={[
+            styles.profileActionOptionDescription,
+            { color: colors.textSecondary },
+          ]}
+        >
+          {description}
+        </Text>
+      </View>
+      <Ionicons name="chevron-forward" size={17} color={colors.textSecondary} />
+    </Pressable>
+  );
+}
+
+function CommentNodeView({
+  node,
+  depth,
+  colors,
+  currentUserId,
+  onReply,
+  onLike,
+  onOptions,
+}: {
+  node: CommentNode;
+  depth: number;
+  colors: ThemeColors;
+  currentUserId: string | null;
+  onReply: (comment: CommentItem) => void;
+  onLike: (comment: CommentItem) => void;
+  onOptions: (comment: CommentItem) => void;
+}) {
+  const indentation = Math.min(72, depth * 18);
+
+  return (
+    <View
+      style={{ paddingLeft: indentation, paddingRight: 2, marginBottom: 14 }}
+    >
+      <Pressable
+        onLongPress={() => onLike(node)}
+        delayLongPress={350}
+        style={styles.commentRow}
+      >
+        <Image
+          source={node.avatarUrl ? { uri: node.avatarUrl } : FALLBACK_AVATAR}
+          style={styles.commentAvatar}
+          resizeMode="cover"
+          fadeDuration={0}
+        />
+        <View
+          style={[
+            styles.commentBubble,
+            { backgroundColor: colors.background, borderColor: colors.border },
+          ]}
+        >
+          <View style={styles.commentAuthorRow}>
+            <Text
+              numberOfLines={1}
+              style={[styles.commentAuthor, { color: colors.textPrimary }]}
+            >
+              {node.authorName}
+            </Text>
+            {node.authorUsername ? (
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.commentUsername,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                @{node.authorUsername}
+              </Text>
+            ) : null}
+          </View>
+
+          <Text style={[styles.commentBody, { color: colors.textPrimary }]}>
+            {node.body}
+          </Text>
+
+          <View style={styles.commentBottomRow}>
+            <Text style={[styles.commentTime, { color: colors.textSecondary }]}>
+              {new Date(node.createdAt).toLocaleDateString([], {
+                day: "numeric",
+                month: "short",
+              })}
+            </Text>
+            <View style={{ flex: 1 }} />
+            <Pressable
+              onPress={() => onLike(node)}
+              hitSlop={6}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                marginRight: 10,
+              }}
+            >
+              <Ionicons
+                name={node.likedByMe ? "heart" : "heart-outline"}
+                size={14}
+                color={node.likedByMe ? colors.primary : colors.textSecondary}
+              />
+              <Text
+                style={{
+                  marginLeft: 4,
+                  fontSize: 12,
+                  color: node.likedByMe ? colors.primary : colors.textSecondary,
+                }}
+              >
+                {node.likes}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => onReply(node)}
+              hitSlop={6}
+              style={styles.commentReplyButton}
+            >
+              <Ionicons
+                name="return-down-forward-outline"
+                size={14}
+                color={colors.primary}
+              />
+              <Text
+                style={[styles.commentReplyText, { color: colors.primary }]}
+              >
+                Reply
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => onOptions(node)}
+              hitSlop={8}
+              style={{ marginLeft: 8, padding: 2 }}
+            >
+              <Ionicons
+                name="ellipsis-horizontal"
+                size={16}
+                color={colors.textSecondary}
+              />
+            </Pressable>
+          </View>
+        </View>
+      </Pressable>
+      {node.children.map((child) => (
+        <CommentNodeView
+          key={child.id}
+          node={child}
+          depth={depth + 1}
+          colors={colors}
+          currentUserId={currentUserId}
+          onReply={onReply}
+          onLike={onLike}
+          onOptions={onOptions}
+        />
+      ))}
+    </View>
+  );
+}
+
+function ShareOption({
+  icon,
+  title,
+  description,
+  colors,
+  disabled,
+  onPress,
+}: {
+  icon: React.ComponentProps<typeof Ionicons>["name"];
+  title: string;
+  description: string;
+  colors: ThemeColors;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.shareOption,
+        {
+          backgroundColor: pressed ? colors.background : colors.surface,
+          borderColor: colors.border,
+          opacity: disabled ? 0.55 : 1,
+        },
+      ]}
+    >
+      <View
+        style={[styles.shareOptionIcon, { backgroundColor: colors.background }]}
+      >
+        <Ionicons name={icon} size={21} color={colors.primary} />
+      </View>
+      <View style={styles.shareOptionTextWrap}>
+        <Text style={[styles.shareOptionTitle, { color: colors.textPrimary }]}>
+          {title}
+        </Text>
+        <Text
+          style={[
+            styles.shareOptionDescription,
+            { color: colors.textSecondary },
+          ]}
+        >
+          {description}
+        </Text>
+      </View>
+      <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
+    </Pressable>
+  );
+}
+
+function ShareEmptyState({
+  icon,
+  title,
+  text,
+  colors,
+}: {
+  icon: React.ComponentProps<typeof Ionicons>["name"];
+  title: string;
+  text: string;
+  colors: ThemeColors;
+}) {
+  return (
+    <View style={styles.shareEmptyState}>
+      <View
+        style={[styles.shareEmptyIcon, { backgroundColor: colors.background }]}
+      >
+        <Ionicons name={icon} size={25} color={colors.textSecondary} />
+      </View>
+      <Text style={[styles.shareEmptyTitle, { color: colors.textPrimary }]}>
+        {title}
+      </Text>
+      <Text style={[styles.shareEmptyText, { color: colors.textSecondary }]}>
+        {text}
+      </Text>
+    </View>
   );
 }
 
@@ -2143,14 +4425,16 @@ function PostCard({
   onLike,
   onComment,
   onShare,
+  onOptions,
 }: {
   post: PostItem;
-  profile: ProfileRecord;
+  profile: ProfileRecord | null;
   avatarUrl: string | null;
   colors: ThemeColors;
   onLike: () => void;
   onComment: () => void;
   onShare: () => void;
+  onOptions: () => void;
 }) {
   return (
     <View
@@ -2175,6 +4459,19 @@ function PostCard({
             {username(profile)} • {formatRelativeTime(post.createdAt)}
           </Text>
         </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Post options"
+          onPress={onOptions}
+          hitSlop={10}
+          style={styles.postHeaderOptions}
+        >
+          <Ionicons
+            name="ellipsis-horizontal"
+            size={20}
+            color={colors.textSecondary}
+          />
+        </Pressable>
       </View>
 
       {post.mediaUrl && post.mediaType?.toLowerCase().startsWith("video") ? (
@@ -2191,6 +4488,32 @@ function PostCard({
         <Text style={[styles.postBody, { color: colors.textPrimary }]}>
           {post.body}
         </Text>
+      ) : null}
+
+      {post.roomId ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={
+            post.roomIsMember || post.roomStatus !== "Live now"
+              ? "Open room associated with this post"
+              : "Join room associated with this post"
+          }
+          onPress={() => router.push(`/(app)/room-chat/${post.roomId}`)}
+          style={({ pressed }) => [
+            styles.postRoomAction,
+            {
+              backgroundColor: colors.primary,
+              opacity: pressed ? 0.9 : 1,
+            },
+          ]}
+        >
+          <Ionicons name="chatbubbles-outline" size={17} color="#FFFFFF" />
+          <Text style={styles.postRoomActionText}>
+            {post.roomIsMember || post.roomStatus !== "Live now"
+              ? "Open Room"
+              : "Join Room"}
+          </Text>
+        </Pressable>
       ) : null}
 
       <View style={styles.postFooter}>
@@ -2551,6 +4874,13 @@ const styles = StyleSheet.create({
     minWidth: 0,
     marginLeft: 10,
   },
+  postHeaderOptions: {
+    width: 36,
+    height: 36,
+    marginLeft: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   postName: {
     fontSize: 14,
     fontWeight: "800",
@@ -2564,6 +4894,24 @@ const styles = StyleSheet.create({
     fontSize: 15,
     lineHeight: 21,
     fontWeight: "500",
+  },
+  postRoomAction: {
+    height: 43,
+    alignSelf: "flex-start",
+    paddingHorizontal: 17,
+    borderRadius: 22,
+    marginTop: 11,
+    marginBottom: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  postRoomActionText: {
+    marginLeft: 7,
+    color: "#FFFFFF",
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: "800",
   },
   postMedia: {
     width: "100%",
@@ -2726,12 +5074,95 @@ const styles = StyleSheet.create({
   },
 
   commentsList: {
-    flexGrow: 0,
-    maxHeight: 420,
+    flex: 1,
+    minHeight: 0,
+  },
+  commentListContent: {
+    paddingHorizontal: 14,
+    paddingTop: 2,
+    paddingBottom: 8,
+  },
+  commentModalRoot: {
+    flex: 1,
+    justifyContent: "flex-end",
+  },
+  commentSheet: {
+    flex: 1,
+    maxHeight: "88%",
+    minHeight: 0,
+    width: "100%",
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    overflow: "hidden",
+  },
+  sheetHandle: {
+    width: 42,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: "center",
+    marginBottom: 10,
+  },
+  commentLoadingState: {
+    flex: 1,
+    minHeight: 100,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  commentStateText: {
+    marginTop: 8,
+    fontSize: 12.5,
+  },
+  replyingBar: {
+    minHeight: 40,
+    paddingHorizontal: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    borderTopWidth: 1,
+  },
+  replyingBarTextWrap: {
+    flex: 1,
+    minWidth: 0,
+    marginRight: 10,
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  replyingBarText: {
+    marginLeft: 6,
+    fontSize: 11.5,
+    lineHeight: 16,
+    fontWeight: "700",
+  },
+  commentBottomRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 4,
+  },
+  commentBubble: {
+    flex: 1,
+    marginLeft: 10,
+    borderWidth: 1,
+    borderRadius: 15,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+  },
+  commentReplyButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 2,
+  },
+  commentReplyText: {
+    fontSize: 11.5,
+    fontWeight: "800",
   },
 
   commentsEmpty: {
-    minHeight: 220,
+    flex: 1,
+    minHeight: 100,
     alignItems: "center",
     justifyContent: "center",
     paddingHorizontal: 24,
@@ -2782,8 +5213,8 @@ const styles = StyleSheet.create({
   commentComposer: {
     minHeight: 52,
     maxHeight: 110,
-    marginTop: 10,
-    marginBottom: 4,
+    marginTop: 8,
+    marginBottom: 0,
     borderWidth: 1,
     borderRadius: 16,
     paddingLeft: 12,
@@ -2810,6 +5241,130 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginBottom: 4,
     borderWidth: 0,
+  },
+  shareModalRoot: { flex: 1, justifyContent: "flex-end" },
+  shareModalBackdrop: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: "rgba(0,0,0,0.45)",
+  },
+  shareSheet: {
+    maxHeight: "88%",
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingHorizontal: 18,
+    paddingTop: 15,
+    overflow: "hidden",
+  },
+  shareSheetTitleWrap: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    marginRight: 14,
+  },
+  shareBackButton: {
+    width: 32,
+    height: 32,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 4,
+  },
+  shareSheetTitleTextWrap: { flex: 1, minWidth: 0 },
+  shareSheetSubtitle: {
+    marginTop: 2,
+    fontSize: 11.5,
+    lineHeight: 16,
+    fontWeight: "500",
+  },
+  shareOptionList: { paddingBottom: 10, gap: 9 },
+  shareOption: {
+    minHeight: 70,
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  shareOptionIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  shareOptionTextWrap: { flex: 1, minWidth: 0, marginLeft: 12, marginRight: 8 },
+  shareOptionTitle: { fontSize: 14, lineHeight: 19, fontWeight: "800" },
+  shareOptionDescription: {
+    marginTop: 2,
+    fontSize: 11.5,
+    lineHeight: 16,
+    fontWeight: "500",
+  },
+  shareDestinationList: { maxHeight: 430 },
+  shareDestinationRow: {
+    minHeight: 68,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 9,
+    borderBottomWidth: 1,
+  },
+  shareDestinationAvatar: { width: 46, height: 46, borderRadius: 14 },
+  shareDestinationTextWrap: {
+    flex: 1,
+    minWidth: 0,
+    marginLeft: 12,
+    marginRight: 10,
+  },
+  shareDestinationName: { fontSize: 14, lineHeight: 19, fontWeight: "800" },
+  shareDestinationMeta: {
+    marginTop: 2,
+    fontSize: 11.5,
+    lineHeight: 16,
+    fontWeight: "500",
+  },
+  shareLoadingState: {
+    minHeight: 170,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 22,
+  },
+  shareLoadingText: {
+    marginTop: 8,
+    fontSize: 12.5,
+    lineHeight: 18,
+    fontWeight: "500",
+  },
+  shareEmptyState: {
+    minHeight: 230,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 25,
+  },
+  shareEmptyIcon: {
+    width: 54,
+    height: 54,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  shareEmptyTitle: {
+    marginTop: 11,
+    fontSize: 15,
+    lineHeight: 21,
+    fontWeight: "800",
+    textAlign: "center",
+  },
+  shareEmptyText: {
+    marginTop: 5,
+    fontSize: 12.5,
+    lineHeight: 19,
+    fontWeight: "500",
+    textAlign: "center",
   },
 
   aboutSection: {
@@ -2959,6 +5514,206 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     paddingHorizontal: 26,
+  },
+
+  inAppDialogRoot: {
+    flex: 1,
+    justifyContent: "flex-end",
+  },
+  inAppDialogBackdrop: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "rgba(0,0,0,0.48)",
+  },
+  inAppDialogSheet: {
+    width: "100%",
+    maxHeight: "82%",
+    borderTopLeftRadius: 26,
+    borderTopRightRadius: 26,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: 0,
+    paddingHorizontal: 18,
+    paddingTop: 9,
+    overflow: "hidden",
+  },
+  inAppDialogHandle: {
+    width: 42,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: "center",
+    marginBottom: 14,
+  },
+  inAppDialogHeader: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    paddingBottom: 16,
+    gap: 11,
+  },
+  inAppDialogLeadIcon: {
+    width: 42,
+    height: 42,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  inAppDialogHeadingWrap: {
+    flex: 1,
+    minWidth: 0,
+    paddingTop: 1,
+  },
+  inAppDialogTitle: {
+    fontSize: 17.5,
+    lineHeight: 23,
+    fontWeight: "900",
+  },
+  inAppDialogMessage: {
+    marginTop: 4,
+    fontSize: 12.5,
+    lineHeight: 18,
+    fontWeight: "500",
+  },
+  inAppDialogClose: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 2,
+  },
+  inAppDialogActions: {
+    paddingBottom: 3,
+    gap: 9,
+  },
+  inAppDialogAction: {
+    minHeight: 58,
+    borderRadius: 15,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 11,
+  },
+  inAppDialogActionIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  inAppDialogActionText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 14,
+    fontWeight: "800",
+  },
+  inAppDialogPrimaryButton: {
+    minHeight: 46,
+    borderRadius: 15,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 16,
+    marginTop: 2,
+  },
+  inAppDialogPrimaryButtonText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "900",
+  },
+
+  profileActionModalRoot: {
+    flex: 1,
+    justifyContent: "flex-end",
+  },
+  profileActionModalBackdrop: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: "rgba(0,0,0,0.45)",
+  },
+  profileActionSheet: {
+    width: "100%",
+    maxHeight: "78%",
+    borderTopLeftRadius: 26,
+    borderTopRightRadius: 26,
+    paddingHorizontal: 18,
+    paddingTop: 9,
+    overflow: "hidden",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: 0,
+  },
+  profileActionSheetHandle: {
+    width: 42,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: "center",
+    marginBottom: 13,
+  },
+  profileActionSheetHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingBottom: 14,
+  },
+  profileActionSheetHeadingWrap: {
+    flex: 1,
+    minWidth: 0,
+    paddingRight: 10,
+  },
+  profileActionSheetTitle: {
+    fontSize: 18,
+    lineHeight: 24,
+    fontWeight: "900",
+  },
+  profileActionSheetSubtitle: {
+    marginTop: 3,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: "500",
+  },
+  profileActionSheetClose: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  profileActionSheetOptions: {
+    paddingBottom: 3,
+    gap: 9,
+  },
+  profileActionOption: {
+    minHeight: 66,
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  profileActionOptionIcon: {
+    width: 42,
+    height: 42,
+    borderRadius: 13,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  profileActionOptionTextWrap: {
+    flex: 1,
+    minWidth: 0,
+    marginLeft: 11,
+    marginRight: 8,
+  },
+  profileActionOptionTitle: {
+    fontSize: 13.5,
+    lineHeight: 18,
+    fontWeight: "800",
+  },
+  profileActionOptionDescription: {
+    marginTop: 2,
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: "500",
   },
 
   moreBackdrop: {

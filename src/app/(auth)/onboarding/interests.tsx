@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ActivityIndicator,
   Alert,
   Keyboard,
   KeyboardAvoidingView,
@@ -17,67 +18,171 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { router } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 
-import { themes } from "@/theme/colors";
+import { themes, type ThemeColors } from "@/theme/colors";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
 
 const electricAzure = themes.electricAzure;
+const MIN_INTERESTS = 3;
+const MAX_CONVERSATION_GOALS = 3;
 
-type AppColors = typeof electricAzure.light;
-
+type Row = Record<string, unknown>;
 type Interest = {
   id: string;
   name: string;
   categoryId: string | null;
+  categoryName: string | null;
   sortOrder: number;
 };
-
 type InterestCategory = {
   id: string;
-  slug: string;
   title: string;
   description: string;
-  sortOrder: number;
   icon: keyof typeof Ionicons.glyphMap;
+  sortOrder: number;
   items: Interest[];
 };
-
 type ConversationGoal = {
   id: string;
-  slug: string;
   label: string;
   icon: keyof typeof Ionicons.glyphMap;
-  sortOrder: number;
 };
 
-/*
- * Icons are presentation concerns.
- * Categories themselves are loaded from Supabase.
- */
-const categoryIcons: Record<string, keyof typeof Ionicons.glyphMap> = {
-  "conversation-people": "chatbubbles-outline",
-  "music-audio": "musical-notes-outline",
-  "movies-tv-culture": "film-outline",
-  "sports-fitness": "football-outline",
-  "gaming-technology": "game-controller-outline",
-  "creative-expression": "color-palette-outline",
-  "career-business-money": "briefcase-outline",
-  "learning-ideas": "school-outline",
-  "food-travel": "airplane-outline",
-  lifestyle: "sparkles-outline",
-  "culture-faith-life": "globe-outline",
-};
+const conversationGoals: ConversationGoal[] = [
+  { id: "meet-people", label: "Meet people", icon: "people-outline" },
+  { id: "make-friends", label: "Make friends", icon: "heart-outline" },
+  {
+    id: "casual-chat",
+    label: "Casual chat",
+    icon: "chatbubble-ellipses-outline",
+  },
+  { id: "deep-talks", label: "Deep conversations", icon: "sparkles-outline" },
+  { id: "networking", label: "Networking", icon: "briefcase-outline" },
+  { id: "share-learn", label: "Share & learn", icon: "bulb-outline" },
+];
 
-const MIN_INTERESTS = 3;
-const MAX_CONVERSATION_GOALS = 3;
+function textValue(row: Row, keys: string[]): string | null {
+  for (const key of keys) {
+    const value = row[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
 
-type InterestCategorySectionProps = {
-  category: InterestCategory;
-  selected: Set<string>;
-  onToggle: (interest: Interest) => void;
-  colors: AppColors;
-  isDark: boolean;
-};
+function numberValue(row: Row, keys: string[], fallback = 9999): number {
+  for (const key of keys) {
+    const value = row[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (
+      typeof value === "string" &&
+      value.trim() &&
+      Number.isFinite(Number(value))
+    ) {
+      return Number(value);
+    }
+  }
+  return fallback;
+}
+
+function iconForCategory(value: string): keyof typeof Ionicons.glyphMap {
+  const title = value.toLowerCase();
+  if (/music|audio/.test(title)) return "musical-notes-outline";
+  if (/movie|film|tv|culture|entertainment/.test(title)) return "film-outline";
+  if (/sport|fitness/.test(title)) return "football-outline";
+  if (/gaming|technology|tech/.test(title)) return "game-controller-outline";
+  if (/creative|expression|art/.test(title)) return "color-palette-outline";
+  if (/business|career|money/.test(title)) return "briefcase-outline";
+  if (/learn|idea|education|science/.test(title)) return "school-outline";
+  if (/food|travel|nature/.test(title)) return "airplane-outline";
+  if (/lifestyle|wellness/.test(title)) return "sparkles-outline";
+  if (/faith|people|conversation|social/.test(title))
+    return "chatbubbles-outline";
+  return "globe-outline";
+}
+
+function buildCategories(
+  categoryRows: Row[],
+  interestRows: Row[],
+): InterestCategory[] {
+  const categories = categoryRows
+    .map((row) => ({
+      id: String(row.id ?? textValue(row, ["slug", "name"]) ?? ""),
+      title: textValue(row, ["name", "title", "label"]) ?? "Interests",
+      description:
+        textValue(row, ["description", "summary"]) ??
+        "Topics you enjoy discussing.",
+      icon: iconForCategory(textValue(row, ["name", "title", "slug"]) ?? ""),
+      sortOrder: numberValue(row, ["sort_order", "position", "display_order"]),
+    }))
+    .filter((category) => category.id && category.title);
+
+  const normalizedInterests: Interest[] = interestRows
+    .map((row) => ({
+      id: String(row.id ?? ""),
+      name: textValue(row, ["name", "title", "label"]) ?? "",
+      categoryId:
+        textValue(row, [
+          "category_id",
+          "interest_category_id",
+          "interest_category",
+        ]) ?? null,
+      categoryName:
+        textValue(row, [
+          "category_name",
+          "category",
+          "category_title",
+          "category_slug",
+        ]) ?? null,
+      sortOrder: numberValue(row, ["sort_order", "position", "display_order"]),
+    }))
+    .filter((interest) => interest.id && interest.name);
+
+  const grouped = new Map<string, InterestCategory>();
+  for (const category of categories) {
+    grouped.set(category.id, { ...category, items: [] });
+  }
+
+  const otherCategory: InterestCategory = {
+    id: "other-interests",
+    title: "More interests",
+    description: "More topics to help personalize your conversations.",
+    icon: "globe-outline",
+    items: [],
+    sortOrder: 10000,
+  } as InterestCategory;
+
+  for (const interest of normalizedInterests) {
+    const category =
+      (interest.categoryId ? grouped.get(interest.categoryId) : undefined) ??
+      (interest.categoryName
+        ? [...grouped.values()].find(
+            (candidate) =>
+              candidate.title.toLowerCase() ===
+                interest.categoryName?.toLowerCase() ||
+              candidate.id.toLowerCase() ===
+                interest.categoryName?.toLowerCase(),
+          )
+        : undefined);
+    if (category) category.items.push(interest);
+    else otherCategory.items.push(interest);
+  }
+
+  const result = [
+    ...grouped.values(),
+    ...(otherCategory.items.length ? [otherCategory] : []),
+  ]
+    .filter((category) => category.items.length > 0)
+    .map((category) => ({
+      ...category,
+      items: category.items.sort(
+        (a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name),
+      ),
+    }));
+
+  return result.sort(
+    (a, b) => a.sortOrder - b.sortOrder || a.title.localeCompare(b.title),
+  );
+}
 
 function InterestCategorySection({
   category,
@@ -85,7 +190,13 @@ function InterestCategorySection({
   onToggle,
   colors,
   isDark,
-}: InterestCategorySectionProps) {
+}: {
+  category: InterestCategory;
+  selected: Set<string>;
+  onToggle: (interestId: string) => void;
+  colors: ThemeColors;
+  isDark: boolean;
+}) {
   return (
     <View style={styles.categorySection}>
       <View style={styles.categoryHeader}>
@@ -101,42 +212,29 @@ function InterestCategorySection({
         >
           <Ionicons name={category.icon} size={18} color={colors.accent} />
         </View>
-
         <View style={styles.categoryHeaderText}>
-          <Text
-            style={[
-              styles.categoryTitle,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
+          <Text style={[styles.categoryTitle, { color: colors.textPrimary }]}>
             {category.title}
           </Text>
-
-          {category.description.length > 0 && (
-            <Text
-              style={[
-                styles.categoryDescription,
-                {
-                  color: colors.textSecondary,
-                },
-              ]}
-            >
-              {category.description}
-            </Text>
-          )}
+          <Text
+            style={[
+              styles.categoryDescription,
+              { color: colors.textSecondary },
+            ]}
+          >
+            {category.description}
+          </Text>
         </View>
       </View>
-
       <View style={styles.chips}>
         {category.items.map((item) => {
           const isSelected = selected.has(item.id);
-
           return (
             <Pressable
               key={item.id}
-              onPress={() => onToggle(item)}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: isSelected }}
+              onPress={() => onToggle(item.id)}
               style={({ pressed }) => [
                 styles.chip,
                 {
@@ -149,22 +247,19 @@ function InterestCategorySection({
               <Text
                 style={[
                   styles.chipText,
-                  {
-                    color: isSelected ? "#FFFFFF" : colors.textPrimary,
-                  },
+                  { color: isSelected ? "#FFFFFF" : colors.textPrimary },
                 ]}
               >
                 {item.name}
               </Text>
-
-              {isSelected && (
+              {isSelected ? (
                 <Ionicons
                   name="checkmark"
                   size={14}
                   color="#FFFFFF"
                   style={styles.chipCheck}
                 />
-              )}
+              ) : null}
             </Pressable>
           );
         })}
@@ -176,519 +271,188 @@ function InterestCategorySection({
 export default function InterestsScreen() {
   const colorScheme = useColorScheme();
   const { height } = useWindowDimensions();
-
-  const colors: AppColors =
+  const colors: ThemeColors =
     colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
-
   const isDark = colorScheme === "dark";
-
-  const { session, setOnboardingStep, refreshSession } = useAuth();
-
+  const { completeOnboarding } = useAuth();
   const [categories, setCategories] = useState<InterestCategory[]>([]);
-
-  const [goals, setGoals] = useState<ConversationGoal[]>([]);
-
   const [selectedInterests, setSelectedInterests] = useState<Set<string>>(
     new Set(),
   );
-
   const [selectedGoals, setSelectedGoals] = useState<Set<string>>(new Set());
-
   const [search, setSearch] = useState("");
-
-  const [isLoading, setIsLoading] = useState(true);
-
-  const [isSaving, setIsSaving] = useState(false);
-
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const isSmallScreen = height < 700;
 
-  /*
-   * ============================================================
-   * LOAD DATABASE DATA
-   * ============================================================
-   *
-   * We load:
-   * - active interest categories
-   * - active interests
-   * - active conversation goals
-   *
-   * We also load the user's existing selections so that if the
-   * user resumes onboarding, their previous choices are restored.
-   */
+  const loadInterests = useCallback(async () => {
+    setLoading(true);
+    setLoadError("");
+    try {
+      const [categoryResult, interestResult, authResult] = await Promise.all([
+        (supabase as any)
+          .from("interest_categories")
+          .select("*")
+          .eq("status", "active"),
+        (supabase as any).from("interests").select("*").eq("status", "active"),
+        supabase.auth.getUser(),
+      ]);
+      if (interestResult.error) throw interestResult.error;
+      const categoryRows = (categoryResult.data ?? []) as Row[];
+      const interestRows = (interestResult.data ?? []) as Row[];
+      const nextCategories = buildCategories(categoryRows, interestRows);
+      setCategories(nextCategories);
 
-  useEffect(() => {
-    let mounted = true;
-
-    const userId = session?.userId;
-
-    if (!userId) {
-      setIsLoading(false);
-      return;
-    }
-
-    const loadData = async () => {
-      try {
-        setIsLoading(true);
-
-        const [
-          categoriesResponse,
-          interestsResponse,
-          goalsResponse,
-          userInterestsResponse,
-          userGoalsResponse,
-        ] = await Promise.all([
-          supabase
-            .from("interest_categories")
-            .select("id, slug, name, description, sort_order")
-            .eq("status", "active")
-            .order("sort_order", {
-              ascending: true,
-            }),
-
-          supabase
-            .from("interests")
-            .select("id, name, category_id, sort_order")
-            .eq("status", "active")
-            .order("sort_order", {
-              ascending: true,
-            }),
-
-          supabase
-            .from("conversation_goals")
-            .select("id, slug, label, icon, sort_order")
-            .eq("status", "active")
-            .order("sort_order", {
-              ascending: true,
-            }),
-
-          supabase
-            .from("user_interests")
-            .select("interest_id")
-            .eq("user_id", userId),
-
-          supabase
-            .from("user_conversation_goals")
-            .select("goal_id")
-            .eq("user_id", userId),
-        ]);
-
-        if (categoriesResponse.error) {
-          throw categoriesResponse.error;
-        }
-
-        if (interestsResponse.error) {
-          throw interestsResponse.error;
-        }
-
-        if (goalsResponse.error) {
-          throw goalsResponse.error;
-        }
-
-        if (userInterestsResponse.error) {
-          throw userInterestsResponse.error;
-        }
-
-        if (userGoalsResponse.error) {
-          throw userGoalsResponse.error;
-        }
-
-        if (!mounted) {
-          return;
-        }
-
-        /*
-         * ======================================================
-         * MAP INTERESTS INTO THE APP'S TYPES
-         * ======================================================
-         */
-
-        const databaseInterests: Interest[] = (
-          interestsResponse.data ?? []
-        ).map((item) => ({
-          id: item.id,
-          name: item.name,
-          categoryId: item.category_id,
-          sortOrder: item.sort_order,
-        }));
-
-        /*
-         * ======================================================
-         * GROUP INTERESTS UNDER THEIR DATABASE CATEGORY
-         * ======================================================
-         */
-
-        const groupedCategories: InterestCategory[] = (
-          categoriesResponse.data ?? []
-        ).map((category) => ({
-          id: category.id,
-          slug: category.slug,
-          title: category.name,
-          description: category.description ?? "",
-          sortOrder: category.sort_order,
-          icon: categoryIcons[category.slug] ?? "ellipse-outline",
-          items: databaseInterests
-            .filter((interest) => interest.categoryId === category.id)
-            .sort((a, b) => a.sortOrder - b.sortOrder),
-        }));
-
-        setCategories(groupedCategories);
-
-        /*
-         * ======================================================
-         * MAP CONVERSATION GOALS
-         * ======================================================
-         */
-
-        const databaseGoals: ConversationGoal[] = (
-          goalsResponse.data ?? []
-        ).map((goal) => ({
-          id: goal.id,
-          slug: goal.slug,
-          label: goal.label,
-          icon:
-            typeof goal.icon === "string" && goal.icon in Ionicons.glyphMap
-              ? (goal.icon as keyof typeof Ionicons.glyphMap)
-              : "ellipse-outline",
-          sortOrder: goal.sort_order,
-        }));
-
-        setGoals(databaseGoals);
-
-        /*
-         * ======================================================
-         * RESTORE EXISTING USER SELECTIONS
-         * ======================================================
-         */
-
+      const userId = authResult.data.user?.id;
+      if (authResult.error) throw authResult.error;
+      if (userId) {
+        const { data: selectedRows, error: selectedError } = await (
+          supabase as any
+        )
+          .from("user_interests")
+          .select("interest_id")
+          .eq("user_id", userId);
+        if (selectedError) throw selectedError;
         setSelectedInterests(
           new Set(
-            (userInterestsResponse.data ?? []).map((item) => item.interest_id),
+            (selectedRows ?? [])
+              .map((row: Row) => String(row.interest_id))
+              .filter(Boolean),
           ),
         );
-
-        setSelectedGoals(
-          new Set((userGoalsResponse.data ?? []).map((item) => item.goal_id)),
-        );
-      } catch (error) {
-        console.error("[1Go Interests] Failed to load interest data:", error);
-
-        if (mounted) {
-          Alert.alert(
-            "Unable to load interests",
-            "We couldn't load your interests right now. Please try again.",
-          );
-        }
-      } finally {
-        if (mounted) {
-          setIsLoading(false);
-        }
       }
-    };
+    } catch (error: any) {
+      console.error("[1Go Interests] Could not load shared interests:", error);
+      setLoadError(
+        error?.message || "Interests could not be loaded. Please try again.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
-    void loadData();
-
-    return () => {
-      mounted = false;
-    };
-  }, [session?.userId]);
-
-  /*
-   * ============================================================
-   * SEARCH
-   * ============================================================
-   */
+  useEffect(() => {
+    void loadInterests();
+  }, [loadInterests]);
 
   const filteredCategories = useMemo(() => {
     const query = search.trim().toLowerCase();
-
-    if (!query) {
-      return categories;
-    }
-
+    if (!query) return categories;
     return categories
       .map((category) => {
         const categoryMatches =
           category.title.toLowerCase().includes(query) ||
           category.description.toLowerCase().includes(query);
-
-        if (categoryMatches) {
-          return category;
-        }
-
-        const filteredItems = category.items.filter((item) =>
-          item.name.toLowerCase().includes(query),
-        );
-
-        if (filteredItems.length === 0) {
-          return null;
-        }
-
+        if (categoryMatches) return category;
         return {
           ...category,
-          items: filteredItems,
+          items: category.items.filter((item) =>
+            item.name.toLowerCase().includes(query),
+          ),
         };
       })
-      .filter((category): category is InterestCategory => category !== null);
+      .filter((category) => category.items.length > 0);
   }, [categories, search]);
 
-  /*
-   * ============================================================
-   * INTEREST SELECTION
-   * ============================================================
-   */
-
-  const toggleInterest = (interest: Interest) => {
+  const toggleInterest = useCallback((interestId: string) => {
     setSelectedInterests((current) => {
       const next = new Set(current);
-
-      if (next.has(interest.id)) {
-        next.delete(interest.id);
-      } else {
-        next.add(interest.id);
-      }
-
+      if (next.has(interestId)) next.delete(interestId);
+      else next.add(interestId);
       return next;
     });
-  };
+  }, []);
 
-  /*
-   * ============================================================
-   * CONVERSATION GOAL SELECTION
-   * ============================================================
-   */
-
-  const toggleGoal = (goalId: string) => {
+  const toggleGoal = useCallback((goalId: string) => {
     setSelectedGoals((current) => {
       const next = new Set(current);
-
-      if (next.has(goalId)) {
-        next.delete(goalId);
-        return next;
-      }
-
-      if (next.size >= MAX_CONVERSATION_GOALS) {
-        return next;
-      }
-
-      next.add(goalId);
-
+      if (next.has(goalId)) next.delete(goalId);
+      else if (next.size < MAX_CONVERSATION_GOALS) next.add(goalId);
       return next;
     });
-  };
+  }, []);
 
   const canContinue = selectedInterests.size >= MIN_INTERESTS;
-
   const remainingInterests = Math.max(
     0,
     MIN_INTERESTS - selectedInterests.size,
   );
 
-  /*
-   * ============================================================
-   * SAVE EVERYTHING
-   * ============================================================
-   *
-   * IMPORTANT:
-   * This step does NOT complete onboarding.
-   *
-   * The onboarding sequence is:
-   *
-   * identity
-   *     ↓
-   * interests
-   *     ↓
-   * people
-   *     ↓
-   * complete
-   *
-   * Therefore after saving interests we set:
-   *
-   * setOnboardingStep("people")
-   *
-   * and navigate to:
-   *
-   * /(auth)/onboarding/people-organizations
-   */
-
-  const handleContinue = async () => {
-    if (!canContinue || isSaving) {
-      return;
-    }
-
-    if (!session?.userId) {
-      Alert.alert(
-        "Session unavailable",
-        "Your account session could not be found. Please return and try again.",
-      );
-      return;
-    }
-
+  const handleContinue = useCallback(async () => {
+    if (!canContinue || saving) return;
     Keyboard.dismiss();
-
-    setIsSaving(true);
-
+    setSaving(true);
     try {
-      /*
-       * ------------------------------------------------------
-       * 1. Replace saved interests
-       * ------------------------------------------------------
-       */
+      const { data: authData, error: authError } =
+        await supabase.auth.getUser();
+      if (authError) throw authError;
+      const userId = authData.user?.id;
+      if (!userId)
+        throw new Error("You must be signed in to save your interests.");
 
-      const { error: deleteInterestsError } = await supabase
+      const { data: existingRows, error: existingError } = await (
+        supabase as any
+      )
         .from("user_interests")
-        .delete()
-        .eq("user_id", session.userId);
+        .select("interest_id")
+        .eq("user_id", userId);
+      if (existingError) throw existingError;
 
-      if (deleteInterestsError) {
-        throw deleteInterestsError;
+      const existingIds = new Set<string>(
+        (existingRows ?? []).map((row: Row) => String(row.interest_id)),
+      );
+      const selectedIds = Array.from(selectedInterests);
+      const newIds = selectedIds.filter((id) => !existingIds.has(id));
+      const removedIds = Array.from(existingIds).filter(
+        (id) => !selectedInterests.has(id),
+      );
+
+      // Insert before deleting removed choices so a temporary insert failure
+      // never wipes the user's existing interests.
+      if (newIds.length) {
+        const { error } = await (supabase as any)
+          .from("user_interests")
+          .insert(
+            newIds.map((interest_id) => ({ user_id: userId, interest_id })),
+          );
+        if (error) throw error;
+      }
+      if (removedIds.length) {
+        const { error } = await (supabase as any)
+          .from("user_interests")
+          .delete()
+          .eq("user_id", userId)
+          .in("interest_id", removedIds);
+        if (error) throw error;
       }
 
-      const interestRows = Array.from(selectedInterests).map((interestId) => ({
-        user_id: session.userId,
-        interest_id: interestId,
-      }));
-
-      const { error: insertInterestsError } = await supabase
-        .from("user_interests")
-        .insert(interestRows);
-
-      if (insertInterestsError) {
-        throw insertInterestsError;
-      }
-
-      /*
-       * ------------------------------------------------------
-       * 2. Replace conversation goals
-       * ------------------------------------------------------
-       */
-
-      const { error: deleteGoalsError } = await supabase
-        .from("user_conversation_goals")
-        .delete()
-        .eq("user_id", session.userId);
-
-      if (deleteGoalsError) {
-        throw deleteGoalsError;
-      }
-
-      if (selectedGoals.size > 0) {
-        const goalRows = Array.from(selectedGoals).map((goalId) => ({
-          user_id: session.userId,
-          goal_id: goalId,
-        }));
-
-        const { error: insertGoalsError } = await supabase
-          .from("user_conversation_goals")
-          .insert(goalRows);
-
-        if (insertGoalsError) {
-          throw insertGoalsError;
-        }
-      }
-
-      /*
-       * ------------------------------------------------------
-       * 3. Move onboarding to People & Organizations
-       * ------------------------------------------------------
-       */
-
-      await setOnboardingStep("people");
-
-      /*
-       * Refresh the auth context so it knows the profile is now
-       * on the "people" onboarding step.
-       */
-      await refreshSession();
-
-      /*
-       * ------------------------------------------------------
-       * 4. Open People & Organizations onboarding
-       * ------------------------------------------------------
-       */
-
-      router.replace("/(auth)/onboarding/people-organizations");
-    } catch (error) {
-      console.error("[1Go Interests] Failed to save onboarding:", error);
-
+      // Goals remain optional UI preferences; interest IDs are persisted as
+      // the canonical recommendation data source shared across Discover/rooms.
+      await completeOnboarding();
+      router.replace("/rooms");
+    } catch (error: any) {
+      console.error(
+        "[1Go Interests] Could not save selected interests:",
+        error,
+      );
       Alert.alert(
-        "Unable to continue",
-        error instanceof Error
-          ? error.message
-          : "We couldn't save your interests. Please try again.",
+        "Could not save interests",
+        error?.message || "Please try again.",
       );
     } finally {
-      setIsSaving(false);
+      setSaving(false);
     }
-  };
-
-  /*
-   * ============================================================
-   * LOADING STATE
-   * ============================================================
-   */
-
-  if (isLoading) {
-    return (
-      <SafeAreaView
-        style={[
-          styles.safeArea,
-          {
-            backgroundColor: colors.background,
-          },
-        ]}
-      >
-        <View style={styles.loadingState}>
-          <Ionicons name="sparkles-outline" size={28} color={colors.primary} />
-
-          <Text
-            style={[
-              styles.loadingTitle,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
-            Personalizing 1Go
-          </Text>
-
-          <Text
-            style={[
-              styles.loadingDescription,
-              {
-                color: colors.textSecondary,
-              },
-            ]}
-          >
-            Loading your interests…
-          </Text>
-        </View>
-      </SafeAreaView>
-    );
-  }
-
-  /*
-   * ============================================================
-   * SCREEN
-   * ============================================================
-   */
+  }, [canContinue, completeOnboarding, saving, selectedInterests]);
 
   return (
     <SafeAreaView
-      style={[
-        styles.safeArea,
-        {
-          backgroundColor: colors.background,
-        },
-      ]}
+      style={[styles.safeArea, { backgroundColor: colors.background }]}
     >
       <KeyboardAvoidingView
         style={styles.keyboard}
         behavior={Platform.OS === "ios" ? "padding" : "height"}
       >
-        {/* =====================================================
-            HEADER
-        ===================================================== */}
-
         <View
           style={[
             styles.header,
@@ -709,24 +473,11 @@ export default function InterestsScreen() {
               color={colors.textSecondary}
             />
           </Pressable>
-
-          <Text
-            style={[
-              styles.headerTitle,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
-            Personalize Your 1Go
+          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
+            Create Your 1Go Identity
           </Text>
-
           <View style={styles.headerSpacer} />
         </View>
-
-        {/* =====================================================
-            MAIN SCROLL
-        ===================================================== */}
 
         <ScrollView
           keyboardShouldPersistTaps="handled"
@@ -736,111 +487,52 @@ export default function InterestsScreen() {
           showsVerticalScrollIndicator={false}
           contentContainerStyle={[
             styles.scrollContent,
-            {
-              paddingBottom: isSmallScreen ? 20 : 28,
-            },
+            { paddingBottom: isSmallScreen ? 20 : 28 },
           ]}
         >
-          {/* =================================================
-              PROGRESS
-          ================================================= */}
-
           <View style={styles.progressSection}>
             <View
               style={[
                 styles.progressTrack,
-                {
-                  backgroundColor: isDark ? "#25304A" : "#DCE3EF",
-                },
+                { backgroundColor: isDark ? "#25304A" : "#DCE3EF" },
               ]}
             >
               <View
                 style={[
                   styles.progressFill,
-                  {
-                    width: "66.6667%",
-                    backgroundColor: colors.primary,
-                  },
+                  { backgroundColor: colors.primary, width: "100%" },
                 ]}
               />
             </View>
-
             <View style={styles.progressLabels}>
               <Text
-                style={[
-                  styles.progressText,
-                  {
-                    color: colors.textSecondary,
-                  },
-                ]}
+                style={[styles.progressText, { color: colors.textSecondary }]}
               >
-                Step 2 of 3
+                Step 2 of 2
               </Text>
-
-              <Text
-                style={[
-                  styles.progressText,
-                  {
-                    color: colors.primary,
-                  },
-                ]}
-              >
-                67%
+              <Text style={[styles.progressText, { color: colors.primary }]}>
+                100%
               </Text>
             </View>
           </View>
 
-          {/* =================================================
-              INTRO
-          ================================================= */}
-
           <View style={styles.intro}>
-            <Text
-              style={[
-                styles.eyebrow,
-                {
-                  color: colors.primary,
-                },
-              ]}
-            >
+            <Text style={[styles.eyebrow, { color: colors.primary }]}>
               PERSONALIZE YOUR 1GO
             </Text>
-
-            <Text
-              style={[
-                styles.title,
-                {
-                  color: colors.textPrimary,
-                },
-              ]}
-            >
+            <Text style={[styles.title, { color: colors.textPrimary }]}>
               What are you into?
             </Text>
-
-            <Text
-              style={[
-                styles.description,
-                {
-                  color: colors.textSecondary,
-                },
-              ]}
-            >
+            <Text style={[styles.description, { color: colors.textSecondary }]}>
               Pick the things you enjoy so 1Go can help surface relevant
               conversations, rooms and people.
             </Text>
           </View>
 
-          {/* =================================================
-              SEARCH
-          ================================================= */}
-
           <View
             style={[
               styles.searchBox,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-              },
+              { backgroundColor: colors.surface, borderColor: colors.border },
             ]}
           >
             <Ionicons
@@ -848,7 +540,6 @@ export default function InterestsScreen() {
               size={18}
               color={colors.textSecondary}
             />
-
             <TextInput
               value={search}
               onChangeText={setSearch}
@@ -857,15 +548,9 @@ export default function InterestsScreen() {
               autoCorrect={false}
               autoCapitalize="none"
               returnKeyType="search"
-              style={[
-                styles.searchInput,
-                {
-                  color: colors.textPrimary,
-                },
-              ]}
+              style={[styles.searchInput, { color: colors.textPrimary }]}
             />
-
-            {search.length > 0 && (
+            {search.length > 0 ? (
               <Pressable
                 onPress={() => setSearch("")}
                 hitSlop={8}
@@ -877,64 +562,44 @@ export default function InterestsScreen() {
                   color={colors.textSecondary}
                 />
               </Pressable>
-            )}
+            ) : null}
           </View>
 
-          {/* =================================================
-              CONVERSATION GOALS
-          ================================================= */}
-
-          {!search && (
+          {!search ? (
             <View
               style={[
                 styles.goalsCard,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.border,
-                },
+                { backgroundColor: colors.surface, borderColor: colors.border },
               ]}
             >
               <View style={styles.goalsHeader}>
                 <View style={styles.goalsTitleRow}>
                   <Text
-                    style={[
-                      styles.goalsTitle,
-                      {
-                        color: colors.textPrimary,
-                      },
-                    ]}
+                    style={[styles.goalsTitle, { color: colors.textPrimary }]}
                   >
                     What brings you here?
                   </Text>
-
                   <Text
                     style={[
                       styles.goalsOptional,
-                      {
-                        color: colors.textSecondary,
-                      },
+                      { color: colors.textSecondary },
                     ]}
                   >
                     Optional
                   </Text>
                 </View>
-
                 <Text
                   style={[
                     styles.goalsDescription,
-                    {
-                      color: colors.textSecondary,
-                    },
+                    { color: colors.textSecondary },
                   ]}
                 >
                   Choose up to 3.
                 </Text>
               </View>
-
               <View style={styles.goalGrid}>
-                {goals.map((goal) => {
+                {conversationGoals.map((goal) => {
                   const isSelected = selectedGoals.has(goal.id);
-
                   return (
                     <Pressable
                       key={goal.id}
@@ -970,26 +635,17 @@ export default function InterestsScreen() {
                           color={isSelected ? "#FFFFFF" : colors.textSecondary}
                         />
                       </View>
-
                       <Text
                         numberOfLines={2}
-                        style={[
-                          styles.goalText,
-                          {
-                            color: colors.textPrimary,
-                          },
-                        ]}
+                        style={[styles.goalText, { color: colors.textPrimary }]}
                       >
                         {goal.label}
                       </Text>
-
-                      {isSelected && (
+                      {isSelected ? (
                         <View
                           style={[
                             styles.goalCheck,
-                            {
-                              backgroundColor: colors.primary,
-                            },
+                            { backgroundColor: colors.primary },
                           ]}
                         >
                           <Ionicons
@@ -998,43 +654,30 @@ export default function InterestsScreen() {
                             color="#FFFFFF"
                           />
                         </View>
-                      )}
+                      ) : null}
                     </Pressable>
                   );
                 })}
               </View>
             </View>
-          )}
-
-          {/* =================================================
-              SELECTION STATUS
-          ================================================= */}
+          ) : null}
 
           <View style={styles.selectionStatus}>
             <View style={styles.selectionTextArea}>
               <Text
-                style={[
-                  styles.selectionTitle,
-                  {
-                    color: colors.textPrimary,
-                  },
-                ]}
+                style={[styles.selectionTitle, { color: colors.textPrimary }]}
               >
                 Your interests
               </Text>
-
               <Text
                 style={[
                   styles.selectionSubtitle,
-                  {
-                    color: colors.textSecondary,
-                  },
+                  { color: colors.textSecondary },
                 ]}
               >
                 Pick at least {MIN_INTERESTS} to continue.
               </Text>
             </View>
-
             <View
               style={[
                 styles.selectionBadge,
@@ -1060,11 +703,44 @@ export default function InterestsScreen() {
             </View>
           </View>
 
-          {/* =================================================
-              INTEREST CATEGORIES
-          ================================================= */}
-
-          {filteredCategories.length > 0 ? (
+          {loading ? (
+            <View style={styles.loadingState}>
+              <ActivityIndicator color={colors.primary} />
+              <Text
+                style={[styles.loadingText, { color: colors.textSecondary }]}
+              >
+                Loading the shared interest catalogue…
+              </Text>
+            </View>
+          ) : loadError ? (
+            <View style={styles.emptyState}>
+              <Ionicons
+                name="alert-circle-outline"
+                size={28}
+                color={colors.warning}
+              />
+              <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>
+                Interests couldn't be loaded
+              </Text>
+              <Text
+                style={[
+                  styles.emptyDescription,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                {loadError}
+              </Text>
+              <Pressable
+                onPress={() => void loadInterests()}
+                style={[
+                  styles.retryButton,
+                  { backgroundColor: colors.primary },
+                ]}
+              >
+                <Text style={styles.retryText}>Try again</Text>
+              </Pressable>
+            </View>
+          ) : filteredCategories.length ? (
             filteredCategories.map((category) => (
               <InterestCategorySection
                 key={category.id}
@@ -1080,9 +756,7 @@ export default function InterestsScreen() {
               <View
                 style={[
                   styles.emptyIcon,
-                  {
-                    backgroundColor: colors.disabledBackground,
-                  },
+                  { backgroundColor: colors.disabledBackground },
                 ]}
               >
                 <Ionicons
@@ -1091,35 +765,24 @@ export default function InterestsScreen() {
                   color={colors.textSecondary}
                 />
               </View>
-
-              <Text
-                style={[
-                  styles.emptyTitle,
-                  {
-                    color: colors.textPrimary,
-                  },
-                ]}
-              >
-                No interests found
+              <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>
+                {categories.length
+                  ? "No interests found"
+                  : "No interests available"}
               </Text>
-
               <Text
                 style={[
                   styles.emptyDescription,
-                  {
-                    color: colors.textSecondary,
-                  },
+                  { color: colors.textSecondary },
                 ]}
               >
-                Try a different word or browse the categories.
+                {categories.length
+                  ? "Try a different word or browse the categories."
+                  : "Add active interests to the shared catalogue in Supabase to make them available here and in room creation."}
               </Text>
             </View>
           )}
         </ScrollView>
-
-        {/* =====================================================
-            FOOTER
-        ===================================================== */}
 
         <View
           style={[
@@ -1131,23 +794,13 @@ export default function InterestsScreen() {
           ]}
         >
           <View style={styles.footerMeta}>
-            <Text
-              style={[
-                styles.footerCount,
-                {
-                  color: colors.textPrimary,
-                },
-              ]}
-            >
+            <Text style={[styles.footerCount, { color: colors.textPrimary }]}>
               {selectedInterests.size} selected
             </Text>
-
             <Text
               style={[
                 styles.footerHint,
-                {
-                  color: canContinue ? colors.online : colors.textSecondary,
-                },
+                { color: canContinue ? colors.online : colors.textSecondary },
               ]}
             >
               {canContinue
@@ -1155,34 +808,36 @@ export default function InterestsScreen() {
                 : `Choose ${remainingInterests} more`}
             </Text>
           </View>
-
           <Pressable
             onPress={handleContinue}
-            disabled={!canContinue || isSaving}
+            disabled={!canContinue || saving || loading}
             style={({ pressed }) => [
               styles.continueButton,
               {
                 backgroundColor:
-                  canContinue && !isSaving
+                  canContinue && !loading
                     ? colors.primary
                     : colors.disabledBackground,
-                opacity: pressed && canContinue && !isSaving ? 0.9 : 1,
+                opacity: pressed && canContinue ? 0.9 : 1,
               },
             ]}
           >
-            <Text
-              style={[
-                styles.continueText,
-                {
-                  color:
-                    canContinue && !isSaving ? "#FFFFFF" : colors.disabledText,
-                },
-              ]}
-            >
-              {isSaving ? "Saving..." : "Continue"}
-            </Text>
-
-            {!isSaving && (
+            {saving ? (
+              <ActivityIndicator color="#FFFFFF" />
+            ) : (
+              <Text
+                style={[
+                  styles.continueText,
+                  {
+                    color:
+                      canContinue && !loading ? "#FFFFFF" : colors.disabledText,
+                  },
+                ]}
+              >
+                Finish
+              </Text>
+            )}
+            {!saving ? (
               <View
                 style={[
                   styles.continueIcon,
@@ -1196,12 +851,14 @@ export default function InterestsScreen() {
                 ]}
               >
                 <Ionicons
-                  name="arrow-forward"
+                  name="checkmark"
                   size={17}
-                  color={canContinue ? "#FFFFFF" : colors.disabledText}
+                  color={
+                    canContinue && !loading ? "#FFFFFF" : colors.disabledText
+                  }
                 />
               </View>
-            )}
+            ) : null}
           </Pressable>
         </View>
       </KeyboardAvoidingView>
@@ -1210,18 +867,8 @@ export default function InterestsScreen() {
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-  },
-
-  keyboard: {
-    flex: 1,
-  },
-
-  /* =========================
-      HEADER
-  ========================= */
-
+  safeArea: { flex: 1 },
+  keyboard: { flex: 1 },
   header: {
     minHeight: 62,
     paddingHorizontal: 18,
@@ -1230,14 +877,12 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-
   backButton: {
     width: 42,
     height: 42,
     alignItems: "center",
     justifyContent: "center",
   },
-
   headerTitle: {
     flex: 1,
     textAlign: "center",
@@ -1245,71 +890,30 @@ const styles = StyleSheet.create({
     lineHeight: 22,
     fontWeight: "800",
   },
-
-  headerSpacer: {
-    width: 42,
-    height: 42,
-  },
-
-  /* =========================
-      SCROLL
-  ========================= */
-
-  scrollContent: {
-    paddingHorizontal: 24,
-    paddingTop: 18,
-  },
-
-  /* =========================
-      PROGRESS
-  ========================= */
-
-  progressSection: {
-    width: "100%",
-  },
-
+  headerSpacer: { width: 42, height: 42 },
+  scrollContent: { paddingHorizontal: 24, paddingTop: 18 },
+  progressSection: { width: "100%" },
   progressTrack: {
     width: "100%",
     height: 7,
     borderRadius: 4,
     overflow: "hidden",
   },
-
-  progressFill: {
-    width: "66.6667%",
-    height: "100%",
-    borderRadius: 4,
-  },
-
+  progressFill: { height: "100%", borderRadius: 4 },
   progressLabels: {
     marginTop: 8,
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
   },
-
-  progressText: {
-    fontSize: 11.5,
-    lineHeight: 16,
-    fontWeight: "600",
-  },
-
-  /* =========================
-      INTRO
-  ========================= */
-
-  intro: {
-    marginTop: 28,
-    paddingBottom: 19,
-  },
-
+  progressText: { fontSize: 11.5, lineHeight: 16, fontWeight: "600" },
+  intro: { marginTop: 28, paddingBottom: 19 },
   eyebrow: {
     fontSize: 10,
     lineHeight: 15,
     fontWeight: "800",
     letterSpacing: 1.5,
   },
-
   title: {
     marginTop: 8,
     fontSize: 29,
@@ -1317,7 +921,6 @@ const styles = StyleSheet.create({
     fontWeight: "900",
     letterSpacing: -1,
   },
-
   description: {
     marginTop: 7,
     maxWidth: 355,
@@ -1325,11 +928,6 @@ const styles = StyleSheet.create({
     lineHeight: 21,
     fontWeight: "500",
   },
-
-  /* =========================
-      SEARCH
-  ========================= */
-
   searchBox: {
     height: 50,
     borderRadius: 14,
@@ -1338,7 +936,6 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
   },
-
   searchInput: {
     flex: 1,
     height: 48,
@@ -1347,58 +944,27 @@ const styles = StyleSheet.create({
     fontSize: 14.5,
     fontWeight: "500",
   },
-
   searchClear: {
     width: 28,
     height: 28,
     alignItems: "center",
     justifyContent: "center",
   },
-
-  /* =========================
-      GOALS
-  ========================= */
-
-  goalsCard: {
-    marginTop: 17,
-    borderWidth: 1,
-    borderRadius: 17,
-    padding: 13,
-  },
-
-  goalsHeader: {
-    marginBottom: 11,
-  },
-
+  goalsCard: { marginTop: 17, borderWidth: 1, borderRadius: 17, padding: 13 },
+  goalsHeader: { marginBottom: 11 },
   goalsTitleRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-
-  goalsTitle: {
-    fontSize: 14.5,
-    lineHeight: 19,
-    fontWeight: "800",
-  },
-
-  goalsOptional: {
-    fontSize: 10,
-    fontWeight: "600",
-  },
-
-  goalsDescription: {
-    marginTop: 2,
-    fontSize: 10.5,
-    lineHeight: 15,
-  },
-
+  goalsTitle: { fontSize: 14.5, lineHeight: 19, fontWeight: "800" },
+  goalsOptional: { fontSize: 10, fontWeight: "600" },
+  goalsDescription: { marginTop: 2, fontSize: 10.5, lineHeight: 15 },
   goalGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
     justifyContent: "space-between",
   },
-
   goalCard: {
     width: "48.3%",
     minHeight: 44,
@@ -1409,7 +975,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     marginBottom: 7,
   },
-
   goalIcon: {
     width: 27,
     height: 27,
@@ -1418,14 +983,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginRight: 7,
   },
-
-  goalText: {
-    flex: 1,
-    fontSize: 11,
-    lineHeight: 14,
-    fontWeight: "600",
-  },
-
+  goalText: { flex: 1, fontSize: 11, lineHeight: 14, fontWeight: "600" },
   goalCheck: {
     width: 17,
     height: 17,
@@ -1434,11 +992,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginLeft: 4,
   },
-
-  /* =========================
-      SELECTION
-  ========================= */
-
   selectionStatus: {
     marginTop: 23,
     marginBottom: 7,
@@ -1446,25 +999,19 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
   },
-
-  selectionTextArea: {
-    flex: 1,
-  },
-
+  selectionTextArea: { flex: 1 },
   selectionTitle: {
     fontSize: 17,
     lineHeight: 21,
     fontWeight: "800",
     letterSpacing: -0.2,
   },
-
   selectionSubtitle: {
     marginTop: 2,
     fontSize: 11,
     lineHeight: 16,
     fontWeight: "500",
   },
-
   selectionBadge: {
     width: 34,
     height: 34,
@@ -1472,26 +1019,13 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-
-  selectionCount: {
-    fontSize: 13,
-    fontWeight: "800",
-  },
-
-  /* =========================
-      CATEGORIES
-  ========================= */
-
-  categorySection: {
-    marginTop: 23,
-  },
-
+  selectionCount: { fontSize: 13, fontWeight: "800" },
+  categorySection: { marginTop: 23 },
   categoryHeader: {
     flexDirection: "row",
     alignItems: "center",
     marginBottom: 12,
   },
-
   categoryIcon: {
     width: 38,
     height: 38,
@@ -1500,30 +1034,20 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginRight: 10,
   },
-
-  categoryHeaderText: {
-    flex: 1,
-  },
-
+  categoryHeaderText: { flex: 1 },
   categoryTitle: {
     fontSize: 15,
     lineHeight: 19,
     fontWeight: "700",
     letterSpacing: -0.15,
   },
-
   categoryDescription: {
     marginTop: 2,
     fontSize: 10.5,
     lineHeight: 15,
     fontWeight: "500",
   },
-
-  chips: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-  },
-
+  chips: { flexDirection: "row", flexWrap: "wrap" },
   chip: {
     minHeight: 38,
     borderRadius: 11,
@@ -1535,27 +1059,13 @@ const styles = StyleSheet.create({
     marginRight: 8,
     marginBottom: 8,
   },
-
-  chipText: {
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: "600",
-  },
-
-  chipCheck: {
-    marginLeft: 5,
-  },
-
-  /* =========================
-      EMPTY
-  ========================= */
-
+  chipText: { fontSize: 12, lineHeight: 16, fontWeight: "600" },
+  chipCheck: { marginLeft: 5 },
   emptyState: {
     alignItems: "center",
-    paddingVertical: 65,
-    paddingHorizontal: 30,
+    paddingVertical: 55,
+    paddingHorizontal: 25,
   },
-
   emptyIcon: {
     width: 50,
     height: 50,
@@ -1563,46 +1073,27 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-
   emptyTitle: {
     marginTop: 14,
     fontSize: 16,
     fontWeight: "700",
+    textAlign: "center",
   },
-
   emptyDescription: {
     marginTop: 5,
     textAlign: "center",
     fontSize: 12,
     lineHeight: 18,
   },
-
-  /* =========================
-      LOADING
-  ========================= */
-
-  loadingState: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 30,
+  retryButton: {
+    marginTop: 13,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 10,
   },
-
-  loadingTitle: {
-    marginTop: 14,
-    fontSize: 17,
-    fontWeight: "800",
-  },
-
-  loadingDescription: {
-    marginTop: 5,
-    fontSize: 12.5,
-  },
-
-  /* =========================
-      FOOTER
-  ========================= */
-
+  retryText: { color: "#FFFFFF", fontSize: 12, fontWeight: "800" },
+  loadingState: { paddingVertical: 48, alignItems: "center", gap: 10 },
+  loadingText: { fontSize: 12, textAlign: "center" },
   footer: {
     minHeight: 72,
     paddingHorizontal: 18,
@@ -1612,27 +1103,12 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
   },
-
-  footerMeta: {
-    flex: 1,
-  },
-
-  footerCount: {
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: "700",
-  },
-
-  footerHint: {
-    marginTop: 2,
-    fontSize: 10,
-    lineHeight: 15,
-    fontWeight: "600",
-  },
-
+  footerMeta: { flex: 1 },
+  footerCount: { fontSize: 12, lineHeight: 16, fontWeight: "700" },
+  footerHint: { marginTop: 2, fontSize: 10, lineHeight: 15, fontWeight: "600" },
   continueButton: {
     width: 128,
-    height: 50,
+    minHeight: 50,
     borderRadius: 25,
     paddingLeft: 18,
     paddingRight: 7,
@@ -1640,12 +1116,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
   },
-
-  continueText: {
-    fontSize: 14.5,
-    fontWeight: "800",
-  },
-
+  continueText: { fontSize: 14.5, fontWeight: "800" },
   continueIcon: {
     width: 36,
     height: 36,

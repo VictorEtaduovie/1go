@@ -29,6 +29,7 @@ import {
   View,
 } from "react-native";
 import * as Camera from "expo-camera";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { CameraView } from "expo-camera";
 import { useVideoPlayer, VideoView } from "expo-video";
 import * as Clipboard from "expo-clipboard";
@@ -50,6 +51,12 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
+import {
+  RoomEventCard,
+  RoomPollCard,
+  type RoomEventData,
+  type RoomPollData,
+} from "../../../components/rooms/RoomEngagementCards";
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -94,6 +101,8 @@ type ChatMessage = {
     messageType: string;
   } | null;
   replyToId?: string | null;
+  isPinned?: boolean;
+  adminDeletedAt?: string | null;
   mentions?: {
     userId: string;
     username: string;
@@ -103,12 +112,30 @@ type ChatMessage = {
   videoDuration?: number;
 };
 
+type RoomTimelineItem =
+  | { kind: "message"; key: string; timestamp: number; message: ChatMessage }
+  | { kind: "poll"; key: string; timestamp: number; poll: RoomPollData }
+  | { kind: "event"; key: string; timestamp: number; event: RoomEventData };
+
 type MentionMember = {
   userId: string;
   name: string;
   username: string;
   avatar: string | null;
 };
+
+type RoomScreenCacheEntry = {
+  room: RoomData;
+  roomName: string;
+  roomDescription: string;
+  participantCount: number;
+  isMember: boolean;
+  imageUrl: string | null;
+  messages: ChatMessage[];
+  savedAt: number;
+};
+
+const roomScreenCache = new Map<string, RoomScreenCacheEntry>();
 
 const STORAGE_BUCKET = "room-media";
 const PROFILE_MEDIA_BUCKET = "profile-media";
@@ -525,10 +552,13 @@ function getRoomImage(room: RoomData | null): string | null {
     room,
     [
       "image_url",
+      "cover_image_url",
+      "thumbnail_url",
       "image",
       "photo_url",
       "cover_url",
       "cover_image",
+      "room_image_url",
       "room_image",
     ],
     "",
@@ -946,7 +976,10 @@ const MessageBubble = memo(function MessageBubble({
   onLongPress,
   onSwipeReply,
   reactions,
+  readByCount = 0,
+  deliveredToCount = 0,
   dateLabel,
+  highlighted = false,
 }: {
   item: ChatMessage;
   isOwn: boolean;
@@ -958,7 +991,10 @@ const MessageBubble = memo(function MessageBubble({
   onLongPress: (message: ChatMessage) => void;
   onSwipeReply: (message: ChatMessage) => void;
   reactions: string[];
+  readByCount?: number;
+  deliveredToCount?: number;
   dateLabel?: string;
+  highlighted?: boolean;
 }) {
   const emojiOnly =
     item.messageType === "text" && isEmojiOnly(item.messageBody);
@@ -1040,6 +1076,14 @@ const MessageBubble = memo(function MessageBubble({
           style={[
             styles.messageRow,
             isOwn ? styles.messageRowOwn : styles.messageRowOther,
+            highlighted
+              ? {
+                  backgroundColor: `${colors.primary}12`,
+                  borderColor: colors.primary,
+                  borderWidth: 1,
+                  borderRadius: 14,
+                }
+              : null,
           ]}
         >
           {!isOwn ? (
@@ -1067,17 +1111,22 @@ const MessageBubble = memo(function MessageBubble({
           >
             {!isOwn ? (
               <View style={styles.senderMetaRow}>
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.senderName,
-                    {
-                      color: colors.textSecondary,
-                    },
-                  ]}
+                <TouchableOpacity
+                  activeOpacity={0.7}
+                  onPress={() => onAvatarPress(item.senderId)}
                 >
-                  {item.senderName}
-                </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.senderName,
+                      {
+                        color: colors.textSecondary,
+                      },
+                    ]}
+                  >
+                    {item.senderName}
+                  </Text>
+                </TouchableOpacity>
                 {item.senderUsername ? (
                   <Text
                     numberOfLines={1}
@@ -1092,12 +1141,24 @@ const MessageBubble = memo(function MessageBubble({
               </View>
             ) : null}
 
-            {item.replyTo ? (
+            {item.isPinned ? (
+              <View style={styles.pinnedMessageBadge}>
+                <Ionicons name="pin" size={11} color={colors.primary} />
+                <Text
+                  style={[styles.pinnedMessageText, { color: colors.primary }]}
+                >
+                  Pinned
+                </Text>
+              </View>
+            ) : null}
+            {item.messageType !== "admin_deleted" && item.replyTo ? (
               <View
                 style={[
                   styles.replyPreviewEmoji,
                   {
-                    backgroundColor: colors.disabledBackground,
+                    backgroundColor: "transparent",
+                    borderLeftColor: colors.primary,
+                    borderBottomColor: colors.divider,
                   },
                 ]}
               >
@@ -1164,6 +1225,14 @@ const MessageBubble = memo(function MessageBubble({
         style={[
           styles.messageRow,
           isOwn ? styles.messageRowOwn : styles.messageRowOther,
+          highlighted
+            ? {
+                backgroundColor: `${colors.primary}12`,
+                borderColor: colors.primary,
+                borderWidth: 1,
+                borderRadius: 14,
+              }
+            : null,
         ]}
       >
         {!isOwn ? (
@@ -1188,20 +1257,52 @@ const MessageBubble = memo(function MessageBubble({
 
         <View style={[styles.messageColumn, isOwn && styles.messageColumnOwn]}>
           {!isOwn ? (
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.senderName,
-                {
-                  color: colors.textSecondary,
-                },
-              ]}
+            <TouchableOpacity
+              activeOpacity={0.7}
+              onPress={() => onAvatarPress(item.senderId)}
             >
-              {item.senderName}
-            </Text>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.senderName,
+                  {
+                    color: colors.textSecondary,
+                  },
+                ]}
+              >
+                {item.senderName}
+              </Text>
+            </TouchableOpacity>
           ) : null}
 
-          {item.messageType === "audio" ? (
+          {item.isPinned ? (
+            <View style={styles.pinnedMessageBadge}>
+              <Ionicons name="pin" size={11} color={colors.primary} />
+              <Text
+                style={[styles.pinnedMessageText, { color: colors.primary }]}
+              >
+                Pinned
+              </Text>
+            </View>
+          ) : null}
+          {item.messageType === "admin_deleted" ? (
+            <View
+              style={[
+                styles.textBubble,
+                {
+                  backgroundColor: colors.disabledBackground,
+                  borderColor: colors.border,
+                },
+                styles.textBubbleOther,
+              ]}
+            >
+              <Text
+                style={{ color: colors.textSecondary, fontStyle: "italic" }}
+              >
+                Message deleted by admin
+              </Text>
+            </View>
+          ) : item.messageType === "audio" ? (
             item.mediaUrl ? (
               <AudioMessageBubble
                 uri={item.mediaUrl}
@@ -1291,9 +1392,13 @@ const MessageBubble = memo(function MessageBubble({
                   style={[
                     styles.replyPreviewInImageBubble,
                     {
-                      backgroundColor: isOwn
-                        ? "rgba(255,255,255,0.12)"
-                        : "rgba(16,24,40,0.08)",
+                      backgroundColor: "transparent",
+                      borderLeftColor: isOwn
+                        ? "rgba(255,255,255,0.78)"
+                        : colors.primary,
+                      borderBottomColor: isOwn
+                        ? "rgba(255,255,255,0.24)"
+                        : colors.divider,
                     },
                   ]}
                 >
@@ -1396,9 +1501,13 @@ const MessageBubble = memo(function MessageBubble({
                   style={[
                     styles.replyPreviewInBubble,
                     {
-                      backgroundColor: isOwn
-                        ? "rgba(255,255,255,0.12)"
-                        : colors.disabledBackground,
+                      backgroundColor: "transparent",
+                      borderLeftColor: isOwn
+                        ? "rgba(255,255,255,0.78)"
+                        : colors.primary,
+                      borderBottomColor: isOwn
+                        ? "rgba(255,255,255,0.24)"
+                        : colors.divider,
                     },
                   ]}
                 >
@@ -1454,7 +1563,13 @@ const MessageBubble = memo(function MessageBubble({
             ]}
           >
             {formatTime(item.createdAt)}
-            {item.isOptimistic ? " • Sending..." : ""}
+            {item.isOptimistic
+              ? " • Sending..."
+              : isOwn && readByCount > 0
+                ? ` • Seen by ${readByCount}`
+                : isOwn && deliveredToCount > 0
+                  ? ` • Delivered to ${deliveredToCount}`
+                  : ""}
           </Text>
           {replyReactionRow}
         </View>
@@ -1496,7 +1611,7 @@ export default function RoomChatScreen() {
 
   const channelRef = useRef<any>(null);
 
-  const listRef = useRef<FlatList<ChatMessage> | null>(null);
+  const listRef = useRef<FlatList<RoomTimelineItem> | null>(null);
   const initialScrollDoneRef = useRef(false);
   const isNearBottomRef = useRef(true);
 
@@ -1515,8 +1630,19 @@ export default function RoomChatScreen() {
   const [participantCount, setParticipantCount] = useState(0);
 
   const [isMember, setIsMember] = useState<boolean | null>(null);
+  const [isRoomAdmin, setIsRoomAdmin] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [roomPolls, setRoomPolls] = useState<RoomPollData[]>([]);
+  const [roomEvents, setRoomEvents] = useState<RoomEventData[]>([]);
+  const [activitySaving, setActivitySaving] = useState(false);
+  const [pinnedMessagesExpanded, setPinnedMessagesExpanded] = useState(true);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<
+    string | null
+  >(null);
+  const highlightedMessageTimeoutRef = useRef<ReturnType<
+    typeof setTimeout
+  > | null>(null);
 
   const [loading, setLoading] = useState(true);
 
@@ -1529,6 +1655,14 @@ export default function RoomChatScreen() {
   const [uploadingImage, setUploadingImage] = useState(false);
 
   const [showMenu, setShowMenu] = useState(false);
+  const [hiddenMessageIds, setHiddenMessageIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [leaveRoomModalMode, setLeaveRoomModalMode] = useState<
+    "confirm" | "error" | null
+  >(null);
+  const [leaveRoomBusy, setLeaveRoomBusy] = useState(false);
+  const [leaveRoomError, setLeaveRoomError] = useState("");
 
   const [showSearch, setShowSearch] = useState(false);
 
@@ -1582,6 +1716,15 @@ export default function RoomChatScreen() {
   const [messageReactions, setMessageReactions] = useState<
     Record<string, string[]>
   >({});
+  const [userMessageReactions, setUserMessageReactions] = useState<
+    Record<string, string[]>
+  >({});
+  const [messageReadBy, setMessageReadBy] = useState<Record<string, number>>(
+    {},
+  );
+  const [messageDeliveredTo, setMessageDeliveredTo] = useState<
+    Record<string, number>
+  >({});
   const [floatingDateLabel, setFloatingDateLabel] = useState("");
   const [showFloatingDate, setShowFloatingDate] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -1600,6 +1743,309 @@ export default function RoomChatScreen() {
   } | null>(null);
 
   const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+
+  const visibleMessages = useMemo(
+    () => messages.filter((message) => !hiddenMessageIds.has(message.id)),
+    [hiddenMessageIds, messages],
+  );
+
+  const pinnedMessages = useMemo(
+    () =>
+      visibleMessages
+        .filter(
+          (message) =>
+            Boolean(message.isPinned) &&
+            !message.adminDeletedAt &&
+            message.messageType !== "admin_deleted",
+        )
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    [visibleMessages],
+  );
+
+  const timelineItems = useMemo<RoomTimelineItem[]>(() => {
+    const items: RoomTimelineItem[] = [
+      ...visibleMessages.map((message) => ({
+        kind: "message" as const,
+        key: `message:${message.id}`,
+        timestamp: Date.parse(message.createdAt) || 0,
+        message,
+      })),
+      ...roomPolls.map((poll) => ({
+        kind: "poll" as const,
+        key: `poll:${poll.id}`,
+        timestamp: Date.parse(poll.created_at) || 0,
+        poll,
+      })),
+      ...roomEvents.map((event) => ({
+        kind: "event" as const,
+        key: `event:${event.id}`,
+        timestamp:
+          Date.parse(event.created_at) || Date.parse(event.starts_at) || 0,
+        event,
+      })),
+    ];
+    return items.sort(
+      (a, b) => a.timestamp - b.timestamp || a.key.localeCompare(b.key),
+    );
+  }, [roomEvents, roomPolls, visibleMessages]);
+
+  const loadRoomActivities = useCallback(async () => {
+    if (!roomId) return;
+    try {
+      const [pollResult, eventResult] = await Promise.all([
+        (supabase as any)
+          .from("room_polls")
+          .select("*")
+          .eq("room_id", roomId)
+          .order("created_at", { ascending: false })
+          .limit(100),
+        (supabase as any)
+          .from("room_events")
+          .select("*")
+          .eq("room_id", roomId)
+          .order("created_at", { ascending: false })
+          .limit(100),
+      ]);
+      if (pollResult.error) throw pollResult.error;
+      if (eventResult.error) throw eventResult.error;
+
+      const rawPolls: Record<string, any>[] = pollResult.data || [];
+      const rawEvents: Record<string, any>[] = eventResult.data || [];
+      const pollIds = rawPolls.map((poll) => String(poll.id)).filter(Boolean);
+      const eventIds = rawEvents
+        .map((event) => String(event.id))
+        .filter(Boolean);
+      let optionRows: Record<string, any>[] = [];
+      let voteRows: Record<string, any>[] = [];
+      let rsvpRows: Record<string, any>[] = [];
+
+      const [pollChildren, eventChildren] = await Promise.all([
+        pollIds.length
+          ? Promise.all([
+              (supabase as any)
+                .from("room_poll_options")
+                .select("*")
+                .in("poll_id", pollIds)
+                .order("sort_order", { ascending: true }),
+              (supabase as any)
+                .from("room_poll_votes")
+                .select("poll_id,option_id,user_id")
+                .in("poll_id", pollIds),
+            ])
+          : Promise.resolve(null),
+        eventIds.length
+          ? (supabase as any)
+              .from("room_event_rsvps")
+              .select("event_id,user_id,response")
+              .in("event_id", eventIds)
+          : Promise.resolve(null),
+      ]);
+
+      if (pollChildren) {
+        const [optionsResult, votesResult] = pollChildren;
+        if (optionsResult.error) throw optionsResult.error;
+        if (votesResult.error) throw votesResult.error;
+        optionRows = optionsResult.data || [];
+        voteRows = votesResult.data || [];
+      }
+      if (eventChildren) {
+        if (eventChildren.error) throw eventChildren.error;
+        rsvpRows = eventChildren.data || [];
+      }
+
+      setRoomPolls(
+        rawPolls.map((poll) => ({
+          ...poll,
+          options: optionRows.filter((option) => option.poll_id === poll.id),
+          votes: voteRows.filter((vote) => vote.poll_id === poll.id),
+        })) as RoomPollData[],
+      );
+
+      const currentUserId = userIdRef.current;
+      setRoomEvents(
+        rawEvents.map((event) => {
+          const rsvps = rsvpRows.filter((rsvp) => rsvp.event_id === event.id);
+          return {
+            ...event,
+            rsvps,
+            myResponse:
+              rsvps.find((rsvp) => rsvp.user_id === currentUserId)?.response ??
+              null,
+          };
+        }) as RoomEventData[],
+      );
+    } catch (error) {
+      console.warn(
+        "[1Go Room Chat] Could not refresh room polls/events:",
+        error,
+      );
+    }
+  }, [roomId]);
+
+  useEffect(() => {
+    if (!roomId) return;
+    void loadRoomActivities();
+    const interval = setInterval(() => void loadRoomActivities(), 15000);
+    let refreshTimeout: ReturnType<typeof setTimeout> | null = null;
+    const requestRefresh = () => {
+      if (refreshTimeout) clearTimeout(refreshTimeout);
+      refreshTimeout = setTimeout(() => void loadRoomActivities(), 180);
+    };
+    const channel = supabase
+      .channel(`room-activities-${roomId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "room_polls",
+          filter: `room_id=eq.${roomId}`,
+        },
+        requestRefresh,
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "room_events",
+          filter: `room_id=eq.${roomId}`,
+        },
+        requestRefresh,
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "room_poll_options" },
+        requestRefresh,
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "room_poll_votes" },
+        requestRefresh,
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "room_event_rsvps" },
+        requestRefresh,
+      )
+      .subscribe();
+    return () => {
+      clearInterval(interval);
+      if (refreshTimeout) clearTimeout(refreshTimeout);
+      void supabase.removeChannel(channel);
+    };
+  }, [loadRoomActivities, roomId]);
+
+  useEffect(
+    () => () => {
+      if (highlightedMessageTimeoutRef.current) {
+        clearTimeout(highlightedMessageTimeoutRef.current);
+      }
+    },
+    [],
+  );
+
+  const jumpToMessage = useCallback(
+    (messageId: string) => {
+      const index = timelineItems.findIndex(
+        (entry) => entry.kind === "message" && entry.message.id === messageId,
+      );
+      if (index < 0) return;
+      setHighlightedMessageId(messageId);
+      if (highlightedMessageTimeoutRef.current) {
+        clearTimeout(highlightedMessageTimeoutRef.current);
+      }
+      requestAnimationFrame(() => {
+        listRef.current?.scrollToIndex({
+          index,
+          animated: true,
+          viewPosition: 0.4,
+        });
+      });
+      highlightedMessageTimeoutRef.current = setTimeout(() => {
+        setHighlightedMessageId(null);
+        highlightedMessageTimeoutRef.current = null;
+      }, 2500);
+    },
+    [timelineItems],
+  );
+
+  const voteInChat = useCallback(
+    async (poll: RoomPollData, option: Record<string, any>) => {
+      if (!userIdRef.current) {
+        Alert.alert("Sign in required", "Sign in to vote in this poll.");
+        return;
+      }
+      setActivitySaving(true);
+      try {
+        const { error } = await (supabase as any).rpc("cast_room_poll_vote", {
+          p_poll_id: poll.id,
+          p_option_id: option.id,
+        });
+        if (error) throw error;
+        await loadRoomActivities();
+      } catch (error: any) {
+        Alert.alert("Vote not saved", error?.message || "Please try again.");
+      } finally {
+        setActivitySaving(false);
+      }
+    },
+    [loadRoomActivities],
+  );
+
+  const closePollInChat = useCallback(
+    (poll: RoomPollData) => {
+      if (!isRoomAdmin) return;
+      Alert.alert("Close poll?", "Members will no longer be able to vote.", [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Close poll",
+          style: "destructive",
+          onPress: async () => {
+            setActivitySaving(true);
+            try {
+              const { error } = await (supabase as any).rpc("close_room_poll", {
+                p_poll_id: poll.id,
+              });
+              if (error) throw error;
+              await loadRoomActivities();
+            } catch (error: any) {
+              Alert.alert(
+                "Poll not closed",
+                error?.message || "Please try again.",
+              );
+            } finally {
+              setActivitySaving(false);
+            }
+          },
+        },
+      ]);
+    },
+    [isRoomAdmin, loadRoomActivities],
+  );
+
+  const respondToEventInChat = useCallback(
+    async (event: RoomEventData, response: "going" | "maybe" | "not_going") => {
+      if (!userIdRef.current) {
+        Alert.alert("Sign in required", "Sign in to respond to this event.");
+        return;
+      }
+      setActivitySaving(true);
+      try {
+        const { error } = await (supabase as any).rpc("set_room_event_rsvp", {
+          p_event_id: event.id,
+          p_response: response,
+        });
+        if (error) throw error;
+        await loadRoomActivities();
+      } catch (error: any) {
+        Alert.alert("RSVP not saved", error?.message || "Please try again.");
+      } finally {
+        setActivitySaving(false);
+      }
+    },
+    [loadRoomActivities],
+  );
 
   useEffect(() => {
     if (!recording) {
@@ -1652,6 +2098,22 @@ export default function RoomChatScreen() {
   /* ------------------------------------------------------------------------ */
 
   const getCurrentUser = useCallback(async () => {
+    // getSession() reads the already-restored local session and avoids an
+    // extra network round-trip on every room open.
+    const {
+      data: { session },
+      error: sessionError,
+    } = await supabase.auth.getSession();
+
+    if (sessionError) {
+      throw sessionError;
+    }
+
+    if (session?.user?.id) {
+      return session.user.id;
+    }
+
+    // Fall back to server validation only when no local session is present.
     const {
       data: { user },
       error,
@@ -1745,6 +2207,67 @@ export default function RoomChatScreen() {
     [],
   );
 
+  const resolveRoomImage = useCallback(async (value: string | null) => {
+    if (!value) {
+      return null;
+    }
+
+    const rawValue = value.trim();
+    if (!rawValue) {
+      return null;
+    }
+
+    let objectPath = rawValue;
+    const storageMarkers = [
+      `/storage/v1/object/public/${STORAGE_BUCKET}/`,
+      `/storage/v1/object/sign/${STORAGE_BUCKET}/`,
+      `/storage/v1/object/authenticated/${STORAGE_BUCKET}/`,
+    ];
+    let isRoomStorageUrl = false;
+
+    for (const marker of storageMarkers) {
+      const markerIndex = rawValue.indexOf(marker);
+      if (markerIndex >= 0) {
+        objectPath = rawValue.slice(markerIndex + marker.length).split("?")[0];
+        isRoomStorageUrl = true;
+        break;
+      }
+    }
+
+    if (/^https?:\/\//i.test(rawValue) && !isRoomStorageUrl) {
+      return rawValue;
+    }
+
+    try {
+      objectPath = decodeURIComponent(objectPath);
+    } catch {
+      // Keep the original storage path if it is not URI-encoded.
+    }
+
+    if (objectPath.startsWith(`${STORAGE_BUCKET}/`)) {
+      objectPath = objectPath.slice(STORAGE_BUCKET.length + 1);
+    }
+
+    if (!objectPath) {
+      return null;
+    }
+
+    const { data, error } = await supabase.storage
+      .from(STORAGE_BUCKET)
+      .createSignedUrl(objectPath, SIGNED_URL_SECONDS);
+
+    if (error || !data?.signedUrl) {
+      console.warn(
+        "Unable to resolve room image:",
+        error?.message || objectPath,
+      );
+      return null;
+    }
+
+    void Image.prefetch(data.signedUrl).catch(() => undefined);
+    return data.signedUrl;
+  }, []);
+
   const hydrateProfileAvatars = useCallback(async (ids: string[]) => {
     const uniqueIds = [...new Set(ids.filter(Boolean))];
 
@@ -1809,6 +2332,8 @@ export default function RoomChatScreen() {
         typeof row.message_body === "string" ? row.message_body : null,
       );
 
+      const adminDeletedAt =
+        typeof row.admin_deleted_at === "string" ? row.admin_deleted_at : null;
       const mediaPath =
         typeof row.media_url === "string" && row.media_url.trim()
           ? row.media_url.trim()
@@ -1836,9 +2361,13 @@ export default function RoomChatScreen() {
 
         senderAvatar: getProfileAvatar(profile),
 
-        messageType: String(row.message_type || "text"),
+        messageType: adminDeletedAt
+          ? "admin_deleted"
+          : String(row.message_type || "text"),
 
         messageBody: decodedBody.body,
+        isPinned: Boolean(row.is_pinned),
+        adminDeletedAt,
 
         mediaPath,
 
@@ -1940,20 +2469,35 @@ export default function RoomChatScreen() {
 
   const loadRoom = useCallback(
     async (currentUserId: string) => {
+      // Reuse the last rendered room immediately, then refresh it from Supabase.
+      const cachedRoom = roomScreenCache.get(roomId);
+      if (cachedRoom) {
+        setRoom(cachedRoom.room);
+        setRoomName(cachedRoom.roomName);
+        setRoomDescription(cachedRoom.roomDescription);
+        setRoomImage(cachedRoom.imageUrl);
+        setParticipantCount(cachedRoom.participantCount);
+        setIsMember(cachedRoom.isMember);
+        setMessages(cachedRoom.messages);
+        setLoading(false);
+      }
+
       const [
         roomResult,
         membershipResult,
         participantResult,
         roomMembersResult,
         messagesResult,
+        pinnedMessagesResult,
       ] = await Promise.all([
         supabase.from("rooms").select("*").eq("id", roomId).maybeSingle(),
 
         supabase
           .from("room_members")
-          .select("user_id")
+          .select("user_id,role,status")
           .eq("room_id", roomId)
           .eq("user_id", currentUserId)
+          .or("status.is.null,status.in.(active,muted)")
           .maybeSingle(),
 
         supabase
@@ -1962,9 +2506,14 @@ export default function RoomChatScreen() {
             count: "exact",
             head: true,
           })
-          .eq("room_id", roomId),
+          .eq("room_id", roomId)
+          .or("status.is.null,status.in.(active,muted)"),
 
-        supabase.from("room_members").select("user_id").eq("room_id", roomId),
+        supabase
+          .from("room_members")
+          .select("user_id")
+          .eq("room_id", roomId)
+          .or("status.is.null,status.in.(active,muted)"),
 
         supabase
           .from("room_messages")
@@ -1975,6 +2524,15 @@ export default function RoomChatScreen() {
             ascending: true,
           })
           .limit(MAX_MESSAGES),
+
+        (supabase as any)
+          .from("room_messages")
+          .select("*")
+          .eq("room_id", roomId)
+          .eq("is_pinned", true)
+          .is("deleted_at", null)
+          .order("created_at", { ascending: true })
+          .limit(500),
       ]);
 
       if (roomResult.error) {
@@ -2001,15 +2559,63 @@ export default function RoomChatScreen() {
 
       setRoomDescription(getRoomDescription(roomData));
 
-      setRoomImage(getRoomImage(roomData));
+      const roomImageValue = getRoomImage(roomData);
+      const directRoomImage =
+        roomImageValue &&
+        /^https?:\/\//i.test(roomImageValue) &&
+        !roomImageValue.includes(
+          `/storage/v1/object/public/${STORAGE_BUCKET}/`,
+        ) &&
+        !roomImageValue.includes(
+          `/storage/v1/object/sign/${STORAGE_BUCKET}/`,
+        ) &&
+        !roomImageValue.includes(
+          `/storage/v1/object/authenticated/${STORAGE_BUCKET}/`,
+        )
+          ? roomImageValue
+          : null;
+      setRoomImage(directRoomImage);
+      if (roomImageValue) {
+        const requestRoomId = roomId;
+        void resolveRoomImage(roomImageValue).then((url) => {
+          if (mountedRef.current && requestRoomId === roomId) {
+            setRoomImage(url);
+          }
+        });
+      }
 
       setIsMember(Boolean(membershipResult.data));
+      setIsRoomAdmin(
+        String(roomData.creator_id || "") === currentUserId ||
+          ["admin", "moderator", "owner"].includes(
+            String((membershipResult.data as any)?.role || ""),
+          ),
+      );
 
       if (typeof participantResult.count === "number") {
         setParticipantCount(participantResult.count);
       }
 
-      const rows = (messagesResult.data || []) as Record<string, any>[];
+      const recentRows = (messagesResult.data || []) as Record<string, any>[];
+      const rowsById = new Map<string, Record<string, any>>(
+        recentRows.map((row) => [String(row.id), row]),
+      );
+      if (pinnedMessagesResult.error) {
+        console.warn(
+          "Pinned room messages could not be loaded separately:",
+          pinnedMessagesResult.error.message,
+        );
+      } else {
+        for (const row of (pinnedMessagesResult.data || []) as Record<
+          string,
+          any
+        >[]) {
+          rowsById.set(String(row.id), row);
+        }
+      }
+      const rows = Array.from(rowsById.values()).sort((a, b) =>
+        String(a.created_at || "").localeCompare(String(b.created_at || "")),
+      );
 
       const senderIds = rows
         .map((row) => String(row.sender_id || ""))
@@ -2029,7 +2635,112 @@ export default function RoomChatScreen() {
         .map((row) => mapRow(row, currentUserId))
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
-      setMessages(resolveReplyReferences(basicMessages));
+      const visibleBasicMessages = resolveReplyReferences(basicMessages);
+      setMessages(visibleBasicMessages);
+
+      const messageIds = visibleBasicMessages
+        .map((message) => message.id)
+        .filter((id) => !id.startsWith("local-"));
+      if (messageIds.length) {
+        const [reactionResult, receiptResult] = await Promise.all([
+          (supabase as any)
+            .from("room_message_reactions")
+            .select("message_id,user_id,reaction")
+            .in("message_id", messageIds),
+          (supabase as any)
+            .from("room_message_receipts")
+            .select("message_id,user_id,delivered_at,read_at")
+            .in("message_id", messageIds),
+        ]);
+        if (!reactionResult.error) {
+          const summary: Record<string, Record<string, number>> = {};
+          const mine: Record<string, string[]> = {};
+          for (const row of (reactionResult.data || []) as any[]) {
+            const messageId = String(row.message_id || "");
+            const emoji = String(row.reaction || "");
+            if (!messageId || !emoji) continue;
+            summary[messageId] ??= {};
+            summary[messageId][emoji] = (summary[messageId][emoji] || 0) + 1;
+            if (String(row.user_id) === currentUserId) {
+              mine[messageId] ??= [];
+              mine[messageId].push(emoji);
+            }
+          }
+          const summaryForUi: Record<string, string[]> = {};
+          Object.entries(summary).forEach(([messageId, counts]) => {
+            summaryForUi[messageId] = Object.entries(counts).map(
+              ([emoji, count]) => (count > 1 ? `${emoji} ${count}` : emoji),
+            );
+          });
+          setMessageReactions(summaryForUi);
+          setUserMessageReactions(mine);
+        }
+        if (!receiptResult.error) {
+          const seen: Record<string, Set<string>> = {};
+          const delivered: Record<string, Set<string>> = {};
+          for (const row of (receiptResult.data || []) as any[]) {
+            if (String(row.user_id) === currentUserId) continue;
+            const messageId = String(row.message_id || "");
+            if (!messageId) continue;
+            if (row.delivered_at) {
+              delivered[messageId] ??= new Set<string>();
+              delivered[messageId].add(String(row.user_id));
+            }
+            if (row.read_at) {
+              seen[messageId] ??= new Set<string>();
+              seen[messageId].add(String(row.user_id));
+            }
+          }
+          const readCounts: Record<string, number> = {};
+          const deliveredCounts: Record<string, number> = {};
+          Object.entries(seen).forEach(([messageId, users]) => {
+            readCounts[messageId] = users.size;
+          });
+          Object.entries(delivered).forEach(([messageId, users]) => {
+            deliveredCounts[messageId] = users.size;
+          });
+          setMessageReadBy(readCounts);
+          setMessageDeliveredTo(deliveredCounts);
+        }
+        const receiptRows = visibleBasicMessages
+          .filter(
+            (message) =>
+              message.senderId !== currentUserId && !message.isOptimistic,
+          )
+          .map((message) => ({
+            room_id: roomId,
+            message_id: message.id,
+            user_id: currentUserId,
+            delivered_at: new Date().toISOString(),
+            read_at: null,
+          }));
+        if (receiptRows.length) {
+          const { error: receiptWriteError } = await (supabase as any)
+            .from("room_message_receipts")
+            .upsert(receiptRows, {
+              onConflict: "message_id,user_id",
+              ignoreDuplicates: true,
+            });
+          if (receiptWriteError)
+            console.warn(
+              "Unable to save room delivery receipts:",
+              receiptWriteError.message,
+            );
+        }
+      }
+      roomScreenCache.set(roomId, {
+        room: roomData,
+        roomName: getRoomName(roomData),
+        roomDescription: getRoomDescription(roomData),
+        participantCount:
+          typeof participantResult.count === "number"
+            ? participantResult.count
+            : 0,
+        isMember: Boolean(membershipResult.data),
+        imageUrl: directRoomImage,
+        messages: visibleBasicMessages,
+        savedAt: Date.now(),
+      });
 
       /*
        * Profile names/avatars resolve
@@ -2042,6 +2753,31 @@ export default function RoomChatScreen() {
 
         if (!mountedRef.current) {
           return;
+        }
+
+        const cachedProfileMessages = basicMessages.map((message) => {
+          const profile = profileCacheRef.current[message.senderId];
+          if (!profile) return message;
+          return {
+            ...message,
+            senderName:
+              message.senderId === currentUserId
+                ? "You"
+                : getProfileName(profile),
+            senderUsername:
+              message.senderId === currentUserId
+                ? null
+                : getProfileUsername(profile),
+            senderAvatar: getProfileAvatar(profile),
+          };
+        });
+        const existingCache = roomScreenCache.get(roomId);
+        if (existingCache) {
+          roomScreenCache.set(roomId, {
+            ...existingCache,
+            messages: resolveReplyReferences(cachedProfileMessages),
+            savedAt: Date.now(),
+          });
         }
 
         setMessages((current) =>
@@ -2105,6 +2841,7 @@ export default function RoomChatScreen() {
       loadProfiles,
       mapRow,
       resolveReplyReferences,
+      resolveRoomImage,
       roomId,
     ],
   );
@@ -2191,6 +2928,28 @@ export default function RoomChatScreen() {
 
               return [...current, incoming];
             });
+
+            if (incoming.senderId !== currentUserId && !incoming.isOptimistic) {
+              void (supabase as any)
+                .from("room_message_receipts")
+                .upsert(
+                  {
+                    room_id: roomId,
+                    message_id: incoming.id,
+                    user_id: currentUserId,
+                    delivered_at: new Date().toISOString(),
+                    read_at: null,
+                  },
+                  { onConflict: "message_id,user_id", ignoreDuplicates: true },
+                )
+                .then((result: { error: { message: string } | null }) => {
+                  if (result.error)
+                    console.warn(
+                      "Unable to mark room message as delivered:",
+                      result.error.message,
+                    );
+                });
+            }
 
             if (
               ["image", "video", "audio"].includes(incoming.messageType) &&
@@ -2363,6 +3122,86 @@ export default function RoomChatScreen() {
           }
         },
       )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "room_message_reactions",
+          filter: `room_id=eq.${roomId}`,
+        },
+        async () => {
+          const currentUserId = userIdRef.current;
+          const { data, error } = await (supabase as any)
+            .from("room_message_reactions")
+            .select("message_id,user_id,reaction")
+            .eq("room_id", roomId);
+          if (error) return;
+          const summary: Record<string, Record<string, number>> = {};
+          const mine: Record<string, string[]> = {};
+          for (const row of (data || []) as any[]) {
+            const messageId = String(row.message_id || "");
+            const emoji = String(row.reaction || "");
+            if (!messageId || !emoji) continue;
+            summary[messageId] ??= {};
+            summary[messageId][emoji] = (summary[messageId][emoji] || 0) + 1;
+            if (String(row.user_id) === currentUserId) {
+              mine[messageId] ??= [];
+              mine[messageId].push(emoji);
+            }
+          }
+          const summaryForUi: Record<string, string[]> = {};
+          Object.entries(summary).forEach(([messageId, counts]) => {
+            summaryForUi[messageId] = Object.entries(counts).map(
+              ([emoji, count]) => (count > 1 ? `${emoji} ${count}` : emoji),
+            );
+          });
+          setMessageReactions(summaryForUi);
+          setUserMessageReactions(mine);
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "room_message_receipts",
+          filter: `room_id=eq.${roomId}`,
+        },
+        async () => {
+          const currentUserId = userIdRef.current;
+          const { data, error } = await (supabase as any)
+            .from("room_message_receipts")
+            .select("message_id,user_id,delivered_at,read_at")
+            .eq("room_id", roomId);
+          if (error) return;
+          const seen: Record<string, Set<string>> = {};
+          const delivered: Record<string, Set<string>> = {};
+          for (const row of (data || []) as any[]) {
+            if (String(row.user_id) === currentUserId) continue;
+            const messageId = String(row.message_id || "");
+            if (!messageId) continue;
+            if (row.delivered_at) {
+              delivered[messageId] ??= new Set<string>();
+              delivered[messageId].add(String(row.user_id));
+            }
+            if (row.read_at) {
+              seen[messageId] ??= new Set<string>();
+              seen[messageId].add(String(row.user_id));
+            }
+          }
+          const counts: Record<string, number> = {};
+          const deliveredCounts: Record<string, number> = {};
+          Object.entries(seen).forEach(([messageId, users]) => {
+            counts[messageId] = users.size;
+          });
+          Object.entries(delivered).forEach(([messageId, users]) => {
+            deliveredCounts[messageId] = users.size;
+          });
+          setMessageReadBy(counts);
+          setMessageDeliveredTo(deliveredCounts);
+        },
+      )
       .subscribe();
 
     channelRef.current = channel;
@@ -2390,6 +3229,29 @@ export default function RoomChatScreen() {
         const currentUserId = await getCurrentUser();
 
         userIdRef.current = currentUserId;
+        void loadRoomActivities();
+
+        try {
+          const hiddenKey = `1go:hidden-room-messages:${currentUserId}:${roomId}`;
+          const hiddenJson = await AsyncStorage.getItem(hiddenKey);
+          const parsedHiddenIds = hiddenJson ? JSON.parse(hiddenJson) : [];
+          setHiddenMessageIds(
+            new Set(
+              Array.isArray(parsedHiddenIds)
+                ? parsedHiddenIds.filter(
+                    (value: unknown): value is string =>
+                      typeof value === "string",
+                  )
+                : [],
+            ),
+          );
+        } catch (storageError) {
+          console.warn(
+            "Unable to load locally hidden room messages:",
+            storageError,
+          );
+          setHiddenMessageIds(new Set());
+        }
 
         startRealtime();
 
@@ -2430,13 +3292,46 @@ export default function RoomChatScreen() {
         channelRef.current = null;
       }
     };
-  }, [getCurrentUser, loadRoom, startRealtime]);
+  }, [getCurrentUser, loadRoom, loadRoomActivities, startRealtime]);
 
   useEffect(() => {
     initialScrollDoneRef.current = false;
     isNearBottomRef.current = true;
     setShowJumpToLatest(false);
   }, [roomId]);
+
+  // Keep the warm cache current so returning to an active room shows its latest
+  // messages immediately instead of briefly showing an older conversation.
+  useEffect(() => {
+    if (!room || String(room.id || "") !== roomId) {
+      return;
+    }
+
+    const existingCache = roomScreenCache.get(roomId);
+    if (!existingCache) {
+      return;
+    }
+
+    roomScreenCache.set(roomId, {
+      ...existingCache,
+      room,
+      roomName,
+      roomDescription,
+      participantCount,
+      isMember: Boolean(isMember),
+      imageUrl: roomImage,
+      messages,
+      savedAt: Date.now(),
+    });
+  }, [
+    roomId,
+    room,
+    roomName,
+    roomDescription,
+    participantCount,
+    isMember,
+    messages,
+  ]);
 
   /* ------------------------------------------------------------------------ */
   /* Android hardware back                                                    */
@@ -2542,19 +3437,21 @@ export default function RoomChatScreen() {
   }, [roomId, router]);
 
   /* ------------------------------------------------------------------------ */
-  /* Participant profile placeholder                                         */
+  /* Participant profile navigation                                           */
   /* ------------------------------------------------------------------------ */
 
-  const handleParticipantAvatarPress = useCallback((participantId: string) => {
-    /*
-     * TODO:
-     *
-     * Connect to /profile/[id]
-     * when the final public profile
-     * route is finalized.
-     */
-    void participantId;
-  }, []);
+  const handleParticipantAvatarPress = useCallback(
+    (participantId: string) => {
+      const profileId = String(participantId || "").trim();
+      if (!profileId) return;
+
+      router.push({
+        pathname: "/(app)/profile/[id]",
+        params: { id: profileId },
+      } as any);
+    },
+    [router],
+  );
 
   /* ------------------------------------------------------------------------ */
   /* Search                                                                    */
@@ -2567,7 +3464,7 @@ export default function RoomChatScreen() {
       return [];
     }
 
-    return messages
+    return visibleMessages
       .map((message, index) => {
         const body = message.messageBody || "";
 
@@ -2583,7 +3480,7 @@ export default function RoomChatScreen() {
         return -1;
       })
       .filter((index) => index >= 0);
-  }, [messages, searchQuery]);
+  }, [searchQuery, visibleMessages]);
 
   useEffect(() => {
     setSearchIndex(0);
@@ -2597,13 +3494,19 @@ export default function RoomChatScreen() {
         return;
       }
 
+      const message = visibleMessages[searchMatches[index]];
+      if (!message) return;
+      const timelineIndex = timelineItems.findIndex(
+        (entry) => entry.kind === "message" && entry.message.id === message.id,
+      );
+      if (timelineIndex < 0) return;
       listRef.current?.scrollToIndex({
-        index: searchMatches[index],
+        index: timelineIndex,
         animated: true,
         viewPosition: 0.4,
       });
     },
-    [searchMatches],
+    [searchMatches, timelineItems, visibleMessages],
   );
 
   const searchPrevious = useCallback(() => {
@@ -2698,29 +3601,79 @@ export default function RoomChatScreen() {
   }, [selectedMessage]);
 
   const reactToSelectedMessage = useCallback(
-    (reaction: string) => {
+    async (reaction: string) => {
       const message = selectedMessage;
       const currentUserId = userIdRef.current;
-
-      if (!message || !currentUserId) {
+      if (
+        !message ||
+        !currentUserId ||
+        message.isOptimistic ||
+        message.messageType === "admin_deleted"
+      )
         return;
-      }
-
-      setMessageReactions((current) => {
-        const existing = current[message.id] || [];
-        const next = existing.includes(reaction)
-          ? existing.filter((item) => item !== reaction)
-          : [...existing, reaction];
-
-        return {
-          ...current,
-          [message.id]: next,
-        };
-      });
 
       setSelectedMessage(null);
+      try {
+        const { data: existing, error: lookupError } = await (supabase as any)
+          .from("room_message_reactions")
+          .select("id")
+          .eq("message_id", message.id)
+          .eq("user_id", currentUserId)
+          .eq("reaction", reaction)
+          .maybeSingle();
+        if (lookupError) throw lookupError;
+        if (existing?.id) {
+          const { error } = await (supabase as any)
+            .from("room_message_reactions")
+            .delete()
+            .eq("id", existing.id)
+            .eq("user_id", currentUserId);
+          if (error) throw error;
+        } else {
+          const { error } = await (supabase as any)
+            .from("room_message_reactions")
+            .insert({
+              room_id: roomId,
+              message_id: message.id,
+              user_id: currentUserId,
+              reaction,
+            });
+          if (error) throw error;
+        }
+        const { data: rows, error: reloadError } = await (supabase as any)
+          .from("room_message_reactions")
+          .select("message_id,user_id,reaction")
+          .eq("room_id", roomId);
+        if (reloadError) throw reloadError;
+        const summary: Record<string, Record<string, number>> = {};
+        const mine: Record<string, string[]> = {};
+        for (const row of (rows || []) as any[]) {
+          const messageId = String(row.message_id || "");
+          const emoji = String(row.reaction || "");
+          if (!messageId || !emoji) continue;
+          summary[messageId] ??= {};
+          summary[messageId][emoji] = (summary[messageId][emoji] || 0) + 1;
+          if (String(row.user_id) === currentUserId) {
+            mine[messageId] ??= [];
+            mine[messageId].push(emoji);
+          }
+        }
+        const summaryForUi: Record<string, string[]> = {};
+        Object.entries(summary).forEach(([messageId, counts]) => {
+          summaryForUi[messageId] = Object.entries(counts).map(
+            ([emoji, count]) => (count > 1 ? `${emoji} ${count}` : emoji),
+          );
+        });
+        setMessageReactions(summaryForUi);
+        setUserMessageReactions(mine);
+      } catch (error: any) {
+        Alert.alert(
+          "Reaction not saved",
+          error?.message || "Please try again.",
+        );
+      }
     },
-    [selectedMessage],
+    [roomId, selectedMessage],
   );
 
   const copyMessage = useCallback(async () => {
@@ -2759,51 +3712,61 @@ export default function RoomChatScreen() {
     const message = selectedMessage;
     const currentUserId = userIdRef.current;
 
+    const ownMessage = Boolean(
+      message && currentUserId && message.senderId === currentUserId,
+    );
     if (
       !message ||
       !currentUserId ||
-      message.senderId !== currentUserId ||
-      message.isOptimistic
-    ) {
+      message.isOptimistic ||
+      (!ownMessage && !isRoomAdmin) ||
+      message.messageType === "admin_deleted"
+    )
       return;
-    }
 
     setSelectedMessage(null);
-
     Alert.alert(
-      "Delete message?",
-      "This message will be removed from the room.",
+      ownMessage ? "Delete message?" : "Delete message for everyone?",
+      ownMessage
+        ? "This message will be removed from the room."
+        : "The message will be replaced with a visible admin deletion notice for everyone.",
       [
+        { text: "Cancel", style: "cancel" },
         {
-          text: "Cancel",
-          style: "cancel",
-        },
-        {
-          text: "Delete",
+          text: ownMessage ? "Delete" : "Delete as admin",
           style: "destructive",
           onPress: async () => {
+            if (!ownMessage) {
+              const { error } = await (supabase as any).rpc(
+                "admin_delete_room_message",
+                {
+                  p_message_id: message.id,
+                  p_reason: "Removed by a room admin",
+                },
+              );
+              if (error)
+                Alert.alert(
+                  "Unable to delete message",
+                  error.message || "Please try again.",
+                );
+              return;
+            }
             const previousMessage = message;
-
             setMessages((current) =>
               current.filter((item) => item.id !== previousMessage.id),
             );
-
             const { error } = await supabase
               .from("room_messages")
-              .update({
-                deleted_at: new Date().toISOString(),
-              })
+              .update({ deleted_at: new Date().toISOString() })
               .eq("id", previousMessage.id)
               .eq("room_id", roomId)
               .eq("sender_id", currentUserId);
-
             if (error) {
               setMessages((current) =>
                 [...current, previousMessage].sort((a, b) =>
                   a.createdAt.localeCompare(b.createdAt),
                 ),
               );
-
               Alert.alert(
                 "Unable to delete",
                 error.message || "The message could not be deleted.",
@@ -2813,7 +3776,102 @@ export default function RoomChatScreen() {
         },
       ],
     );
-  }, [roomId, selectedMessage]);
+  }, [isRoomAdmin, roomId, selectedMessage]);
+
+  const toggleSelectedMessagePin = useCallback(async () => {
+    const message = selectedMessage;
+    if (!message || !isRoomAdmin || message.isOptimistic) return;
+    const nextPinned = !message.isPinned;
+    setSelectedMessage(null);
+    const { error } = await (supabase as any).rpc("set_room_message_pinned", {
+      p_message_id: message.id,
+      p_pinned: nextPinned,
+    });
+    if (error) {
+      Alert.alert("Could not update pin", error.message || "Please try again.");
+      return;
+    }
+    setMessages((current) =>
+      current.map((item) =>
+        item.id === message.id ? { ...item, isPinned: nextPinned } : item,
+      ),
+    );
+  }, [isRoomAdmin, selectedMessage]);
+
+  const reportSelectedMessage = useCallback(() => {
+    const message = selectedMessage;
+    if (!message || message.isOptimistic) return;
+    setSelectedMessage(null);
+    Alert.alert(
+      "Report message",
+      "Choose why you are reporting this message.",
+      [
+        {
+          text: "Spam",
+          onPress: () => void submitMessageReport(message, "spam"),
+        },
+        {
+          text: "Harassment",
+          onPress: () => void submitMessageReport(message, "harassment"),
+        },
+        {
+          text: "Scam or harmful link",
+          onPress: () => void submitMessageReport(message, "scam_or_link"),
+        },
+        {
+          text: "Other",
+          onPress: () => void submitMessageReport(message, "other"),
+        },
+        { text: "Cancel", style: "cancel" },
+      ],
+    );
+  }, [selectedMessage]);
+
+  const submitMessageReport = useCallback(
+    async (message: ChatMessage, reason: string) => {
+      const { error } = await (supabase as any).rpc("report_room_content", {
+        p_room_id: roomId,
+        p_message_id: message.id,
+        p_reported_user_id: message.senderId,
+        p_reason: reason,
+        p_details: null,
+      });
+      if (error)
+        Alert.alert("Report not sent", error.message || "Please try again.");
+      else
+        Alert.alert(
+          "Report submitted",
+          "The room moderation team can review this report.",
+        );
+    },
+    [roomId],
+  );
+
+  const deleteMessageForMe = useCallback(async () => {
+    const message = selectedMessage;
+    const currentUserId = userIdRef.current;
+    if (!message || !currentUserId || message.isOptimistic) return;
+
+    setSelectedMessage(null);
+    const nextHiddenIds = new Set(hiddenMessageIds);
+    nextHiddenIds.add(message.id);
+    setHiddenMessageIds(nextHiddenIds);
+
+    try {
+      const hiddenKey = `1go:hidden-room-messages:${currentUserId}:${roomId}`;
+      await AsyncStorage.setItem(hiddenKey, JSON.stringify([...nextHiddenIds]));
+    } catch (error: any) {
+      setHiddenMessageIds((current) => {
+        const restored = new Set(current);
+        restored.delete(message.id);
+        return restored;
+      });
+      Alert.alert(
+        "Could not hide message",
+        error?.message || "The message could not be hidden on this device.",
+      );
+    }
+  }, [hiddenMessageIds, roomId, selectedMessage]);
 
   const forwardMessage = useCallback(() => {
     const message = selectedMessage;
@@ -3162,7 +4220,7 @@ export default function RoomChatScreen() {
   );
 
   const exportChat = useCallback(async () => {
-    const content = messages
+    const content = visibleMessages
       .map((message) => {
         const body =
           message.messageBody ||
@@ -3186,10 +4244,10 @@ export default function RoomChatScreen() {
         error?.message || "The chat could not be exported.",
       );
     }
-  }, [messages, roomName]);
+  }, [roomName, visibleMessages]);
 
   const playChat = useCallback(() => {
-    if (!messages.length) {
+    if (!visibleMessages.length) {
       return;
     }
 
@@ -3203,7 +4261,7 @@ export default function RoomChatScreen() {
 
     playTimerRef.current = setInterval(() => {
       setPlayIndex((current) => {
-        if (current >= messages.length - 1) {
+        if (current >= visibleMessages.length - 1) {
           if (playTimerRef.current) {
             clearInterval(playTimerRef.current);
             playTimerRef.current = null;
@@ -3213,7 +4271,7 @@ export default function RoomChatScreen() {
         return current + 1;
       });
     }, 1800);
-  }, [messages.length]);
+  }, [visibleMessages]);
 
   /* ------------------------------------------------------------------------ */
   /* Text messages                                                            */
@@ -3389,10 +4447,37 @@ export default function RoomChatScreen() {
           current.filter((message) => message.id !== optimisticId),
         );
 
-        Alert.alert(
-          "Message not sent",
-          error?.message || "Something went wrong while sending the message.",
-        );
+        if (error?.code === "PGRST116") {
+          const { data: spamEvent } = await (supabase as any)
+            .from("room_spam_events")
+            .select("action,occurrence")
+            .eq("room_id", roomId)
+            .eq("user_id", currentUserId)
+            .order("created_at", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (spamEvent?.action === "removed") {
+            setIsMember(false);
+            Alert.alert(
+              "Removed from room",
+              "Repeated identical messages were blocked, and you have been removed from this room. The room and its messages remain available to other participants.",
+            );
+            router.replace({
+              pathname: "/(app)/room-info/[id]",
+              params: { id: roomId },
+            } as any);
+          } else {
+            Alert.alert(
+              "Duplicate message blocked",
+              `This repeated message was flagged as spam. Warning ${spamEvent?.occurrence ?? 1}. Continued repeated messages can result in removal from this room.`,
+            );
+          }
+        } else {
+          Alert.alert(
+            "Message not sent",
+            error?.message || "Something went wrong while sending the message.",
+          );
+        }
       }
     },
     [
@@ -3404,6 +4489,7 @@ export default function RoomChatScreen() {
       messages,
       replyingTo,
       roomId,
+      router,
     ],
   );
 
@@ -4012,50 +5098,44 @@ export default function RoomChatScreen() {
 
   const leaveRoom = useCallback(() => {
     setShowMenu(false);
+    setLeaveRoomError("");
+    setLeaveRoomModalMode("confirm");
+  }, []);
 
-    Alert.alert("Leave room?", `You will leave ${roomName}.`, [
-      {
-        text: "Cancel",
-        style: "cancel",
-      },
-      {
-        text: "Leave",
-        style: "destructive",
-        onPress: async () => {
-          const currentUserId = userIdRef.current;
+  const confirmLeaveRoom = useCallback(async () => {
+    const currentUserId = userIdRef.current;
+    if (!currentUserId || !roomId || leaveRoomBusy) return;
 
-          if (!currentUserId) {
-            return;
-          }
+    setLeaveRoomBusy(true);
+    try {
+      const { error } = await supabase.rpc("leave_room", {
+        p_room_id: roomId,
+      });
+      if (error) throw error;
 
-          try {
-            const { error } = await supabase
-              .from("room_members")
-              .delete()
-              .eq("room_id", roomId)
-              .eq("user_id", currentUserId);
+      setIsMember(false);
+      setParticipantCount((value) => Math.max(0, value - 1));
+      roomScreenCache.delete(roomId);
+      setLeaveRoomModalMode(null);
 
-            if (error) {
-              throw error;
-            }
+      if (channelRef.current) {
+        void supabase.removeChannel(channelRef.current);
+        channelRef.current = null;
+      }
 
-            if (channelRef.current) {
-              supabase.removeChannel(channelRef.current);
-
-              channelRef.current = null;
-            }
-
-            router.replace("/(app)/(tabs)/messages");
-          } catch (error: any) {
-            Alert.alert(
-              "Unable to leave room",
-              error?.message || "Something went wrong.",
-            );
-          }
-        },
-      },
-    ]);
-  }, [roomId, roomName, router]);
+      router.replace({
+        pathname: "/(app)/room-info/[id]",
+        params: { id: roomId },
+      });
+    } catch (error: any) {
+      setLeaveRoomError(
+        error?.message || "Something went wrong while leaving this room.",
+      );
+      setLeaveRoomModalMode("error");
+    } finally {
+      setLeaveRoomBusy(false);
+    }
+  }, [leaveRoomBusy, roomId, router]);
 
   const startMessageReplyFromGesture = useCallback((message: ChatMessage) => {
     setEditingMessageId(null);
@@ -4093,10 +5173,14 @@ export default function RoomChatScreen() {
           onLongPress={handleMessageLongPress}
           onSwipeReply={startMessageReplyFromGesture}
           reactions={messageReactions[item.id] || []}
+          readByCount={messageReadBy[item.id] || 0}
+          deliveredToCount={messageDeliveredTo[item.id] || 0}
+          highlighted={highlightedMessageId === item.id}
           dateLabel={
             index === 0 ||
-            getDateSeparatorLabel(messages[index - 1]?.createdAt || "") !==
-              getDateSeparatorLabel(item.createdAt)
+            getDateSeparatorLabel(
+              visibleMessages[index - 1]?.createdAt || "",
+            ) !== getDateSeparatorLabel(item.createdAt)
               ? getDateSeparatorLabel(item.createdAt)
               : undefined
           }
@@ -4109,10 +5193,60 @@ export default function RoomChatScreen() {
       handleParticipantAvatarPress,
       handleMessageLongPress,
       messageReactions,
-      messages,
+      messageDeliveredTo,
+      messageReadBy,
+      visibleMessages,
       openImage,
       screenWidth,
       startMessageReplyFromGesture,
+      highlightedMessageId,
+    ],
+  );
+
+  const renderTimelineItem = useCallback(
+    ({ item }: { item: RoomTimelineItem; index: number }) => {
+      if (item.kind === "message") {
+        const messageIndex = visibleMessages.findIndex(
+          (message) => message.id === item.message.id,
+        );
+        return renderMessage({
+          item: item.message,
+          index: Math.max(0, messageIndex),
+        });
+      }
+      if (item.kind === "poll") {
+        return (
+          <RoomPollCard
+            poll={item.poll}
+            colors={colors}
+            userId={userIdRef.current}
+            isAdmin={isRoomAdmin}
+            disabled={activitySaving}
+            onVote={(poll, option) => void voteInChat(poll, option)}
+            onClose={(poll) => closePollInChat(poll)}
+          />
+        );
+      }
+      return (
+        <RoomEventCard
+          event={item.event}
+          colors={colors}
+          disabled={activitySaving}
+          onRsvp={(event, response) =>
+            void respondToEventInChat(event, response)
+          }
+        />
+      );
+    },
+    [
+      activitySaving,
+      closePollInChat,
+      colors,
+      isRoomAdmin,
+      renderMessage,
+      respondToEventInChat,
+      visibleMessages,
+      voteInChat,
     ],
   );
 
@@ -4122,11 +5256,49 @@ export default function RoomChatScreen() {
 
   const handleViewableMessagesChanged = useRef(
     ({ viewableItems }: { viewableItems: any[] }) => {
-      const first = viewableItems.find((entry) => entry?.item)?.item as
-        ChatMessage | undefined;
+      const visibleMessageEntries = viewableItems
+        .map((entry) => entry?.item as RoomTimelineItem | undefined)
+        .filter(
+          (item): item is Extract<RoomTimelineItem, { kind: "message" }> =>
+            Boolean(item && item.kind === "message"),
+        );
+      const first = visibleMessageEntries[0]?.message;
 
       if (!first) {
         return;
+      }
+
+      const currentUserId = userIdRef.current;
+      const readableMessages = visibleMessageEntries
+        .map((entry) => entry.message)
+        .filter((message): message is ChatMessage =>
+          Boolean(
+            currentUserId &&
+            message.senderId !== currentUserId &&
+            !message.isOptimistic &&
+            !message.id.startsWith("local-"),
+          ),
+        );
+      if (readableMessages.length && currentUserId) {
+        void (supabase as any)
+          .from("room_message_receipts")
+          .upsert(
+            readableMessages.map((message) => ({
+              room_id: message.roomId,
+              message_id: message.id,
+              user_id: currentUserId,
+              delivered_at: new Date().toISOString(),
+              read_at: new Date().toISOString(),
+            })),
+            { onConflict: "message_id,user_id" },
+          )
+          .then((result: { error: { message: string } | null }) => {
+            if (result.error)
+              console.warn(
+                "Unable to save room read receipts:",
+                result.error.message,
+              );
+          });
       }
 
       setFloatingDateLabel(getDateSeparatorLabel(first.createdAt));
@@ -4142,7 +5314,7 @@ export default function RoomChatScreen() {
       const nearBottom = distanceFromBottom <= 90;
 
       isNearBottomRef.current = nearBottom;
-      setShowJumpToLatest(!nearBottom && messages.length > 0);
+      setShowJumpToLatest(!nearBottom && visibleMessages.length > 0);
       setShowFloatingDate(true);
 
       if (floatingDateTimeoutRef.current) {
@@ -4153,7 +5325,7 @@ export default function RoomChatScreen() {
         setShowFloatingDate(false);
       }, 1000);
     },
-    [messages.length],
+    [visibleMessages.length],
   );
 
   const jumpToLatest = useCallback(() => {
@@ -4196,18 +5368,15 @@ export default function RoomChatScreen() {
               cache: "force-cache",
             }}
             style={styles.roomHeaderImage}
+            resizeMode="cover"
+            onError={() => setRoomImage(null)}
           />
         ) : (
-          <View
-            style={[
-              styles.roomHeaderIcon,
-              {
-                backgroundColor: colors.primary,
-              },
-            ]}
-          >
-            <Ionicons name="chatbubbles" size={20} color="#FFFFFF" />
-          </View>
+          <Image
+            source={FALLBACK_AVATAR}
+            style={styles.roomHeaderImage}
+            resizeMode="cover"
+          />
         )}
 
         <View style={styles.roomHeaderText}>
@@ -4773,9 +5942,15 @@ export default function RoomChatScreen() {
                   cache: "force-cache",
                 }}
                 style={styles.joinImage}
+                resizeMode="cover"
+                onError={() => setRoomImage(null)}
               />
             ) : (
-              <Ionicons name="chatbubbles" size={36} color="#FFFFFF" />
+              <Image
+                source={FALLBACK_AVATAR}
+                style={styles.joinImage}
+                resizeMode="cover"
+              />
             )}
           </View>
 
@@ -4831,11 +6006,126 @@ export default function RoomChatScreen() {
           keyboardVerticalOffset={0}
         >
           <View style={styles.messageListWrap}>
+            {pinnedMessages.length > 0 ? (
+              <View
+                style={[
+                  styles.pinnedMessagesPanel,
+                  {
+                    backgroundColor: colors.surface,
+                    borderColor: colors.border,
+                  },
+                ]}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    pinnedMessagesExpanded
+                      ? "Collapse pinned messages"
+                      : "Show pinned messages"
+                  }
+                  onPress={() =>
+                    setPinnedMessagesExpanded((current) => !current)
+                  }
+                  style={styles.pinnedMessagesHeading}
+                >
+                  <Ionicons name="pin" size={16} color={colors.primary} />
+                  <Text
+                    style={[
+                      styles.pinnedMessagesTitle,
+                      { color: colors.textPrimary },
+                    ]}
+                  >
+                    Pinned messages
+                  </Text>
+                  <View
+                    style={[
+                      styles.pinnedCountBadge,
+                      { backgroundColor: `${colors.primary}18` },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.pinnedCountText,
+                        { color: colors.primary },
+                      ]}
+                    >
+                      {pinnedMessages.length}
+                    </Text>
+                  </View>
+                  <Ionicons
+                    name={
+                      pinnedMessagesExpanded ? "chevron-up" : "chevron-down"
+                    }
+                    size={17}
+                    color={colors.textSecondary}
+                  />
+                </Pressable>
+                {pinnedMessagesExpanded ? (
+                  <ScrollView
+                    style={styles.pinnedMessagesList}
+                    nestedScrollEnabled
+                    showsVerticalScrollIndicator={pinnedMessages.length > 3}
+                  >
+                    {pinnedMessages.map((message) => (
+                      <Pressable
+                        key={message.id}
+                        onPress={() => jumpToMessage(message.id)}
+                        style={[
+                          styles.pinnedMessageItem,
+                          { borderTopColor: colors.divider },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.pinnedMessageAccent,
+                            { backgroundColor: colors.primary },
+                          ]}
+                        />
+                        <View style={styles.pinnedMessageTextWrap}>
+                          <Text
+                            style={[
+                              styles.pinnedMessageSender,
+                              { color: colors.primary },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {message.senderName || "Member"}
+                          </Text>
+                          <Text
+                            style={[
+                              styles.pinnedMessagePreview,
+                              { color: colors.textSecondary },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {message.messageBody?.trim() ||
+                              (message.messageType === "image"
+                                ? "Photo"
+                                : message.messageType === "video"
+                                  ? "Video"
+                                  : message.messageType === "audio"
+                                    ? "Voice message"
+                                    : message.messageType === "file"
+                                      ? "File"
+                                      : "Message")}
+                          </Text>
+                        </View>
+                        <Ionicons
+                          name="arrow-forward-circle-outline"
+                          size={19}
+                          color={colors.textSecondary}
+                        />
+                      </Pressable>
+                    ))}
+                  </ScrollView>
+                ) : null}
+              </View>
+            ) : null}
             <FlatList
               ref={listRef}
-              data={messages}
-              keyExtractor={(item) => item.id}
-              renderItem={renderMessage}
+              data={timelineItems}
+              keyExtractor={(item) => item.key}
+              renderItem={renderTimelineItem}
               showsVerticalScrollIndicator={false}
               keyboardShouldPersistTaps="handled"
               removeClippedSubviews={false}
@@ -4847,7 +6137,7 @@ export default function RoomChatScreen() {
               onViewableItemsChanged={handleViewableMessagesChanged}
               onScroll={handleMessagesScroll}
               onContentSizeChange={() => {
-                if (!initialScrollDoneRef.current && messages.length) {
+                if (!initialScrollDoneRef.current && timelineItems.length) {
                   initialScrollDoneRef.current = true;
                   requestAnimationFrame(() => {
                     listRef.current?.scrollToEnd({ animated: false });
@@ -4935,7 +6225,19 @@ export default function RoomChatScreen() {
             ) : null}
 
             {showFloatingDate && floatingDateLabel ? (
-              <View style={styles.floatingDateWrap}>
+              <View
+                style={[
+                  styles.floatingDateWrap,
+                  {
+                    top:
+                      pinnedMessages.length > 0
+                        ? pinnedMessagesExpanded
+                          ? 205
+                          : 52
+                        : 10,
+                  },
+                ]}
+              >
                 <View
                   style={[
                     styles.floatingDatePill,
@@ -4986,6 +6288,198 @@ export default function RoomChatScreen() {
       )}
 
       {/* ------------------------------------------------------------------ */}
+      {/* Themed leave-room confirmation                                      */}
+      {/* ------------------------------------------------------------------ */}
+
+      <Modal
+        visible={leaveRoomModalMode !== null}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => {
+          if (!leaveRoomBusy) setLeaveRoomModalMode(null);
+        }}
+      >
+        <View
+          style={{
+            flex: 1,
+            justifyContent: "flex-end",
+            backgroundColor: "rgba(0,0,0,0.48)",
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close leave room dialog"
+            style={{
+              position: "absolute",
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+            }}
+            onPress={() => {
+              if (!leaveRoomBusy) setLeaveRoomModalMode(null);
+            }}
+          />
+          <View
+            style={{
+              backgroundColor: colors.surface,
+              borderColor: colors.border,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderTopLeftRadius: 24,
+              borderTopRightRadius: 24,
+              paddingHorizontal: 22,
+              paddingTop: 12,
+              paddingBottom: Math.max(insets.bottom, 12) + 18,
+            }}
+          >
+            <View
+              style={{
+                width: 42,
+                height: 4,
+                borderRadius: 2,
+                alignSelf: "center",
+                backgroundColor: colors.border,
+                marginBottom: 18,
+              }}
+            />
+            <View
+              style={{
+                width: 48,
+                height: 48,
+                borderRadius: 16,
+                backgroundColor: colors.disabledBackground,
+                alignItems: "center",
+                justifyContent: "center",
+                alignSelf: "center",
+                marginBottom: 12,
+              }}
+            >
+              <Ionicons
+                name={
+                  leaveRoomModalMode === "confirm"
+                    ? "exit-outline"
+                    : "alert-circle-outline"
+                }
+                size={24}
+                color={
+                  leaveRoomModalMode === "confirm"
+                    ? colors.primary
+                    : colors.textSecondary
+                }
+              />
+            </View>
+            <Text
+              style={{
+                color: colors.textPrimary,
+                fontSize: 19,
+                fontWeight: "900",
+                textAlign: "center",
+              }}
+            >
+              {leaveRoomModalMode === "confirm"
+                ? `Leave ${roomName}?`
+                : "Could not leave room"}
+            </Text>
+            <Text
+              style={{
+                color: colors.textSecondary,
+                fontSize: 13.5,
+                lineHeight: 20,
+                textAlign: "center",
+                marginTop: 8,
+              }}
+            >
+              {leaveRoomModalMode === "confirm"
+                ? `You will no longer be a participant. The room and its messages will remain available to other members. You can rejoin unless the room creator has banned you.`
+                : leaveRoomError}
+            </Text>
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 22 }}>
+              {leaveRoomModalMode === "confirm" ? (
+                <>
+                  <Pressable
+                    disabled={leaveRoomBusy}
+                    onPress={() => setLeaveRoomModalMode(null)}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      minHeight: 47,
+                      borderRadius: 14,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      opacity: pressed || leaveRoomBusy ? 0.7 : 1,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        color: colors.textPrimary,
+                        fontSize: 14,
+                        fontWeight: "800",
+                      }}
+                    >
+                      Cancel
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    disabled={leaveRoomBusy}
+                    onPress={() => void confirmLeaveRoom()}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      minHeight: 47,
+                      borderRadius: 14,
+                      backgroundColor: colors.primary,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexDirection: "row",
+                      opacity: pressed || leaveRoomBusy ? 0.7 : 1,
+                    })}
+                  >
+                    {leaveRoomBusy ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : null}
+                    <Text
+                      style={{
+                        color: "#FFFFFF",
+                        fontSize: 14,
+                        fontWeight: "800",
+                        marginLeft: leaveRoomBusy ? 7 : 0,
+                      }}
+                    >
+                      Leave room
+                    </Text>
+                  </Pressable>
+                </>
+              ) : (
+                <Pressable
+                  onPress={() => setLeaveRoomModalMode(null)}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minHeight: 47,
+                    borderRadius: 14,
+                    backgroundColor: colors.primary,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: "#FFFFFF",
+                      fontSize: 14,
+                      fontWeight: "800",
+                    }}
+                  >
+                    Okay
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ------------------------------------------------------------------ */}
       {/* Message actions                                                      */}
       {/* ------------------------------------------------------------------ */}
 
@@ -5027,7 +6521,7 @@ export default function RoomChatScreen() {
                     "🤔",
                   ].map((reaction) => {
                     const active = (
-                      messageReactions[selectedMessage.id] || []
+                      userMessageReactions[selectedMessage.id] || []
                     ).includes(reaction);
                     return (
                       <TouchableOpacity
@@ -5090,6 +6584,47 @@ export default function RoomChatScreen() {
                   </>
                 ) : null}
 
+                {isRoomAdmin &&
+                selectedMessage.senderId !== userIdRef.current &&
+                !selectedMessage.isOptimistic &&
+                selectedMessage.messageType !== "admin_deleted" ? (
+                  <MenuOption
+                    icon="shield-half-outline"
+                    label="Delete for everyone (admin)"
+                    colors={colors}
+                    destructive
+                    onPress={deleteMessage}
+                  />
+                ) : null}
+                {isRoomAdmin &&
+                !selectedMessage.isOptimistic &&
+                selectedMessage.messageType !== "admin_deleted" ? (
+                  <MenuOption
+                    icon="pin-outline"
+                    label={
+                      selectedMessage.isPinned ? "Unpin message" : "Pin message"
+                    }
+                    colors={colors}
+                    onPress={() => void toggleSelectedMessagePin()}
+                  />
+                ) : null}
+                {!selectedMessage.isOptimistic &&
+                selectedMessage.messageType !== "admin_deleted" ? (
+                  <MenuOption
+                    icon="flag-outline"
+                    label="Report message"
+                    colors={colors}
+                    destructive
+                    onPress={reportSelectedMessage}
+                  />
+                ) : null}
+                <MenuOption
+                  icon="trash-outline"
+                  label="Delete for me"
+                  colors={colors}
+                  onPress={() => void deleteMessageForMe()}
+                />
+
                 <MenuOption
                   icon="copy-outline"
                   label="Copy"
@@ -5123,7 +6658,8 @@ export default function RoomChatScreen() {
       <Modal
         visible={showMenu}
         transparent
-        animationType="fade"
+        animationType="slide"
+        statusBarTranslucent
         onRequestClose={() => setShowMenu(false)}
       >
         <Pressable
@@ -5137,10 +6673,18 @@ export default function RoomChatScreen() {
               {
                 backgroundColor: colors.surface,
                 borderColor: colors.border,
-                top: insets.top + 54,
+                paddingBottom: Math.max(insets.bottom, 12) + 10,
               },
             ]}
           >
+            <View style={styles.menuSheetHandleWrap}>
+              <View
+                style={[
+                  styles.menuSheetHandle,
+                  { backgroundColor: colors.border },
+                ]}
+              />
+            </View>
             <Text
               style={[
                 styles.menuTitle,
@@ -5192,14 +6736,52 @@ export default function RoomChatScreen() {
             />
 
             <MenuOption
-              icon="call-outline"
-              label="Request a call"
+              icon="bar-chart-outline"
+              label="Polls and voting"
               colors={colors}
               onPress={() => {
                 setShowMenu(false);
-                requestCall("voice");
+                router.push({
+                  pathname: "/(app)/room-polls/[id]",
+                  params: { id: roomId },
+                } as any);
               }}
             />
+            <MenuOption
+              icon="calendar-outline"
+              label="Room events"
+              colors={colors}
+              onPress={() => {
+                setShowMenu(false);
+                router.push({
+                  pathname: "/(app)/room-events/[id]",
+                  params: { id: roomId },
+                } as any);
+              }}
+            />
+            {room?.allow_voice_calls !== false ? (
+              <MenuOption
+                icon="call-outline"
+                label="Request a voice call"
+                colors={colors}
+                onPress={() => {
+                  setShowMenu(false);
+                  requestCall("voice");
+                }}
+              />
+            ) : null}
+            {room?.room_origin !== "general" &&
+            room?.allow_video_calls === true ? (
+              <MenuOption
+                icon="videocam-outline"
+                label="Request a video call"
+                colors={colors}
+                onPress={() => {
+                  setShowMenu(false);
+                  void requestCall("video");
+                }}
+              />
+            ) : null}
 
             <MenuOption
               icon="information-circle-outline"
@@ -5221,13 +6803,16 @@ export default function RoomChatScreen() {
               ]}
             />
 
-            <MenuOption
-              icon="exit-outline"
-              label="Leave room"
-              colors={colors}
-              destructive
-              onPress={leaveRoom}
-            />
+            {String(room?.creator_id || "") ===
+            String(userIdRef.current || "") ? null : (
+              <MenuOption
+                icon="exit-outline"
+                label="Leave room"
+                colors={colors}
+                destructive
+                onPress={leaveRoom}
+              />
+            )}
           </Pressable>
         </Pressable>
       </Modal>
@@ -5285,7 +6870,7 @@ export default function RoomChatScreen() {
               </TouchableOpacity>
             </View>
 
-            {messages[playIndex] ? (
+            {visibleMessages[playIndex] ? (
               <View
                 style={[
                   styles.playChatMessage,
@@ -5295,22 +6880,22 @@ export default function RoomChatScreen() {
                 <Text
                   style={[styles.playChatSender, { color: colors.primary }]}
                 >
-                  {messages[playIndex].senderName}
+                  {visibleMessages[playIndex].senderName}
                 </Text>
                 <Text
                   style={[styles.playChatBody, { color: colors.textPrimary }]}
                 >
-                  {messages[playIndex].messageBody ||
-                    (messages[playIndex].messageType === "image"
+                  {visibleMessages[playIndex].messageBody ||
+                    (visibleMessages[playIndex].messageType === "image"
                       ? "[Photo]"
-                      : messages[playIndex].messageType === "audio"
+                      : visibleMessages[playIndex].messageType === "audio"
                         ? "[Voice message]"
                         : "[Message]")}
                 </Text>
                 <Text
                   style={[styles.playChatTime, { color: colors.textSecondary }]}
                 >
-                  {formatTime(messages[playIndex].createdAt)}
+                  {formatTime(visibleMessages[playIndex].createdAt)}
                 </Text>
               </View>
             ) : null}
@@ -5318,8 +6903,8 @@ export default function RoomChatScreen() {
             <Text
               style={[styles.playChatProgress, { color: colors.textSecondary }]}
             >
-              {messages.length
-                ? `${playIndex + 1} / ${messages.length}`
+              {visibleMessages.length
+                ? `${playIndex + 1} / ${visibleMessages.length}`
                 : "0 / 0"}
             </Text>
           </Pressable>
@@ -6144,6 +7729,13 @@ const styles = StyleSheet.create({
     fontWeight: "500",
   },
 
+  pinnedMessageBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    marginBottom: 5,
+  },
+  pinnedMessageText: { fontSize: 10, fontWeight: "800" },
   messageReactionSummary: {
     marginTop: 3,
     paddingHorizontal: 5,
@@ -6211,27 +7803,35 @@ const styles = StyleSheet.create({
     maxWidth: 240,
     minWidth: 120,
     marginBottom: 7,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    borderRadius: 9,
-    borderLeftWidth: 3,
+    paddingLeft: 8,
+    paddingRight: 0,
+    paddingVertical: 3,
+    borderRadius: 0,
+    borderLeftWidth: 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
 
   replyPreviewInImageBubble: {
-    margin: 7,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    borderRadius: 9,
-    borderLeftWidth: 3,
+    marginTop: 7,
+    marginHorizontal: 7,
+    marginBottom: 7,
+    paddingLeft: 8,
+    paddingRight: 0,
+    paddingVertical: 3,
+    borderRadius: 0,
+    borderLeftWidth: 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
 
   replyPreviewEmoji: {
     maxWidth: 240,
     marginBottom: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    borderRadius: 9,
-    borderLeftWidth: 3,
+    paddingLeft: 8,
+    paddingRight: 0,
+    paddingVertical: 3,
+    borderRadius: 0,
+    borderLeftWidth: 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
 
   replyPreviewName: {
@@ -6450,6 +8050,50 @@ const styles = StyleSheet.create({
   },
 
   /* Message actions */
+
+  pinnedMessagesPanel: {
+    borderWidth: 1,
+    borderRadius: 14,
+    marginHorizontal: 10,
+    marginTop: 8,
+    marginBottom: 2,
+    overflow: "hidden",
+  },
+  pinnedMessagesHeading: {
+    minHeight: 42,
+    paddingHorizontal: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  pinnedMessagesTitle: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "800",
+  },
+  pinnedCountBadge: {
+    minWidth: 22,
+    height: 22,
+    paddingHorizontal: 6,
+    borderRadius: 11,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pinnedCountText: { fontSize: 11, fontWeight: "800" },
+  pinnedMessagesList: { maxHeight: 156 },
+  pinnedMessageItem: {
+    minHeight: 48,
+    paddingHorizontal: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+  },
+  pinnedMessageAccent: { width: 3, height: 27, borderRadius: 2 },
+  pinnedMessageTextWrap: { flex: 1, minWidth: 0, gap: 2 },
+  pinnedMessageSender: { fontSize: 11, fontWeight: "800" },
+  pinnedMessagePreview: { fontSize: 12, lineHeight: 16 },
 
   messageListWrap: {
     flex: 1,
@@ -6682,17 +8326,36 @@ const styles = StyleSheet.create({
 
   menuBackdrop: {
     flex: 1,
-    backgroundColor: "rgba(0,0,0,0.36)",
+    justifyContent: "flex-end",
+    backgroundColor: "rgba(0,0,0,0.42)",
   },
 
   menu: {
-    position: "absolute",
-    right: 10,
-    width: 245,
-    paddingVertical: 8,
-    borderRadius: 18,
+    width: "100%",
+    maxHeight: "82%",
+    alignSelf: "center",
+    paddingTop: 10,
+    paddingHorizontal: 8,
+    paddingBottom: 18,
+    borderTopLeftRadius: 26,
+    borderTopRightRadius: 26,
+    borderBottomLeftRadius: 0,
+    borderBottomRightRadius: 0,
     borderWidth: 1,
-    elevation: 8,
+    borderBottomWidth: 0,
+    elevation: 12,
+  },
+
+  menuSheetHandleWrap: {
+    height: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  menuSheetHandle: {
+    width: 38,
+    height: 4,
+    borderRadius: 999,
   },
 
   menuTitle: {

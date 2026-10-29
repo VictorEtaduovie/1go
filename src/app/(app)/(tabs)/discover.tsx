@@ -1,10 +1,6 @@
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { Ionicons } from "@expo/vector-icons";
+import { router, useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -20,8 +16,6 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { Ionicons } from "@expo/vector-icons";
-import { router, useFocusEffect } from "expo-router";
 
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
@@ -210,13 +204,45 @@ async function resolveStorageUrl(
   return data.signedUrl;
 }
 
-function isLiveRoom(room: DiscoverRoom) {
+function isEligibleForLive(room: DiscoverRoom) {
   if (room.status !== "active" || room.visibility !== "public") return false;
-  if (room.start_time && new Date(room.start_time).getTime() > Date.now())
+  if (!room.start_time || new Date(room.start_time).getTime() > Date.now()) {
     return false;
+  }
   if (room.room_type === "permanent") return true;
   if (!room.expires_at) return true;
   return new Date(room.expires_at).getTime() > Date.now();
+}
+
+/**
+ * Public-room activity is calculated by a SECURITY DEFINER RPC because room
+ * message RLS can prevent non-members from reading message rows directly.
+ * A room is Live Now only when it has >=8 non-deleted messages in 5 minutes,
+ * >=3 distinct senders in that window, and >=2 messages in the last minute.
+ */
+async function getStrictLiveRoomIds(roomIds: string[]): Promise<Set<string>> {
+  if (!roomIds.length) return new Set();
+
+  const { data, error } = await (supabase as any).rpc(
+    "get_discover_live_rooms",
+    {
+      p_room_ids: roomIds,
+    },
+  );
+
+  if (error) {
+    console.warn(
+      "[1Go Discover] Strict live-room activity unavailable:",
+      error,
+    );
+    return new Set();
+  }
+
+  return new Set(
+    ((data ?? []) as Array<Record<string, unknown>>)
+      .map((row) => String(row.room_id ?? row.id ?? ""))
+      .filter(Boolean),
+  );
 }
 
 function uniqueById<T extends { id: string }>(items: T[]) {
@@ -302,6 +328,12 @@ export default function DiscoverScreen() {
   const [people, setPeople] = useState<Person[]>([]);
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [topics, setTopics] = useState<Topic[]>([]);
+  const [liveRoomIds, setLiveRoomIds] = useState<Set<string>>(new Set());
+  const [joinedRoomIds, setJoinedRoomIds] = useState<Set<string>>(new Set());
+  const [joinedRoomsCheckFailed, setJoinedRoomsCheckFailed] = useState(false);
+  const [categoryScrollOffset, setCategoryScrollOffset] = useState(0);
+  const [categoryContentWidth, setCategoryContentWidth] = useState(0);
+  const [categoryViewportWidth, setCategoryViewportWidth] = useState(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
@@ -321,6 +353,7 @@ export default function DiscoverScreen() {
   );
 
   const scrollRef = useRef<ScrollView>(null);
+  const categoryScrollRef = useRef<ScrollView>(null);
   const searchRequestRef = useRef(0);
 
   const isSmallScreen = height < 700;
@@ -328,15 +361,23 @@ export default function DiscoverScreen() {
   const horizontalPadding = Math.max(18, Math.min(24, width * 0.055));
 
   const liveRooms = useMemo(
-    () => rooms.filter(isLiveRoom).slice(0, 5),
-    [rooms],
+    () =>
+      rooms
+        .filter((room) => isEligibleForLive(room) && liveRoomIds.has(room.id))
+        .slice(0, 5),
+    [rooms, liveRoomIds],
   );
 
   const roomsForYou = useMemo(() => {
+    // Fail closed if membership status could not be verified: never risk showing
+    // a room the user may already have joined in this recommendation section.
+    if (joinedRoomsCheckFailed) return [];
+
     const liveIds = new Set(liveRooms.map((room) => room.id));
-    const nonLive = rooms.filter((room) => !liveIds.has(room.id));
-    return nonLive.length ? nonLive.slice(0, 8) : rooms.slice(0, 8);
-  }, [rooms, liveRooms]);
+    const availableRooms = rooms.filter((room) => !joinedRoomIds.has(room.id));
+    const nonLiveRooms = availableRooms.filter((room) => !liveIds.has(room.id));
+    return (nonLiveRooms.length ? nonLiveRooms : availableRooms).slice(0, 8);
+  }, [rooms, liveRooms, joinedRoomIds, joinedRoomsCheckFailed]);
 
   const runRpc = useCallback(
     async <T,>(fn: string, args: Record<string, unknown>) => {
@@ -392,13 +433,33 @@ export default function DiscoverScreen() {
   const loadDiscovery = useCallback(async () => {
     setErrorMessage("");
 
-    const [roomRows, peopleRows, organizationRows, topicRows] =
-      await Promise.all([
-        runRpc<DiscoverRoom>("get_discover_rooms", { p_limit: 30 }),
-        runRpc<Person>("get_people_to_meet", { p_limit: 12 }),
-        runRpc<Organization>("get_discover_organizations", { p_limit: 12 }),
-        runRpc<Topic>("get_trending_discovery_topics", { p_limit: 8 }),
-      ]);
+    // Each section loads independently so a single unavailable recommendation
+    // RPC does not blank the rest of Discover.
+    const results = await Promise.allSettled([
+      runRpc<DiscoverRoom>("get_discover_rooms", { p_limit: 30 }),
+      runRpc<Person>("get_people_to_meet", { p_limit: 30 }),
+      runRpc<Organization>("get_discover_organizations", { p_limit: 12 }),
+      runRpc<Topic>("get_trending_discovery_topics", { p_limit: 8 }),
+    ]);
+
+    const [roomResult, peopleResult, organizationResult, topicResult] = results;
+    const roomRows = roomResult.status === "fulfilled" ? roomResult.value : [];
+    const peopleRows =
+      peopleResult.status === "fulfilled" ? peopleResult.value : [];
+    const organizationRows =
+      organizationResult.status === "fulfilled" ? organizationResult.value : [];
+    const topicRows =
+      topicResult.status === "fulfilled" ? topicResult.value : [];
+
+    results.forEach((result, index) => {
+      if (result.status === "rejected") {
+        console.warn(
+          "[1Go Discover] Section load failed:",
+          ["rooms", "people", "organizations", "topics"][index],
+          result.reason,
+        );
+      }
+    });
 
     const [resolvedRooms, resolvedPeople, resolvedOrganizations] =
       await Promise.all([
@@ -407,10 +468,86 @@ export default function DiscoverScreen() {
         resolveOrganizationImages(organizationRows),
       ]);
 
+    const eligibleRoomIds = resolvedRooms
+      .filter(isEligibleForLive)
+      .map((room) => room.id);
+    const strictLiveIds = await getStrictLiveRoomIds(eligibleRoomIds);
+
+    let joinedIds = new Set<string>();
+    let membershipCheckFailed = false;
+    try {
+      const { data: authData, error: authError } =
+        await supabase.auth.getUser();
+      if (authError) throw authError;
+      const currentUserId = authData.user?.id;
+
+      if (currentUserId) {
+        const membershipRpc = await (supabase as any).rpc(
+          "get_discover_joined_room_ids",
+        );
+
+        if (!membershipRpc.error && Array.isArray(membershipRpc.data)) {
+          joinedIds = new Set(
+            membershipRpc.data
+              .map((row: any) => String(row.room_id ?? row.id ?? ""))
+              .filter(Boolean),
+          );
+        } else {
+          if (membershipRpc.error) {
+            console.warn(
+              "[1Go Discover] Joined-room RPC unavailable; using membership query:",
+              membershipRpc.error,
+            );
+          }
+          const membershipResult = await supabase
+            .from("room_members")
+            .select("room_id, status")
+            .eq("user_id", currentUserId);
+
+          if (membershipResult.error) throw membershipResult.error;
+          joinedIds = new Set(
+            (membershipResult.data ?? [])
+              .filter(
+                (row: any) => row.status === "active" || row.status === "muted",
+              )
+              .map((row: any) => String(row.room_id ?? ""))
+              .filter(Boolean),
+          );
+        }
+      }
+    } catch (membershipError) {
+      membershipCheckFailed = true;
+      console.warn(
+        "[1Go Discover] Unable to verify joined rooms; hiding Rooms For You until it succeeds:",
+        membershipError,
+      );
+    }
+
+    setJoinedRoomIds(joinedIds);
+    setJoinedRoomsCheckFailed(membershipCheckFailed);
     setRooms(resolvedRooms);
-    setPeople(resolvedPeople);
+    setPeople(
+      resolvedPeople
+        .filter((person) => person.id)
+        .sort(
+          (a, b) =>
+            (b.shared_interests ?? 0) - (a.shared_interests ?? 0) ||
+            (b.shared_rooms ?? 0) - (a.shared_rooms ?? 0) ||
+            (b.recommendation_score ?? 0) - (a.recommendation_score ?? 0),
+        ),
+    );
     setOrganizations(resolvedOrganizations);
     setTopics(topicRows);
+    setLiveRoomIds(strictLiveIds);
+
+    const successfulSections = results.filter(
+      (result) => result.status === "fulfilled",
+    ).length;
+    if (successfulSections === 0) {
+      throw new Error(
+        "Discover recommendations could not be loaded. Please try again.",
+      );
+    }
 
     return {
       people: resolvedPeople,
@@ -425,17 +562,31 @@ export default function DiscoverScreen() {
 
   const loadInitialFollowState = useCallback(
     async (peopleIds: string[], organizationIds: string[]) => {
+      const { data: authData, error: authError } =
+        await supabase.auth.getUser();
+      if (authError) throw authError;
+      const userId = authData.user?.id;
+      if (!userId) {
+        setFollowedPeople(new Set());
+        setFollowedOrganizations(new Set());
+        return;
+      }
+
+      // These queries must be scoped to the current user. Without follower_id,
+      // Discover incorrectly treats anyone followed by any user as followed by me.
       const [peopleResult, organizationsResult] = await Promise.all([
         peopleIds.length
           ? supabase
               .from("user_follows")
               .select("followed_user_id")
+              .eq("follower_id", userId)
               .in("followed_user_id", peopleIds)
           : Promise.resolve({ data: [], error: null }),
         organizationIds.length
           ? supabase
               .from("user_follows")
               .select("followed_organization_id")
+              .eq("follower_id", userId)
               .in("followed_organization_id", organizationIds)
           : Promise.resolve({ data: [], error: null }),
       ]);
@@ -484,6 +635,8 @@ export default function DiscoverScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      setCategoryScrollOffset(0);
+      categoryScrollRef.current?.scrollTo({ x: 0, animated: false });
       void loadEverything(true);
     }, [loadEverything]),
   );
@@ -666,6 +819,11 @@ export default function DiscoverScreen() {
             ),
           ]);
 
+        const searchLiveIds = await getStrictLiveRoomIds(
+          resolvedRooms.filter(isEligibleForLive).map((room) => room.id),
+        );
+        setLiveRoomIds((current) => new Set([...current, ...searchLiveIds]));
+
         setSearchResults({
           rooms: resolvedRooms,
           people: resolvedPeople,
@@ -697,11 +855,40 @@ export default function DiscoverScreen() {
 
   const isSearching = search.trim().length >= 2;
 
+  const scopedSearchResults = useMemo<SearchResults>(() => {
+    const roomsForCategory =
+      activeCategory === "live"
+        ? searchResults.rooms.filter(
+            (room) => isEligibleForLive(room) && liveRoomIds.has(room.id),
+          )
+        : activeCategory === "all" || activeCategory === "rooms"
+          ? searchResults.rooms
+          : [];
+
+    return {
+      rooms: roomsForCategory,
+      people:
+        activeCategory === "all" || activeCategory === "people"
+          ? searchResults.people.filter(
+              (person) => !followedPeople.has(person.id),
+            )
+          : [],
+      organizations:
+        activeCategory === "all" || activeCategory === "organizations"
+          ? searchResults.organizations
+          : [],
+      topics:
+        activeCategory === "all" || activeCategory === "topics"
+          ? searchResults.topics
+          : [],
+    };
+  }, [activeCategory, followedPeople, liveRoomIds, searchResults]);
+
   const searchTotal =
-    searchResults.rooms.length +
-    searchResults.people.length +
-    searchResults.organizations.length +
-    searchResults.topics.length;
+    scopedSearchResults.rooms.length +
+    scopedSearchResults.people.length +
+    scopedSearchResults.organizations.length +
+    scopedSearchResults.topics.length;
 
   const toggleFollowPerson = useCallback(
     async (person: Person) => {
@@ -718,17 +905,24 @@ export default function DiscoverScreen() {
       });
 
       try {
+        const { data: authData, error: authError } =
+          await supabase.auth.getUser();
+        if (authError) throw authError;
+        const userId = authData.user?.id;
+        if (!userId) throw new Error("You must be signed in to follow people.");
+
         if (nextFollow) {
           const { error } = await supabase.from("user_follows").insert({
-            follower_id: (await supabase.auth.getUser()).data.user?.id,
+            follower_id: userId,
             followed_user_id: id,
           });
           if (error && error.code !== "23505") throw error;
+          // Follow notifications are inserted by the existing database trigger.
         } else {
           const { error } = await supabase
             .from("user_follows")
             .delete()
-            .eq("follower_id", (await supabase.auth.getUser()).data.user?.id)
+            .eq("follower_id", userId)
             .eq("followed_user_id", id);
           if (error) throw error;
         }
@@ -831,6 +1025,29 @@ export default function DiscoverScreen() {
     } as any);
   }, []);
 
+  const handleTopicPress = useCallback((topic: Topic) => {
+    router.push({
+      pathname: "/(app)/topic/[id]",
+      params: { id: topic.id, name: topic.name },
+    } as any);
+  }, []);
+
+  const scrollCategories = useCallback(
+    (direction: "left" | "right") => {
+      const offset = direction === "left" ? -170 : 170;
+      categoryScrollRef.current?.scrollTo({
+        x: Math.max(0, categoryScrollOffset + offset),
+        animated: true,
+      });
+    },
+    [categoryScrollOffset],
+  );
+
+  const categoryCanScrollLeft = categoryScrollOffset > 6;
+  const categoryCanScrollRight =
+    categoryContentWidth > categoryViewportWidth + 6 &&
+    categoryScrollOffset + categoryViewportWidth < categoryContentWidth - 6;
+
   const handleCategoryPress = useCallback((category: DiscoveryCategory) => {
     setActiveCategory(category);
     requestAnimationFrame(() => {
@@ -847,7 +1064,7 @@ export default function DiscoverScreen() {
 
   return (
     <SafeAreaView
-      edges={["top", "bottom"]}
+      edges={["top"]}
       style={[styles.safeArea, { backgroundColor: colors.background }]}
     >
       <ScrollView
@@ -857,7 +1074,7 @@ export default function DiscoverScreen() {
           styles.scrollContent,
           {
             paddingHorizontal: horizontalPadding,
-            paddingBottom: isVerySmallScreen ? 26 : 34,
+            paddingBottom: isVerySmallScreen ? 8 : 12,
           },
         ]}
         showsVerticalScrollIndicator={false}
@@ -929,53 +1146,105 @@ export default function DiscoverScreen() {
           ) : null}
         </View>
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.categoriesContent}
-        >
-          {categoryItems.map((item) => {
-            const selected = activeCategory === item.id;
-            return (
-              <Pressable
-                key={item.id}
-                accessibilityRole="button"
-                accessibilityLabel={item.label}
-                onPress={() => handleCategoryPress(item.id)}
-                style={({ pressed }) => [
-                  styles.categoryItem,
-                  { opacity: pressed ? 0.78 : 1 },
-                ]}
-              >
-                <View
-                  style={[
-                    styles.categoryIcon,
-                    {
-                      backgroundColor: selected
-                        ? colors.primary
-                        : colors.surface,
-                      borderColor: selected ? colors.primary : colors.border,
-                    },
+        <View style={styles.categoryScrollerWrapper}>
+          {categoryCanScrollLeft ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Scroll categories left"
+              onPress={() => scrollCategories("left")}
+              style={[
+                styles.categoryScrollArrow,
+                styles.categoryScrollArrowLeft,
+                { backgroundColor: colors.surface, borderColor: colors.border },
+              ]}
+            >
+              <Ionicons
+                name="chevron-back"
+                size={16}
+                color={colors.textPrimary}
+              />
+            </Pressable>
+          ) : null}
+          <ScrollView
+            ref={categoryScrollRef}
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.categoriesContent}
+            onLayout={(event) =>
+              setCategoryViewportWidth(event.nativeEvent.layout.width)
+            }
+            onContentSizeChange={(contentWidth) =>
+              setCategoryContentWidth(contentWidth)
+            }
+            onScroll={(event) =>
+              setCategoryScrollOffset(
+                Math.max(0, event.nativeEvent.contentOffset.x),
+              )
+            }
+            scrollEventThrottle={16}
+          >
+            {categoryItems.map((item) => {
+              const selected = activeCategory === item.id;
+              return (
+                <Pressable
+                  key={item.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={item.label}
+                  accessibilityState={{ selected }}
+                  onPress={() => handleCategoryPress(item.id)}
+                  style={({ pressed }) => [
+                    styles.categoryItem,
+                    { opacity: pressed ? 0.78 : 1 },
                   ]}
                 >
-                  <Ionicons
-                    name={item.icon}
-                    size={22}
-                    color={selected ? "#FFFFFF" : colors.textSecondary}
-                  />
-                </View>
-                <Text
-                  style={[
-                    styles.categoryLabel,
-                    { color: selected ? colors.primary : colors.textPrimary },
-                  ]}
-                >
-                  {item.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+                  <View
+                    style={[
+                      styles.categoryIcon,
+                      {
+                        backgroundColor: selected
+                          ? colors.primary
+                          : colors.surface,
+                        borderColor: selected ? colors.primary : colors.border,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name={item.icon}
+                      size={22}
+                      color={selected ? "#FFFFFF" : colors.textSecondary}
+                    />
+                  </View>
+                  <Text
+                    style={[
+                      styles.categoryLabel,
+                      { color: selected ? colors.primary : colors.textPrimary },
+                    ]}
+                  >
+                    {item.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+          {categoryCanScrollRight ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Scroll categories right"
+              onPress={() => scrollCategories("right")}
+              style={[
+                styles.categoryScrollArrow,
+                styles.categoryScrollArrowRight,
+                { backgroundColor: colors.surface, borderColor: colors.border },
+              ]}
+            >
+              <Ionicons
+                name="chevron-forward"
+                size={16}
+                color={colors.textPrimary}
+              />
+            </Pressable>
+          ) : null}
+        </View>
 
         {isSearching ? (
           <View style={styles.section}>
@@ -1003,35 +1272,39 @@ export default function DiscoverScreen() {
               />
             ) : (
               <>
-                {searchResults.rooms.length > 0 && (
+                {scopedSearchResults.rooms.length > 0 && (
                   <SearchRoomSection
                     colors={colors}
-                    rooms={searchResults.rooms}
+                    rooms={scopedSearchResults.rooms}
                     onPress={handleRoomPress}
                   />
                 )}
-                {searchResults.people.length > 0 && (
+                {scopedSearchResults.people.length > 0 && (
                   <SearchPeopleSection
                     colors={colors}
-                    people={searchResults.people}
+                    people={scopedSearchResults.people}
                     followedPeople={followedPeople}
                     pendingFollowIds={pendingFollowIds}
                     onFollow={toggleFollowPerson}
                     onPress={handlePersonPress}
                   />
                 )}
-                {searchResults.organizations.length > 0 && (
+                {scopedSearchResults.organizations.length > 0 && (
                   <SearchOrganizationsSection
                     colors={colors}
-                    organizations={searchResults.organizations}
+                    organizations={scopedSearchResults.organizations}
                     followedOrganizations={followedOrganizations}
                     pendingFollowIds={pendingFollowIds}
                     onFollow={toggleFollowOrganization}
                     onPress={handleOrganizationPress}
                   />
                 )}
-                {searchResults.topics.length > 0 && (
-                  <TopicSection colors={colors} topics={searchResults.topics} />
+                {scopedSearchResults.topics.length > 0 && (
+                  <TopicSection
+                    colors={colors}
+                    topics={scopedSearchResults.topics}
+                    onPress={handleTopicPress}
+                  />
                 )}
               </>
             )}
@@ -1130,7 +1403,11 @@ export default function DiscoverScreen() {
                     colors={colors}
                     icon="chatbubbles-outline"
                     title="No room recommendations yet"
-                    description="Join rooms and set interests to improve your recommendations."
+                    description={
+                      joinedRoomsCheckFailed
+                        ? "We couldn't confirm which rooms you're already in. Pull to refresh and try again."
+                        : "Join rooms and set interests to improve your recommendations."
+                    }
                   />
                 )}
               </View>
@@ -1145,7 +1422,11 @@ export default function DiscoverScreen() {
               >
                 <SectionHeader title="TRENDING TOPICS" colors={colors} />
                 {topics.length ? (
-                  <TopicSection colors={colors} topics={topics} />
+                  <TopicSection
+                    colors={colors}
+                    topics={topics}
+                    onPress={handleTopicPress}
+                  />
                 ) : (
                   <SectionEmpty
                     colors={colors}
@@ -1386,48 +1667,17 @@ function RoomRow({
           >
             {room.name}
           </Text>
-          {(room.matched_interests ?? 0) > 0 ? (
-            <View
-              style={[
-                styles.matchBadge,
-                { backgroundColor: colors.disabledBackground },
-              ]}
-            >
-              <Ionicons
-                name="sparkles-outline"
-                size={11}
-                color={colors.primary}
-              />
-            </View>
-          ) : null}
         </View>
         <Text
           numberOfLines={1}
           style={[styles.roomRowDescription, { color: colors.textSecondary }]}
         >
-          {firstNonEmpty(
-            room.description,
-            room.category_name,
-            "Conversation room",
-          )}
+          {firstNonEmpty(room.description, "Conversation room")}
         </Text>
         <View style={styles.roomRowMetaLine}>
           <Text style={[styles.roomRowPeople, { color: colors.textSecondary }]}>
             {formatPeople(room.current_participants)}
           </Text>
-          {room.category_name ? (
-            <>
-              <View
-                style={[styles.metaDot, { backgroundColor: colors.border }]}
-              />
-              <Text
-                numberOfLines={1}
-                style={[styles.roomRowPeople, { color: colors.textSecondary }]}
-              >
-                {room.category_name}
-              </Text>
-            </>
-          ) : null}
         </View>
       </View>
       <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
@@ -1438,9 +1688,11 @@ function RoomRow({
 function TopicSection({
   colors,
   topics,
+  onPress,
 }: {
   colors: ThemeColors;
   topics: Topic[];
+  onPress: (topic: Topic) => void;
 }) {
   return (
     <View style={styles.topicContainer}>
@@ -1449,6 +1701,7 @@ function TopicSection({
           key={topic.id}
           accessibilityRole="button"
           accessibilityLabel={`Explore ${topic.name}`}
+          onPress={() => onPress(topic)}
           style={({ pressed }) => [
             styles.topicChip,
             {
@@ -1521,6 +1774,23 @@ function PersonRow({
               : "1Go member"}{" "}
             · {formatFollowerLabel(person.follower_count)}
           </Text>
+          {person.shared_interests > 0 ? (
+            <Text
+              numberOfLines={1}
+              style={[styles.personMatchReason, { color: colors.primary }]}
+            >
+              You share {person.shared_interests} interest
+              {person.shared_interests === 1 ? "" : "s"}
+            </Text>
+          ) : person.shared_rooms > 0 ? (
+            <Text
+              numberOfLines={1}
+              style={[styles.personMatchReason, { color: colors.primary }]}
+            >
+              In {person.shared_rooms} room
+              {person.shared_rooms === 1 ? "" : "s"} with you
+            </Text>
+          ) : null}
         </View>
       </Pressable>
       <Pressable
@@ -1851,10 +2121,28 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  categoryScrollerWrapper: {
+    position: "relative",
+  },
+  categoryScrollArrow: {
+    position: "absolute",
+    zIndex: 2,
+    top: 27,
+    width: 27,
+    height: 27,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 2,
+  },
+  categoryScrollArrowLeft: { left: 0 },
+  categoryScrollArrowRight: { right: 0 },
   categoriesContent: {
     paddingTop: 16,
     paddingBottom: 2,
-    paddingRight: 5,
+    paddingLeft: 0,
+    paddingRight: 31,
     gap: 14,
   },
   categoryItem: { width: 68, alignItems: "center" },
@@ -2010,6 +2298,12 @@ const styles = StyleSheet.create({
   personInfo: { flex: 1, minWidth: 0, marginLeft: 11 },
   personName: { fontSize: 13.5, lineHeight: 18, fontWeight: "800" },
   personMeta: { marginTop: 2, fontSize: 11, lineHeight: 15, fontWeight: "500" },
+  personMatchReason: {
+    marginTop: 2,
+    fontSize: 10.5,
+    lineHeight: 14,
+    fontWeight: "800",
+  },
   followButton: {
     minWidth: 78,
     height: 35,

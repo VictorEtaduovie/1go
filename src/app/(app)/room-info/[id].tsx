@@ -1,31 +1,54 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Image,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
+  TextInput,
   useColorScheme,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { router, useLocalSearchParams } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
+import * as ImagePicker from "expo-image-picker";
 
 import { themes, type ThemeColors } from "@/theme/colors";
 import { supabase } from "@/lib/supabase";
 
+const ROOM_BUCKET = "room-media";
+const SIGNED_URL_SECONDS = 60 * 60;
+const FALLBACK_ROOM_IMAGE = require("@/assets/images/icon.png");
+
 type RawRecord = Record<string, unknown>;
 
 type Room = {
+  id: string;
   name: string;
   category: string | null;
   description: string | null;
   imageUrl: string | null;
+  imagePath: string | null;
   status: string;
   participants: number;
   maxParticipants: number;
+  creatorId: string | null;
+  roomOrigin: "general" | "individual";
+  joinApprovalRequired: boolean;
+  adminsOnlyMessaging: boolean;
+  allowLinks: boolean;
+  allowVoiceCalls: boolean;
+  allowVideoCalls: boolean;
+  allowPolls: boolean;
+  allowEvents: boolean;
+  messagesPerMinute: number;
+  spamWarningsBeforeRemoval: number;
+  spamWindowMinutes: number;
 };
 
 function isRecord(value: unknown): value is RawRecord {
@@ -35,132 +58,720 @@ function isRecord(value: unknown): value is RawRecord {
 function getString(record: RawRecord, keys: string[]): string | null {
   for (const key of keys) {
     const value = record[key];
-
-    if (typeof value === "string" && value.trim()) {
-      return value;
-    }
+    if (typeof value === "string" && value.trim()) return value.trim();
   }
-
   return null;
 }
 
 function getNumber(record: RawRecord, keys: string[]): number {
   for (const key of keys) {
     const value = record[key];
-
-    if (typeof value === "number") {
-      return value;
-    }
-
+    if (typeof value === "number" && Number.isFinite(value)) return value;
     if (typeof value === "string") {
       const parsed = Number(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return 0;
+}
 
-      if (Number.isFinite(parsed)) {
-        return parsed;
-      }
+function normalizeRoomImagePath(value: string): {
+  path: string;
+  isRoomStorageUrl: boolean;
+} {
+  const rawValue = value.trim();
+  let path = rawValue;
+  let isRoomStorageUrl = false;
+
+  const markers = [
+    `/storage/v1/object/public/${ROOM_BUCKET}/`,
+    `/storage/v1/object/sign/${ROOM_BUCKET}/`,
+    `/storage/v1/object/authenticated/${ROOM_BUCKET}/`,
+  ];
+
+  for (const marker of markers) {
+    const markerIndex = rawValue.indexOf(marker);
+    if (markerIndex >= 0) {
+      path = rawValue.slice(markerIndex + marker.length).split("?")[0];
+      isRoomStorageUrl = true;
+      break;
     }
   }
 
-  return 0;
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // Use the stored path unchanged if it is not URI-encoded.
+  }
+
+  if (path.startsWith(`${ROOM_BUCKET}/`)) {
+    path = path.slice(ROOM_BUCKET.length + 1);
+  }
+
+  return { path, isRoomStorageUrl };
+}
+
+async function resolveRoomImage(value: string | null | undefined) {
+  if (!value?.trim()) return null;
+
+  const rawValue = value.trim();
+  const normalized = normalizeRoomImagePath(rawValue);
+  if (/^https?:\/\//i.test(rawValue) && !normalized.isRoomStorageUrl) {
+    return rawValue;
+  }
+  if (!normalized.path) return null;
+
+  const { data, error } = await supabase.storage
+    .from(ROOM_BUCKET)
+    .createSignedUrl(normalized.path, SIGNED_URL_SECONDS);
+
+  if (error || !data?.signedUrl) {
+    console.warn("[1Go] Unable to resolve room image:", error?.message);
+    return null;
+  }
+
+  return data.signedUrl;
+}
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const cleaned = base64.replace(/[^A-Za-z0-9+/=]/g, "");
+  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  const outputLength = Math.max(
+    0,
+    Math.floor((cleaned.length * 3) / 4) - padding,
+  );
+  const bytes = new Uint8Array(outputLength);
+  let buffer = 0;
+  let bits = 0;
+  let index = 0;
+
+  for (const character of cleaned) {
+    if (character === "=") break;
+    const value = alphabet.indexOf(character);
+    if (value < 0) continue;
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (index < bytes.length) bytes[index++] = (buffer >> bits) & 0xff;
+    }
+  }
+
+  return bytes.buffer;
+}
+
+function imageExtension(mimeType?: string | null, fileName?: string | null) {
+  const fileExtension = fileName?.split(".").pop()?.toLowerCase();
+  if (fileExtension && /^[a-z0-9]{2,5}$/.test(fileExtension)) {
+    return fileExtension;
+  }
+  if (mimeType?.toLowerCase().includes("png")) return "png";
+  if (mimeType?.toLowerCase().includes("webp")) return "webp";
+  if (mimeType?.toLowerCase().includes("heic")) return "heic";
+  return "jpg";
 }
 
 export default function RoomInfoScreen() {
   const colorScheme = useColorScheme();
-
   const colors: ThemeColors =
     colorScheme === "dark"
       ? themes.electricAzure.dark
       : themes.electricAzure.light;
 
-  const { id } = useLocalSearchParams<{
-    id: string;
-  }>();
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const roomId = Array.isArray(id) ? id[0] : id;
 
   const [room, setRoom] = useState<Room | null>(null);
-
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [isMember, setIsMember] = useState(false);
+  const [isRoomAdmin, setIsRoomAdmin] = useState(false);
+  const [isGlobalAdmin, setIsGlobalAdmin] = useState(false);
+  const [joinRequestPending, setJoinRequestPending] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [notificationsMuted, setNotificationsMuted] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [imageFailed, setImageFailed] = useState(false);
+  const [editModalVisible, setEditModalVisible] = useState(false);
+  const [editName, setEditName] = useState("");
+  const [editDescription, setEditDescription] = useState("");
+  const [editMaxParticipants, setEditMaxParticipants] = useState("");
+  const [leaveModalMode, setLeaveModalMode] = useState<
+    "confirm" | "error" | null
+  >(null);
+  const [leaveErrorMessage, setLeaveErrorMessage] = useState("");
+
+  const isOwner = Boolean(
+    room?.creatorId && currentUserId && room.creatorId === currentUserId,
+  );
+  const canManageRoom = isOwner || isRoomAdmin;
 
   const handleBack = useCallback(() => {
     if (router.canGoBack()) {
       router.back();
       return;
     }
-
-    if (id) {
+    if (roomId) {
       router.replace({
         pathname: "/(app)/room-chat/[id]",
-        params: { id },
+        params: { id: roomId },
       });
     }
-  }, [id]);
+  }, [roomId]);
 
-  useEffect(() => {
-    const load = async () => {
-      if (!id) {
-        setLoading(false);
+  const loadRoomInfo = useCallback(async () => {
+    if (!roomId) {
+      setLoading(false);
+      setRoom(null);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+      if (userError)
+        console.warn("[1Go] Unable to read current user:", userError.message);
+      const userId = user?.id ?? null;
+      setCurrentUserId(userId);
+      if (userId) {
+        const { data: appAdminResult, error: appAdminError } = await (
+          supabase as any
+        ).rpc("is_admin");
+        setIsGlobalAdmin(!appAdminError && Boolean(appAdminResult));
+      } else {
+        setIsGlobalAdmin(false);
+      }
+
+      const { data, error } = await supabase
+        .from("rooms")
+        .select("*")
+        .eq("id", roomId)
+        .single();
+      if (error) throw error;
+      if (!isRecord(data)) {
+        setRoom(null);
         return;
       }
 
-      try {
-        const { data, error } = await supabase
-          .from("rooms")
-          .select("*")
-          .eq("id", id)
-          .single();
+      const storedImage = getString(data, [
+        "image_url",
+        "cover_image_url",
+        "thumbnail_url",
+        "image",
+        "photo_url",
+        "cover_url",
+        "cover_image",
+        "room_image_url",
+        "room_image",
+      ]);
 
-        if (error) {
-          throw error;
-        }
+      const [resolvedImage, membershipResult, participantResult] =
+        await Promise.all([
+          resolveRoomImage(storedImage),
+          userId
+            ? supabase
+                .from("room_members")
+                .select("user_id,status,role")
+                .eq("room_id", roomId)
+                .eq("user_id", userId)
+                .or("status.is.null,status.in.(active,muted)")
+                .maybeSingle()
+            : Promise.resolve({ data: null, error: null }),
+          supabase
+            .from("room_members")
+            .select("user_id", { count: "exact", head: true })
+            .eq("room_id", roomId)
+            .or("status.is.null,status.in.(active,muted)"),
+        ]);
 
-        if (!isRecord(data)) {
-          return;
-        }
-
-        setRoom({
-          name: getString(data, ["name"]) ?? "Room",
-
-          category: getString(data, ["category", "category_name"]),
-
-          description: getString(data, ["description"]),
-
-          imageUrl: getString(data, [
-            "image_url",
-            "cover_image_url",
-            "photo_url",
-          ]),
-
-          status: getString(data, ["status"]) ?? "active",
-
-          participants: getNumber(data, [
-            "current_participants",
-            "participant_count",
-            "participants",
-          ]),
-
-          maxParticipants: getNumber(data, [
-            "max_participants",
-            "participant_limit",
-            "max_members",
-          ]),
-        });
-      } catch (error) {
-        console.error("[1Go] Failed to load room info:", error);
-      } finally {
-        setLoading(false);
+      if (membershipResult.error) throw membershipResult.error;
+      if (participantResult.error) {
+        console.warn(
+          "[1Go] Unable to count room members:",
+          participantResult.error.message,
+        );
       }
-    };
 
-    load();
-  }, [id]);
+      setImageFailed(false);
+      setRoom({
+        id: String(data.id ?? roomId),
+        name:
+          getString(data, ["name", "title", "room_name", "roomName"]) ?? "Room",
+        category: getString(data, ["category", "category_name"]),
+        description: getString(data, [
+          "description",
+          "room_description",
+          "summary",
+        ]),
+        imageUrl: resolvedImage,
+        imagePath: storedImage,
+        status: getString(data, ["status"]) ?? "active",
+        participants:
+          typeof participantResult.count === "number"
+            ? participantResult.count
+            : getNumber(data, [
+                "current_participants",
+                "participant_count",
+                "participants",
+              ]),
+        maxParticipants: getNumber(data, [
+          "max_participants",
+          "participant_limit",
+          "max_members",
+        ]),
+        creatorId: getString(data, ["creator_id"]),
+        roomOrigin:
+          getString(data, ["room_origin"]) === "general"
+            ? "general"
+            : "individual",
+        joinApprovalRequired: Boolean(data.join_approval_required),
+        adminsOnlyMessaging: Boolean(data.admins_only_messaging),
+        allowLinks: data.allow_links !== false,
+        allowVoiceCalls: data.allow_voice_calls !== false,
+        allowVideoCalls: data.allow_video_calls === true,
+        allowPolls: data.allow_polls !== false,
+        allowEvents: data.allow_events !== false,
+        messagesPerMinute: getNumber(data, ["messages_per_minute"]) || 20,
+        spamWarningsBeforeRemoval:
+          getNumber(data, ["spam_warnings_before_removal"]) || 2,
+        spamWindowMinutes: getNumber(data, ["spam_window_minutes"]) || 10,
+      });
+      const membershipIsAdmin = ["admin", "moderator", "owner"].includes(
+        String((membershipResult.data as any)?.role || ""),
+      );
+      setIsRoomAdmin(
+        membershipIsAdmin || String(data.creator_id ?? "") === userId,
+      );
+      setIsMember(
+        Boolean(membershipResult.data) ||
+          String(data.creator_id ?? "") === userId,
+      );
+      if (userId) {
+        const [requestResult, preferenceResult] = await Promise.all([
+          (supabase as any)
+            .from("room_join_requests")
+            .select("id")
+            .eq("room_id", roomId)
+            .eq("user_id", userId)
+            .eq("status", "pending")
+            .maybeSingle(),
+          (supabase as any)
+            .from("room_notification_preferences")
+            .select("is_muted")
+            .eq("room_id", roomId)
+            .eq("user_id", userId)
+            .maybeSingle(),
+        ]);
+        setJoinRequestPending(Boolean(requestResult.data));
+        setNotificationsMuted(Boolean(preferenceResult.data?.is_muted));
+      }
+    } catch (error) {
+      console.error("[1Go] Failed to load room info:", error);
+      setRoom(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [roomId]);
+
+  useEffect(() => {
+    void loadRoomInfo();
+  }, [loadRoomInfo]);
+
+  const openEditDetails = useCallback(() => {
+    if (!room || !isOwner) return;
+    setEditName(room.name);
+    setEditDescription(room.description ?? "");
+    setEditMaxParticipants(
+      room.maxParticipants > 0 ? String(room.maxParticipants) : "",
+    );
+    setEditModalVisible(true);
+  }, [isOwner, room]);
+
+  const saveRoomDetails = useCallback(async () => {
+    if (!room || !roomId || !currentUserId || !isOwner || saving) return;
+    const name = editName.trim();
+    const description = editDescription.trim();
+    if (!name) {
+      Alert.alert("Room name required", "Enter a name for your room.");
+      return;
+    }
+    if (name.length > 80) {
+      Alert.alert("Room name too long", "Use 80 characters or fewer.");
+      return;
+    }
+    if (description.length > 500) {
+      Alert.alert("Description too long", "Use 500 characters or fewer.");
+      return;
+    }
+
+    const maxText = editMaxParticipants.trim();
+    const parsedMaxParticipants = maxText ? Number(maxText) : null;
+    if (
+      parsedMaxParticipants !== null &&
+      (!Number.isInteger(parsedMaxParticipants) || parsedMaxParticipants < 1)
+    ) {
+      Alert.alert(
+        "Invalid room limit",
+        "Enter a whole number greater than zero, or leave it blank for no limit.",
+      );
+      return;
+    }
+    if (
+      parsedMaxParticipants !== null &&
+      parsedMaxParticipants < room.participants
+    ) {
+      Alert.alert(
+        "Room limit too low",
+        `This room already has ${room.participants} members. The limit cannot be lower than the current member count.`,
+      );
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const { data: updatedRoom, error } = await supabase
+        .from("rooms")
+        .update({
+          name,
+          description: description || null,
+          max_participants: parsedMaxParticipants,
+        })
+        .eq("id", roomId)
+        .eq("creator_id", currentUserId)
+        .select("id")
+        .maybeSingle();
+      if (error) throw error;
+      if (!updatedRoom) {
+        throw new Error(
+          "Room details could not be saved. Check the room update permissions.",
+        );
+      }
+      setRoom((current) =>
+        current
+          ? {
+              ...current,
+              name,
+              description: description || null,
+              maxParticipants: parsedMaxParticipants ?? 0,
+            }
+          : current,
+      );
+      setEditModalVisible(false);
+    } catch (error) {
+      Alert.alert(
+        "Could not update room",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }, [
+    currentUserId,
+    editDescription,
+    editMaxParticipants,
+    editName,
+    isOwner,
+    room,
+    roomId,
+    saving,
+  ]);
+
+  const changeRoomPhoto = useCallback(async () => {
+    if (!room || !roomId || !currentUserId || !isOwner || uploadingImage)
+      return;
+
+    try {
+      const permission =
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert(
+          "Photo access",
+          "Allow photo access to choose a room picture.",
+        );
+        return;
+      }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.9,
+        base64: true,
+      });
+      if (result.canceled || !result.assets?.[0]) return;
+
+      setUploadingImage(true);
+      const asset = result.assets[0];
+      const extension = imageExtension(asset.mimeType, asset.fileName);
+      const storagePath = `${roomId}/${currentUserId}/cover-${Date.now()}.${extension}`;
+      // Use the base64 data returned by Expo ImagePicker. Reading the local
+      // asset URI with fetch can report a false non-OK status on Android.
+      if (!asset.base64) {
+        throw new Error(
+          "The selected image data is unavailable. Please choose the image again.",
+        );
+      }
+      const arrayBuffer = base64ToArrayBuffer(asset.base64);
+      if (!arrayBuffer.byteLength)
+        throw new Error("The selected image is empty.");
+
+      const { error: uploadError } = await supabase.storage
+        .from(ROOM_BUCKET)
+        .upload(storagePath, arrayBuffer, {
+          contentType: asset.mimeType || "image/jpeg",
+          cacheControl: "3600",
+          upsert: false,
+        });
+      if (uploadError) throw uploadError;
+
+      const { data: updatedRoom, error: updateError } = await supabase
+        .from("rooms")
+        .update({ image_url: storagePath })
+        .eq("id", roomId)
+        .eq("creator_id", currentUserId)
+        .select("id")
+        .maybeSingle();
+      if (updateError || !updatedRoom) {
+        await supabase.storage
+          .from(ROOM_BUCKET)
+          .remove([storagePath])
+          .catch(() => undefined);
+        throw (
+          updateError ||
+          new Error(
+            "Room picture could not be saved. Check the room update permissions.",
+          )
+        );
+      }
+
+      const imageUrl = await resolveRoomImage(storagePath);
+      setImageFailed(false);
+      setRoom((current) =>
+        current ? { ...current, imageUrl, imagePath: storagePath } : current,
+      );
+    } catch (error) {
+      Alert.alert(
+        "Could not change room picture",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    } finally {
+      setUploadingImage(false);
+    }
+  }, [currentUserId, isOwner, room, roomId, uploadingImage]);
+
+  const openParticipants = useCallback(() => {
+    if (!roomId) return;
+    router.push({
+      pathname: "/(app)/room-participants/[id]",
+      params: { id: roomId },
+    });
+  }, [roomId]);
+
+  const joinRoom = useCallback(async () => {
+    if (!roomId || !currentUserId || saving) return;
+    setSaving(true);
+    try {
+      const { data, error } = await (supabase as any).rpc("request_room_join", {
+        p_room_id: roomId,
+      });
+      if (error) throw error;
+      if (data === "request_pending") {
+        setJoinRequestPending(true);
+        Alert.alert(
+          "Request sent",
+          "An admin must approve your request before you can participate.",
+        );
+      } else if (data === "already_member") {
+        setIsMember(true);
+      } else {
+        setIsMember(true);
+        setRoom((current) =>
+          current
+            ? { ...current, participants: current.participants + 1 }
+            : current,
+        );
+        Alert.alert("Joined room", `You joined ${room?.name ?? "the room"}.`);
+      }
+    } catch (error) {
+      Alert.alert(
+        "Could not join room",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }, [currentUserId, room?.name, roomId, saving]);
+
+  const saveModerationSettings = useCallback(async () => {
+    if (!roomId || !room || !canManageRoom || settingsSaving) return;
+    setSettingsSaving(true);
+    try {
+      const { error } = await (supabase as any).rpc(
+        "update_room_moderation_settings",
+        {
+          p_room_id: roomId,
+          p_settings: {
+            join_approval_required: room.joinApprovalRequired,
+            admins_only_messaging: room.adminsOnlyMessaging,
+            allow_links:
+              room.roomOrigin === "general" ? false : room.allowLinks,
+            allow_voice_calls: room.allowVoiceCalls,
+            allow_video_calls:
+              room.roomOrigin === "general" ? false : room.allowVideoCalls,
+            allow_polls: room.allowPolls,
+            allow_events: room.allowEvents,
+            messages_per_minute: room.messagesPerMinute,
+            spam_warnings_before_removal: room.spamWarningsBeforeRemoval,
+            spam_window_minutes: room.spamWindowMinutes,
+          },
+        },
+      );
+      if (error) throw error;
+      Alert.alert(
+        "Settings saved",
+        "Room moderation settings have been updated.",
+      );
+      await loadRoomInfo();
+    } catch (error) {
+      Alert.alert(
+        "Could not save settings",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    } finally {
+      setSettingsSaving(false);
+    }
+  }, [canManageRoom, loadRoomInfo, room, roomId, settingsSaving]);
+
+  const saveNotificationPreference = useCallback(
+    async (nextMuted: boolean) => {
+      if (!roomId || !currentUserId) return;
+      setNotificationsMuted(nextMuted);
+      const { error } = await (supabase as any)
+        .from("room_notification_preferences")
+        .upsert(
+          {
+            room_id: roomId,
+            user_id: currentUserId,
+            is_muted: nextMuted,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: "room_id,user_id" },
+        );
+      if (error) {
+        setNotificationsMuted(!nextMuted);
+        Alert.alert(
+          "Notification setting not saved",
+          error.message || "Please try again.",
+        );
+      }
+    },
+    [currentUserId, roomId],
+  );
+
+  const openPolls = useCallback(() => {
+    if (roomId)
+      router.push({
+        pathname: "/(app)/room-polls/[id]",
+        params: { id: roomId },
+      } as any);
+  }, [roomId]);
+
+  const openEvents = useCallback(() => {
+    if (roomId)
+      router.push({
+        pathname: "/(app)/room-events/[id]",
+        params: { id: roomId },
+      } as any);
+  }, [roomId]);
+
+  const openModeration = useCallback(() => {
+    if (roomId)
+      router.push({
+        pathname: "/(app)/room-moderation/[id]",
+        params: { id: roomId },
+      } as any);
+  }, [roomId]);
+
+  const changeRoomOrigin = useCallback(async () => {
+    if (!roomId || !room || !isGlobalAdmin || settingsSaving) return;
+    const nextOrigin = room.roomOrigin === "general" ? "individual" : "general";
+    Alert.alert(
+      nextOrigin === "general"
+        ? "Mark as General Room?"
+        : "Mark as Individual Room?",
+      nextOrigin === "general"
+        ? "General Rooms always block links and do not support video calls. This setting is reserved for the app administrator."
+        : "This room will use individual-room link and video-call settings.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Confirm",
+          onPress: async () => {
+            setSettingsSaving(true);
+            try {
+              const { error } = await (supabase as any).rpc("set_room_origin", {
+                p_room_id: roomId,
+                p_origin: nextOrigin,
+              });
+              if (error) throw error;
+              await loadRoomInfo();
+            } catch (error) {
+              Alert.alert(
+                "Room type not changed",
+                error instanceof Error ? error.message : "Please try again.",
+              );
+            } finally {
+              setSettingsSaving(false);
+            }
+          },
+        },
+      ],
+    );
+  }, [isGlobalAdmin, loadRoomInfo, room, roomId, settingsSaving]);
+
+  const leaveRoom = useCallback(() => {
+    if (!roomId || !currentUserId || !room || isOwner || saving) return;
+    setLeaveErrorMessage("");
+    setLeaveModalMode("confirm");
+  }, [currentUserId, isOwner, room, roomId, saving]);
+
+  const confirmLeaveRoom = useCallback(async () => {
+    if (!roomId || !currentUserId || !room || isOwner || saving) return;
+    setSaving(true);
+    try {
+      const { error } = await supabase.rpc("leave_room", {
+        p_room_id: roomId,
+      });
+      if (error) throw error;
+      setIsMember(false);
+      setRoom((current) =>
+        current
+          ? { ...current, participants: Math.max(0, current.participants - 1) }
+          : current,
+      );
+      setLeaveModalMode(null);
+    } catch (error) {
+      setLeaveErrorMessage(
+        error instanceof Error ? error.message : "Please try again.",
+      );
+      setLeaveModalMode("error");
+    } finally {
+      setSaving(false);
+    }
+  }, [currentUserId, isOwner, room, roomId, router, saving]);
+
+  const showFallbackImage = !room?.imageUrl || imageFailed;
 
   return (
     <SafeAreaView
-      style={[
-        styles.safeArea,
-        {
-          backgroundColor: colors.background,
-        },
-      ]}
+      style={[styles.safeArea, { backgroundColor: colors.background }]}
+      edges={["top", "bottom"]}
     >
       <View
         style={[
@@ -171,18 +782,15 @@ export default function RoomInfoScreen() {
           },
         ]}
       >
-        <Pressable onPress={handleBack} style={styles.backButton}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Go back"
+          onPress={handleBack}
+          style={styles.backButton}
+        >
           <Ionicons name="arrow-back" size={23} color={colors.textPrimary} />
         </Pressable>
-
-        <Text
-          style={[
-            styles.headerTitle,
-            {
-              color: colors.textPrimary,
-            },
-          ]}
-        >
+        <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
           Room info
         </Text>
       </View>
@@ -193,74 +801,106 @@ export default function RoomInfoScreen() {
         </View>
       ) : !room ? (
         <View style={styles.loading}>
-          <Text
-            style={{
-              color: colors.textSecondary,
-            }}
-          >
+          <Ionicons
+            name="alert-circle-outline"
+            size={28}
+            color={colors.textSecondary}
+          />
+          <Text style={{ marginTop: 8, color: colors.textSecondary }}>
             Room information is unavailable.
           </Text>
+          <Pressable
+            onPress={() => void loadRoomInfo()}
+            style={[styles.secondaryButton, { borderColor: colors.border }]}
+          >
+            <Text
+              style={[
+                styles.secondaryButtonText,
+                { color: colors.textPrimary },
+              ]}
+            >
+              Try again
+            </Text>
+          </Pressable>
         </View>
       ) : (
         <ScrollView
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.content}
         >
-          {room.imageUrl ? (
-            <Image
-              source={{
-                uri: room.imageUrl,
-              }}
-              style={styles.roomImage}
-            />
-          ) : (
-            <View
-              style={[
-                styles.roomImage,
-                styles.roomImageFallback,
-                {
-                  backgroundColor: colors.disabledBackground,
-                },
-              ]}
-            >
-              <Ionicons
-                name="chatbubbles-outline"
-                size={48}
-                color={colors.primary}
+          <View style={styles.roomImageWrap}>
+            {showFallbackImage ? (
+              <Image
+                source={FALLBACK_ROOM_IMAGE}
+                style={styles.roomImage}
+                resizeMode="cover"
               />
-            </View>
-          )}
+            ) : (
+              <Image
+                key={room.imageUrl}
+                source={{ uri: room.imageUrl! }}
+                style={styles.roomImage}
+                resizeMode="cover"
+                onError={() => setImageFailed(true)}
+                fadeDuration={0}
+              />
+            )}
+            {isOwner ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Change room picture"
+                disabled={uploadingImage}
+                onPress={() => void changeRoomPhoto()}
+                style={[
+                  styles.editPhotoButton,
+                  { backgroundColor: colors.primary },
+                ]}
+              >
+                {uploadingImage ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Ionicons name="camera-outline" size={18} color="#FFFFFF" />
+                )}
+              </Pressable>
+            ) : null}
+          </View>
 
-          <Text
-            style={[
-              styles.roomName,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
-            {room.name}
-          </Text>
-
-          {room.category && (
-            <Text
-              style={[
-                styles.category,
-                {
-                  color: colors.primary,
-                },
-              ]}
-            >
-              {room.category}
+          <View style={styles.titleRow}>
+            <Text style={[styles.roomName, { color: colors.textPrimary }]}>
+              {room.name}
             </Text>
-          )}
+            {room.category ? (
+              <Text style={[styles.category, { color: colors.primary }]}>
+                {room.category}
+              </Text>
+            ) : null}
+            {isOwner ? (
+              <View
+                style={[
+                  styles.ownerBadge,
+                  { backgroundColor: colors.primary + "18" },
+                ]}
+              >
+                <Ionicons
+                  name="shield-checkmark"
+                  size={13}
+                  color={colors.primary}
+                />
+                <Text
+                  style={[styles.ownerBadgeText, { color: colors.primary }]}
+                >
+                  ROOM OWNER
+                </Text>
+              </View>
+            ) : null}
+          </View>
 
           <View
             style={[
               styles.statusPill,
               {
                 backgroundColor:
-                  room.status === "active"
+                  room.status.toLowerCase() === "active"
                     ? colors.online
                     : colors.disabledBackground,
               },
@@ -271,259 +911,1224 @@ export default function RoomInfoScreen() {
                 styles.statusDot,
                 {
                   backgroundColor:
-                    room.status === "active" ? "#FFFFFF" : colors.textSecondary,
+                    room.status.toLowerCase() === "active"
+                      ? "#FFFFFF"
+                      : colors.textSecondary,
                 },
               ]}
             />
-
             <Text
               style={[
                 styles.statusText,
                 {
                   color:
-                    room.status === "active" ? "#FFFFFF" : colors.textSecondary,
+                    room.status.toLowerCase() === "active"
+                      ? "#FFFFFF"
+                      : colors.textSecondary,
                 },
               ]}
             >
-              {room.status === "active" ? "LIVE" : room.status.toUpperCase()}
+              {room.status.toLowerCase() === "active"
+                ? "LIVE"
+                : room.status.toUpperCase()}
             </Text>
+          </View>
+
+          {!isMember && !isOwner ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "flex-start",
+                gap: 10,
+                marginTop: 14,
+                padding: 14,
+                borderRadius: 14,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.background,
+              }}
+            >
+              <Ionicons
+                name="information-circle-outline"
+                size={20}
+                color={colors.primary}
+              />
+              <Text
+                style={{
+                  flex: 1,
+                  color: colors.textSecondary,
+                  fontSize: 13,
+                  lineHeight: 19,
+                }}
+              >
+                You're not currently a participant of this room. The room and
+                its messages remain available to its members. Use Join room
+                below to participate again.
+              </Text>
+            </View>
+          ) : null}
+
+          <View
+            style={[
+              styles.statsCard,
+              { backgroundColor: colors.surface, borderColor: colors.divider },
+            ]}
+          >
+            <View style={styles.stat}>
+              <Text style={[styles.statValue, { color: colors.textPrimary }]}>
+                {room.participants}
+              </Text>
+              <Text style={[styles.statLabel, { color: colors.textSecondary }]}>
+                Members
+              </Text>
+            </View>
+            <View
+              style={[styles.statDivider, { backgroundColor: colors.divider }]}
+            />
+            <View style={styles.stat}>
+              <Text style={[styles.statValue, { color: colors.textPrimary }]}>
+                {room.maxParticipants || "—"}
+              </Text>
+              <Text style={[styles.statLabel, { color: colors.textSecondary }]}>
+                Room limit
+              </Text>
+            </View>
           </View>
 
           <View
             style={[
               styles.infoCard,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.divider,
-              },
+              { backgroundColor: colors.surface, borderColor: colors.divider },
             ]}
           >
-            <Text
-              style={[
-                styles.sectionTitle,
-                {
-                  color: colors.textPrimary,
-                },
-              ]}
-            >
+            <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
               About this room
             </Text>
-
-            <Text
-              style={[
-                styles.description,
-                {
-                  color: colors.textSecondary,
-                },
-              ]}
-            >
+            <Text style={[styles.description, { color: colors.textSecondary }]}>
               {room.description || "No room description has been added yet."}
             </Text>
           </View>
 
-          <View
-            style={[
-              styles.statsCard,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.divider,
-              },
-            ]}
-          >
-            <View style={styles.stat}>
+          {canManageRoom ? (
+            <View
+              style={[
+                styles.infoCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.divider,
+                },
+              ]}
+            >
               <Text
+                style={[styles.sectionTitle, { color: colors.textPrimary }]}
+              >
+                Manage room
+              </Text>
+              <Text
+                style={[styles.helperText, { color: colors.textSecondary }]}
+              >
+                {isOwner
+                  ? "You created this room. You can update its details and moderation settings."
+                  : "You are a room admin and can manage moderation settings."}
+              </Text>
+              <ManagementRow
+                colors={colors}
+                icon="create-outline"
+                title="Edit room details"
+                subtitle="Change the name, description, and member limit"
+                onPress={openEditDetails}
+              />
+              <ManagementRow
+                colors={colors}
+                icon="people-outline"
+                title="Manage participants"
+                subtitle="Promote members, manage admins and review the participant list"
+                onPress={openParticipants}
+              />
+              <ManagementRow
+                colors={colors}
+                icon="shield-checkmark-outline"
+                title="Moderation centre"
+                subtitle="Review reports, join requests and admin action history"
+                onPress={openModeration}
+              />
+              {isGlobalAdmin ? (
+                <ManagementRow
+                  colors={colors}
+                  icon="settings-outline"
+                  title={
+                    room.roomOrigin === "general"
+                      ? "Change to Individual Room"
+                      : "Mark as General Room"
+                  }
+                  subtitle={
+                    room.roomOrigin === "general"
+                      ? "Allow Individual Room settings for links and video calls"
+                      : "Apply General Room restrictions: links and video calls stay disabled"
+                  }
+                  loading={settingsSaving}
+                  onPress={() => void changeRoomOrigin()}
+                />
+              ) : null}
+              <RoomSettingRow
+                colors={colors}
+                title="Require admin approval"
+                description="New members must be approved before joining."
+                value={room.joinApprovalRequired}
+                disabled={settingsSaving}
+                onValueChange={(value) =>
+                  setRoom((current) =>
+                    current
+                      ? { ...current, joinApprovalRequired: value }
+                      : current,
+                  )
+                }
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Admins only can send messages"
+                description="Temporarily restrict normal members from posting."
+                value={room.adminsOnlyMessaging}
+                disabled={settingsSaving}
+                onValueChange={(value) =>
+                  setRoom((current) =>
+                    current
+                      ? { ...current, adminsOnlyMessaging: value }
+                      : current,
+                  )
+                }
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Allow links"
+                description={
+                  room.roomOrigin === "general"
+                    ? "General Rooms always block links."
+                    : "Allow links and URLs in this Individual Room."
+                }
+                value={room.roomOrigin === "general" ? false : room.allowLinks}
+                disabled={settingsSaving || room.roomOrigin === "general"}
+                onValueChange={(value) =>
+                  setRoom((current) =>
+                    current ? { ...current, allowLinks: value } : current,
+                  )
+                }
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Allow voice calls"
+                description="Allow members to request room voice calls."
+                value={room.allowVoiceCalls}
+                disabled={settingsSaving}
+                onValueChange={(value) =>
+                  setRoom((current) =>
+                    current ? { ...current, allowVoiceCalls: value } : current,
+                  )
+                }
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Allow video calls"
+                description={
+                  room.roomOrigin === "general"
+                    ? "Video calls are disabled for General Rooms."
+                    : "Allow members to request room video calls."
+                }
+                value={
+                  room.roomOrigin === "general" ? false : room.allowVideoCalls
+                }
+                disabled={settingsSaving || room.roomOrigin === "general"}
+                onValueChange={(value) =>
+                  setRoom((current) =>
+                    current ? { ...current, allowVideoCalls: value } : current,
+                  )
+                }
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Allow polls"
+                description="Allow room admins to publish polls."
+                value={room.allowPolls}
+                disabled={settingsSaving}
+                onValueChange={(value) =>
+                  setRoom((current) =>
+                    current ? { ...current, allowPolls: value } : current,
+                  )
+                }
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Allow room events"
+                description="Allow admins to schedule events and collect RSVPs."
+                value={room.allowEvents}
+                disabled={settingsSaving}
+                onValueChange={(value) =>
+                  setRoom((current) =>
+                    current ? { ...current, allowEvents: value } : current,
+                  )
+                }
+              />
+              <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
+                Message limit per minute
+              </Text>
+              <TextInput
+                keyboardType="number-pad"
+                value={String(room.messagesPerMinute)}
+                onChangeText={(value) =>
+                  setRoom((current) =>
+                    current
+                      ? {
+                          ...current,
+                          messagesPerMinute: Math.max(
+                            1,
+                            Math.min(
+                              120,
+                              Number(value.replace(/[^0-9]/g, "")) || 1,
+                            ),
+                          ),
+                        }
+                      : current,
+                  )
+                }
                 style={[
-                  styles.statValue,
+                  styles.editInput,
                   {
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
                     color: colors.textPrimary,
                   },
                 ]}
-              >
-                {room.participants}
+              />
+              <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
+                Duplicate-spam warnings before automatic room removal
               </Text>
-
-              <Text
+              <TextInput
+                keyboardType="number-pad"
+                value={String(room.spamWarningsBeforeRemoval)}
+                onChangeText={(value) =>
+                  setRoom((current) =>
+                    current
+                      ? {
+                          ...current,
+                          spamWarningsBeforeRemoval: Math.max(
+                            1,
+                            Math.min(
+                              5,
+                              Number(value.replace(/[^0-9]/g, "")) || 1,
+                            ),
+                          ),
+                        }
+                      : current,
+                  )
+                }
                 style={[
-                  styles.statLabel,
+                  styles.editInput,
                   {
-                    color: colors.textSecondary,
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
+                    color: colors.textPrimary,
+                  },
+                ]}
+              />
+              <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
+                Spam detection window (minutes)
+              </Text>
+              <TextInput
+                keyboardType="number-pad"
+                value={String(room.spamWindowMinutes)}
+                onChangeText={(value) =>
+                  setRoom((current) =>
+                    current
+                      ? {
+                          ...current,
+                          spamWindowMinutes: Math.max(
+                            1,
+                            Math.min(
+                              1440,
+                              Number(value.replace(/[^0-9]/g, "")) || 1,
+                            ),
+                          ),
+                        }
+                      : current,
+                  )
+                }
+                style={[
+                  styles.editInput,
+                  {
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
+                    color: colors.textPrimary,
+                  },
+                ]}
+              />
+              <Pressable
+                onPress={() => void saveModerationSettings()}
+                disabled={settingsSaving}
+                style={[
+                  styles.primaryButton,
+                  {
+                    backgroundColor: colors.primary,
+                    marginTop: 14,
+                    opacity: settingsSaving ? 0.65 : 1,
                   },
                 ]}
               >
-                People here
-              </Text>
+                {settingsSaving ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Ionicons name="save-outline" size={18} color="#FFFFFF" />
+                )}
+                <Text style={styles.primaryButtonText}>Save room settings</Text>
+              </Pressable>
             </View>
-
+          ) : (
             <View
               style={[
-                styles.statDivider,
+                styles.infoCard,
                 {
-                  backgroundColor: colors.divider,
+                  backgroundColor: colors.surface,
+                  borderColor: colors.divider,
+                },
+              ]}
+            >
+              <Text
+                style={[styles.sectionTitle, { color: colors.textPrimary }]}
+              >
+                Room members
+              </Text>
+              <Text
+                style={[styles.helperText, { color: colors.textSecondary }]}
+              >
+                See who is part of this conversation.
+              </Text>
+              <ManagementRow
+                colors={colors}
+                icon="people-outline"
+                title="View participants"
+                subtitle={`${room.participants} ${room.participants === 1 ? "member" : "members"}`}
+                onPress={openParticipants}
+                last
+              />
+            </View>
+          )}
+
+          {isGlobalAdmin && !canManageRoom ? (
+            <View
+              style={[
+                styles.infoCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.divider,
+                },
+              ]}
+            >
+              <Text
+                style={[styles.sectionTitle, { color: colors.textPrimary }]}
+              >
+                App administration
+              </Text>
+              <Text
+                style={[styles.helperText, { color: colors.textSecondary }]}
+              >
+                Classify app-created rooms as General Rooms. General Rooms
+                always block links and video calls.
+              </Text>
+              <ManagementRow
+                colors={colors}
+                icon="settings-outline"
+                title={
+                  room.roomOrigin === "general"
+                    ? "Change to Individual Room"
+                    : "Mark as General Room"
+                }
+                subtitle={
+                  room.roomOrigin === "general"
+                    ? "Use individual-room link and video settings"
+                    : "Apply General Room restrictions"
+                }
+                loading={settingsSaving}
+                onPress={() => void changeRoomOrigin()}
+                last
+              />
+            </View>
+          ) : null}
+
+          <View
+            style={[
+              styles.infoCard,
+              { backgroundColor: colors.surface, borderColor: colors.divider },
+            ]}
+          >
+            <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
+              Room activities
+            </Text>
+            <ManagementRow
+              colors={colors}
+              icon="bar-chart-outline"
+              title="Polls and voting"
+              subtitle="Create polls or vote in current polls"
+              onPress={openPolls}
+            />
+            <ManagementRow
+              colors={colors}
+              icon="calendar-outline"
+              title="Room events"
+              subtitle="View events, vote/RSVP and set reminders"
+              onPress={openEvents}
+              last
+            />
+          </View>
+
+          {isMember ? (
+            <View
+              style={[
+                styles.infoCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.divider,
+                },
+              ]}
+            >
+              <RoomSettingRow
+                colors={colors}
+                title="Mute room notifications"
+                description="Stop room activity alerts on this account."
+                value={notificationsMuted}
+                disabled={false}
+                onValueChange={(value) =>
+                  void saveNotificationPreference(value)
+                }
+              />
+            </View>
+          ) : null}
+
+          {!isOwner ? (
+            <View style={styles.bottomActions}>
+              {isMember ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={saving}
+                  onPress={leaveRoom}
+                  style={[
+                    styles.leaveButton,
+                    { borderColor: colors.border, opacity: saving ? 0.65 : 1 },
+                  ]}
+                >
+                  {saving ? (
+                    <ActivityIndicator color={colors.textPrimary} />
+                  ) : (
+                    <Ionicons
+                      name="exit-outline"
+                      size={18}
+                      color={colors.textPrimary}
+                    />
+                  )}
+                  <Text
+                    style={[
+                      styles.leaveButtonText,
+                      { color: colors.textPrimary },
+                    ]}
+                  >
+                    Leave room
+                  </Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={saving || joinRequestPending}
+                  onPress={() => void joinRoom()}
+                  style={[
+                    styles.primaryButton,
+                    {
+                      backgroundColor: colors.primary,
+                      opacity: saving || joinRequestPending ? 0.65 : 1,
+                    },
+                  ]}
+                >
+                  {saving ? (
+                    <ActivityIndicator color="#FFFFFF" />
+                  ) : (
+                    <Ionicons
+                      name={
+                        joinRequestPending
+                          ? "time-outline"
+                          : "add-circle-outline"
+                      }
+                      size={19}
+                      color="#FFFFFF"
+                    />
+                  )}
+                  <Text style={styles.primaryButtonText}>
+                    {joinRequestPending ? "Request pending" : "Join room"}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+          ) : null}
+        </ScrollView>
+      )}
+
+      <Modal
+        visible={editModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setEditModalVisible(false)}
+      >
+        <View style={styles.modalRoot}>
+          <Pressable
+            style={styles.modalBackdrop}
+            onPress={() => setEditModalVisible(false)}
+          />
+          <View style={[styles.editSheet, { backgroundColor: colors.surface }]}>
+            <View
+              style={[styles.sheetHandle, { backgroundColor: colors.border }]}
+            />
+            <View
+              style={[
+                styles.sheetHeader,
+                { borderBottomColor: colors.divider },
+              ]}
+            >
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[styles.sheetTitle, { color: colors.textPrimary }]}
+                >
+                  Edit room details
+                </Text>
+                <Text
+                  style={[
+                    styles.sheetSubtitle,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Update what members see about this room.
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setEditModalVisible(false)}
+                hitSlop={10}
+              >
+                <Ionicons name="close" size={24} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+
+            <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
+              Room name
+            </Text>
+            <TextInput
+              value={editName}
+              onChangeText={setEditName}
+              placeholder="Enter room name"
+              placeholderTextColor={colors.textSecondary}
+              maxLength={80}
+              returnKeyType="done"
+              style={[
+                styles.editInput,
+                {
+                  backgroundColor: colors.background,
+                  borderColor: colors.border,
+                  color: colors.textPrimary,
                 },
               ]}
             />
 
-            <View style={styles.stat}>
-              <Text
-                style={[
-                  styles.statValue,
-                  {
-                    color: colors.textPrimary,
-                  },
-                ]}
-              >
-                {room.maxParticipants || "—"}
-              </Text>
+            <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
+              Room limit
+            </Text>
+            <TextInput
+              value={editMaxParticipants}
+              onChangeText={(value) =>
+                setEditMaxParticipants(value.replace(/[^0-9]/g, ""))
+              }
+              placeholder="No limit"
+              placeholderTextColor={colors.textSecondary}
+              keyboardType="number-pad"
+              maxLength={5}
+              returnKeyType="done"
+              style={[
+                styles.editInput,
+                {
+                  backgroundColor: colors.background,
+                  borderColor: colors.border,
+                  color: colors.textPrimary,
+                },
+              ]}
+            />
+            <Text style={[styles.fieldHint, { color: colors.textSecondary }]}>
+              Leave blank for no room limit. The limit cannot be lower than the
+              current number of members.
+            </Text>
 
-              <Text
+            <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
+              Description
+            </Text>
+            <TextInput
+              value={editDescription}
+              onChangeText={setEditDescription}
+              placeholder="Describe what this room is about"
+              placeholderTextColor={colors.textSecondary}
+              maxLength={500}
+              multiline
+              textAlignVertical="top"
+              style={[
+                styles.editInput,
+                styles.descriptionInput,
+                {
+                  backgroundColor: colors.background,
+                  borderColor: colors.border,
+                  color: colors.textPrimary,
+                },
+              ]}
+            />
+            <Text
+              style={[styles.characterCount, { color: colors.textSecondary }]}
+            >
+              {editDescription.length}/500
+            </Text>
+
+            <View style={styles.sheetActions}>
+              <Pressable
+                onPress={() => setEditModalVisible(false)}
+                disabled={saving}
+                style={[styles.cancelButton, { borderColor: colors.border }]}
+              >
+                <Text
+                  style={[
+                    styles.cancelButtonText,
+                    { color: colors.textPrimary },
+                  ]}
+                >
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => void saveRoomDetails()}
+                disabled={saving}
                 style={[
-                  styles.statLabel,
+                  styles.saveButton,
                   {
-                    color: colors.textSecondary,
+                    backgroundColor: colors.primary,
+                    opacity: saving ? 0.65 : 1,
                   },
                 ]}
               >
-                Room limit
-              </Text>
+                {saving ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Ionicons name="checkmark" size={18} color="#FFFFFF" />
+                )}
+                <Text style={styles.saveButtonText}>Save changes</Text>
+              </Pressable>
             </View>
           </View>
-        </ScrollView>
-      )}
+        </View>
+      </Modal>
+
+      <Modal
+        visible={leaveModalMode !== null}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => {
+          if (!saving) setLeaveModalMode(null);
+        }}
+      >
+        <View style={styles.modalRoot}>
+          <Pressable
+            style={styles.modalBackdrop}
+            onPress={() => {
+              if (!saving) setLeaveModalMode(null);
+            }}
+          />
+          <View
+            style={[
+              styles.leaveSheet,
+              { backgroundColor: colors.surface, borderColor: colors.border },
+            ]}
+          >
+            <View
+              style={[styles.sheetHandle, { backgroundColor: colors.border }]}
+            />
+            <View
+              style={[
+                styles.leaveIconWrap,
+                { backgroundColor: colors.disabledBackground },
+              ]}
+            >
+              <Ionicons
+                name={
+                  leaveModalMode === "confirm"
+                    ? "exit-outline"
+                    : "alert-circle-outline"
+                }
+                size={24}
+                color={
+                  leaveModalMode === "confirm"
+                    ? colors.primary
+                    : colors.textSecondary
+                }
+              />
+            </View>
+            <Text
+              style={[styles.leaveSheetTitle, { color: colors.textPrimary }]}
+            >
+              {leaveModalMode === "confirm"
+                ? `Leave ${room?.name ?? "this room"}?`
+                : "Could not leave room"}
+            </Text>
+            <Text
+              style={[styles.leaveSheetBody, { color: colors.textSecondary }]}
+            >
+              {leaveModalMode === "confirm"
+                ? `You will no longer be a participant. The room and its messages will remain available to other members. You can rejoin unless the room creator has banned you.`
+                : leaveErrorMessage}
+            </Text>
+            <View style={styles.sheetActions}>
+              {leaveModalMode === "confirm" ? (
+                <>
+                  <Pressable
+                    onPress={() => setLeaveModalMode(null)}
+                    disabled={saving}
+                    style={[
+                      styles.cancelButton,
+                      {
+                        borderColor: colors.border,
+                        opacity: saving ? 0.65 : 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.cancelButtonText,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Cancel
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => void confirmLeaveRoom()}
+                    disabled={saving}
+                    style={[
+                      styles.saveButton,
+                      {
+                        backgroundColor: colors.primary,
+                        opacity: saving ? 0.65 : 1,
+                      },
+                    ]}
+                  >
+                    {saving ? (
+                      <ActivityIndicator color="#FFFFFF" />
+                    ) : (
+                      <Ionicons name="exit-outline" size={17} color="#FFFFFF" />
+                    )}
+                    <Text style={styles.saveButtonText}>Leave room</Text>
+                  </Pressable>
+                </>
+              ) : (
+                <Pressable
+                  onPress={() => setLeaveModalMode(null)}
+                  style={[
+                    styles.saveButton,
+                    { flex: 1, backgroundColor: colors.primary },
+                  ]}
+                >
+                  <Text style={styles.saveButtonText}>Okay</Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-  },
+function RoomSettingRow({
+  colors,
+  title,
+  description,
+  value,
+  disabled,
+  onValueChange,
+}: {
+  colors: ThemeColors;
+  title: string;
+  description: string;
+  value: boolean;
+  disabled: boolean;
+  onValueChange: (value: boolean) => void;
+}) {
+  return (
+    <View
+      style={[styles.roomSettingRow, { borderBottomColor: colors.divider }]}
+    >
+      <View style={styles.roomSettingText}>
+        <Text style={[styles.managementTitle, { color: colors.textPrimary }]}>
+          {title}
+        </Text>
+        <Text
+          style={[styles.managementSubtitle, { color: colors.textSecondary }]}
+        >
+          {description}
+        </Text>
+      </View>
+      <Switch
+        value={value}
+        disabled={disabled}
+        onValueChange={onValueChange}
+        trackColor={{ false: colors.border, true: colors.primary }}
+      />
+    </View>
+  );
+}
 
+function ManagementRow({
+  colors,
+  icon,
+  title,
+  subtitle,
+  onPress,
+  loading = false,
+  last = false,
+}: {
+  colors: ThemeColors;
+  icon: React.ComponentProps<typeof Ionicons>["name"];
+  title: string;
+  subtitle: string;
+  onPress: () => void;
+  loading?: boolean;
+  last?: boolean;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      disabled={loading}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.managementRow,
+        !last && {
+          borderBottomWidth: StyleSheet.hairlineWidth,
+          borderBottomColor: colors.divider,
+        },
+        { opacity: loading ? 0.65 : pressed ? 0.75 : 1 },
+      ]}
+    >
+      <View
+        style={[styles.managementIcon, { backgroundColor: colors.background }]}
+      >
+        {loading ? (
+          <ActivityIndicator color={colors.primary} size="small" />
+        ) : (
+          <Ionicons name={icon} size={20} color={colors.primary} />
+        )}
+      </View>
+      <View style={styles.managementTextWrap}>
+        <Text style={[styles.managementTitle, { color: colors.textPrimary }]}>
+          {title}
+        </Text>
+        <Text
+          style={[styles.managementSubtitle, { color: colors.textSecondary }]}
+        >
+          {subtitle}
+        </Text>
+      </View>
+      <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  safeArea: { flex: 1 },
   header: {
-    minHeight: 72,
+    minHeight: 64,
     paddingHorizontal: 10,
     flexDirection: "row",
     alignItems: "center",
     borderBottomWidth: 1,
   },
-
   backButton: {
     width: 42,
     height: 42,
     alignItems: "center",
     justifyContent: "center",
   },
-
-  headerTitle: {
-    fontSize: 18,
-    fontWeight: "800",
-  },
-
+  headerTitle: { flex: 1, fontSize: 18, fontWeight: "800", marginLeft: 3 },
   loading: {
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
+    padding: 24,
   },
-
-  content: {
-    padding: 18,
-    paddingBottom: 32,
-    alignItems: "center",
-  },
-
-  roomImage: {
+  content: { padding: 18, paddingBottom: 32 },
+  roomImageWrap: {
     width: 112,
     height: 112,
-    borderRadius: 24,
+    alignSelf: "center",
     marginTop: 10,
   },
-
-  roomImageFallback: {
+  roomImage: {
+    width: "100%",
+    height: "100%",
+    borderRadius: 24,
+    backgroundColor: "#E8ECF2",
+  },
+  editPhotoButton: {
+    position: "absolute",
+    right: -5,
+    bottom: -5,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     alignItems: "center",
     justifyContent: "center",
+    borderWidth: 3,
+    borderColor: "#FFFFFF",
   },
-
+  titleRow: { width: "100%", marginTop: 17, alignItems: "center" },
   roomName: {
-    marginTop: 17,
+    width: "100%",
     fontSize: 23,
     fontWeight: "800",
     textAlign: "center",
   },
-
   category: {
     marginTop: 6,
     fontSize: 11,
     fontWeight: "800",
     textTransform: "uppercase",
+    textAlign: "center",
   },
-
+  ownerBadge: {
+    alignSelf: "center",
+    marginTop: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 10,
+  },
+  ownerBadgeText: {
+    marginLeft: 4,
+    fontSize: 9,
+    fontWeight: "900",
+    letterSpacing: 0.4,
+  },
   statusPill: {
     marginTop: 12,
     minHeight: 24,
     borderRadius: 12,
     paddingHorizontal: 10,
+    alignSelf: "center",
     flexDirection: "row",
     alignItems: "center",
   },
-
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    marginRight: 5,
-  },
-
-  statusText: {
-    fontSize: 9,
-    fontWeight: "800",
-  },
-
-  infoCard: {
-    width: "100%",
-    borderWidth: 1,
-    borderRadius: 17,
-    padding: 16,
-    marginTop: 22,
-  },
-
-  sectionTitle: {
-    fontSize: 15,
-    fontWeight: "800",
-  },
-
-  description: {
-    marginTop: 8,
-    fontSize: 13,
-    lineHeight: 20,
-  },
-
+  statusDot: { width: 6, height: 6, borderRadius: 3, marginRight: 5 },
+  statusText: { fontSize: 9, fontWeight: "800" },
   statsCard: {
     width: "100%",
     minHeight: 88,
     borderWidth: 1,
     borderRadius: 17,
-    marginTop: 10,
+    marginTop: 20,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 14,
   },
-
-  stat: {
-    flex: 1,
-    alignItems: "center",
+  stat: { flex: 1, alignItems: "center" },
+  statValue: { fontSize: 20, fontWeight: "800" },
+  statLabel: { fontSize: 11, marginTop: 3 },
+  statDivider: { width: 1, height: 42 },
+  infoCard: {
+    width: "100%",
+    borderWidth: 1,
+    borderRadius: 17,
+    padding: 16,
+    marginTop: 12,
   },
-
-  statValue: {
-    fontSize: 20,
+  sectionHeadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  sectionTitle: { fontSize: 15, fontWeight: "800" },
+  inlineEditButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 4,
+    paddingLeft: 8,
+  },
+  inlineEditText: { marginLeft: 4, fontSize: 12, fontWeight: "800" },
+  description: { marginTop: 8, fontSize: 13, lineHeight: 20 },
+  helperText: { marginTop: 5, fontSize: 12, lineHeight: 18 },
+  roomSettingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 10,
+  },
+  roomSettingText: { flex: 1, minWidth: 0 },
+  managementRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 13,
+  },
+  managementIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
+  },
+  managementTextWrap: { flex: 1, minWidth: 0, marginRight: 8 },
+  managementTitle: { fontSize: 13.5, lineHeight: 18, fontWeight: "800" },
+  managementSubtitle: { marginTop: 3, fontSize: 11.5, lineHeight: 16 },
+  bottomActions: { marginTop: 16, marginBottom: 5 },
+  primaryButton: {
+    minHeight: 48,
+    borderRadius: 15,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 18,
+  },
+  primaryButtonText: {
+    color: "#FFFFFF",
+    marginLeft: 8,
+    fontSize: 14,
     fontWeight: "800",
   },
-
-  statLabel: {
-    fontSize: 10,
+  leaveButton: {
+    minHeight: 48,
+    borderRadius: 15,
+    borderWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 18,
+  },
+  leaveButtonText: { marginLeft: 8, fontSize: 14, fontWeight: "800" },
+  secondaryButton: {
+    marginTop: 16,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+  },
+  secondaryButtonText: { fontSize: 13, fontWeight: "800" },
+  modalRoot: { flex: 1, justifyContent: "flex-end" },
+  modalBackdrop: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: "rgba(0,0,0,0.48)",
+  },
+  editSheet: {
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 26,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+  },
+  leaveSheet: {
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 26,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  leaveIconWrap: {
+    width: 48,
+    height: 48,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    alignSelf: "center",
+    marginTop: 8,
+    marginBottom: 12,
+  },
+  leaveSheetTitle: {
+    fontSize: 19,
+    lineHeight: 25,
+    fontWeight: "900",
+    textAlign: "center",
+  },
+  leaveSheetBody: {
+    marginTop: 8,
+    fontSize: 13.5,
+    lineHeight: 20,
+    textAlign: "center",
+  },
+  sheetHandle: {
+    width: 42,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: "center",
+    marginBottom: 8,
+  },
+  sheetHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingBottom: 15,
+    marginBottom: 16,
+    borderBottomWidth: 1,
+  },
+  sheetTitle: { fontSize: 18, fontWeight: "900" },
+  sheetSubtitle: { marginTop: 4, fontSize: 12, lineHeight: 17 },
+  inputLabel: {
+    marginBottom: 7,
+    marginTop: 2,
+    fontSize: 12,
+    fontWeight: "800",
+  },
+  fieldHint: { marginTop: -10, marginBottom: 14, fontSize: 11, lineHeight: 16 },
+  editInput: {
+    minHeight: 46,
+    paddingHorizontal: 13,
+    borderRadius: 12,
+    borderWidth: 1,
+    fontSize: 14,
+    marginBottom: 15,
+  },
+  descriptionInput: { minHeight: 94, paddingTop: 12, paddingBottom: 12 },
+  characterCount: {
+    marginTop: -10,
+    marginBottom: 14,
+    fontSize: 11,
+    textAlign: "right",
+  },
+  sheetActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
     marginTop: 3,
   },
-
-  statDivider: {
-    width: 1,
-    height: 42,
+  cancelButton: {
+    flex: 1,
+    minHeight: 46,
+    borderWidth: 1,
+    borderRadius: 13,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  cancelButtonText: { fontSize: 13, fontWeight: "800" },
+  saveButton: {
+    flex: 1.3,
+    minHeight: 46,
+    borderRadius: 13,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  saveButtonText: {
+    color: "#FFFFFF",
+    marginLeft: 6,
+    fontSize: 13,
+    fontWeight: "800",
   },
 });

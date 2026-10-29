@@ -1,337 +1,1430 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
+  Alert,
+  FlatList,
   Image,
+  Modal,
   Pressable,
-  ScrollView,
+  RefreshControl,
   StyleSheet,
   Text,
+  TextInput,
   useColorScheme,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { router, useLocalSearchParams } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
+import {
+  SafeAreaView,
+  useSafeAreaInsets,
+} from "react-native-safe-area-context";
+import { useLocalSearchParams, useRouter } from "expo-router";
 
-import { themes, type ThemeColors } from "@/theme/colors";
 import { supabase } from "@/lib/supabase";
+import { themes, type ThemeColors } from "@/theme/colors";
 
-type RawRecord = Record<string, unknown>;
+type DatabaseRow = Record<string, any>;
 
 type Participant = {
   id: string;
   name: string;
   username: string | null;
   avatarUrl: string | null;
-  role: string;
+  avatarSource: string | null;
+  isAdmin: boolean;
+  isCreator: boolean;
 };
 
-function isRecord(value: unknown): value is RawRecord {
-  return typeof value === "object" && value !== null;
-}
+const PROFILE_MEDIA_BUCKET = "profile-media";
+const PROFILE_MEDIA_SIGNED_SECONDS = 60 * 60;
+const FALLBACK_AVATAR = require("@/assets/images/icon.png");
 
-function getString(record: RawRecord, keys: string[]): string | null {
+function pickString(
+  value: DatabaseRow | null | undefined,
+  keys: string[],
+  fallback = "",
+): string {
+  if (!value) return fallback;
+
   for (const key of keys) {
-    const value = record[key];
-
-    if (typeof value === "string" && value.trim()) {
-      return value;
+    const candidate = value[key];
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
     }
   }
 
-  return null;
+  return fallback;
 }
 
-function getDisplayName(row: RawRecord): string {
-  return (
-    (getString(row, ["display_name", "name", "username"]) ??
-      [getString(row, ["first_name"]), getString(row, ["last_name"])]
-        .filter(Boolean)
-        .join(" ")
-        .trim()) ||
-    "1Go User"
+function getDisplayName(profile: DatabaseRow | undefined): string {
+  const displayName = pickString(
+    profile,
+    ["display_name", "name", "full_name"],
+    "",
+  );
+  if (displayName) return displayName;
+
+  const firstName = pickString(profile, ["first_name"], "");
+  const lastName = pickString(profile, ["last_name"], "");
+  const combinedName = `${firstName} ${lastName}`.trim();
+  return combinedName || getUsername(profile) || "User";
+}
+
+function getUsername(profile: DatabaseRow | undefined): string | null {
+  const username = pickString(profile, ["username", "user_name", "handle"], "");
+  return username ? username.replace(/^@+/, "") : null;
+}
+
+function getProfileAvatar(profile: DatabaseRow | undefined): string | null {
+  const value = pickString(
+    profile,
+    [
+      "profile_photo_url",
+      "avatar_url",
+      "photo_url",
+      "profile_photo",
+      "profile_image",
+      "image_url",
+      "avatar",
+    ],
+    "",
+  );
+
+  return value || null;
+}
+
+function getRoomTitle(room: DatabaseRow | null | undefined): string {
+  return pickString(
+    room,
+    ["name", "title", "room_name", "display_name"],
+    "Room",
   );
 }
 
-function getAvatarUrl(row: RawRecord): string | null {
-  return getString(row, [
-    "avatar_url",
-    "photo_url",
-    "profile_photo",
-    "profile_image",
-    "image_url",
-    "avatar",
-  ]);
+function isCurrentMember(row: DatabaseRow): boolean {
+  const status = String(row?.status ?? "")
+    .trim()
+    .toLowerCase();
+  // Older rows or schemas without a status value remain visible. In schemas
+  // with membership statuses, only people who are still in the room are shown.
+  return !status || status === "active" || status === "muted";
+}
+
+async function resolveProfileImage(
+  rawValue: string | null,
+): Promise<string | null> {
+  if (!rawValue?.trim()) return null;
+
+  const raw = rawValue.trim();
+  const storagePathMatch = raw.match(
+    /\/storage\/v1\/object\/(?:public|sign|authenticated)\/profile-media\/([^?]+)/i,
+  );
+
+  // Remote profile images outside this Supabase bucket can be used as-is.
+  if (/^https?:\/\//i.test(raw) && !storagePathMatch) {
+    return raw;
+  }
+
+  let objectPath = storagePathMatch?.[1] || raw;
+  try {
+    objectPath = decodeURIComponent(objectPath);
+  } catch {
+    // Leave the object key untouched if it is not URI-encoded.
+  }
+
+  if (objectPath.startsWith(`${PROFILE_MEDIA_BUCKET}/`)) {
+    objectPath = objectPath.slice(PROFILE_MEDIA_BUCKET.length + 1);
+  }
+
+  if (!objectPath) return null;
+
+  const { data, error } = await supabase.storage
+    .from(PROFILE_MEDIA_BUCKET)
+    .createSignedUrl(objectPath, PROFILE_MEDIA_SIGNED_SECONDS);
+
+  if (error || !data?.signedUrl) {
+    console.warn(
+      "Unable to load participant profile image:",
+      error?.message || objectPath,
+    );
+    return null;
+  }
+
+  void Image.prefetch(data.signedUrl).catch(() => undefined);
+  return data.signedUrl;
 }
 
 export default function RoomParticipantsScreen() {
+  const router = useRouter();
+  const params = useLocalSearchParams<{ id?: string | string[] }>();
+  const insets = useSafeAreaInsets();
   const colorScheme = useColorScheme();
-
   const colors: ThemeColors =
     colorScheme === "dark"
       ? themes.electricAzure.dark
       : themes.electricAzure.light;
 
-  const { id } = useLocalSearchParams<{
-    id: string;
-  }>();
+  const roomId = Array.isArray(params.id)
+    ? params.id[0] || ""
+    : params.id || "";
 
-  const [roomName, setRoomName] = useState("Participants");
-
+  const [roomName, setRoomName] = useState("Room");
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [roomCreatorId, setRoomCreatorId] = useState<string | null>(null);
+  const [removingParticipantId, setRemovingParticipantId] = useState<
+    string | null
+  >(null);
+  const [selectedParticipantForActions, setSelectedParticipantForActions] =
+    useState<Participant | null>(null);
+  const [participantActionStep, setParticipantActionStep] = useState<
+    "menu" | "removeConfirm" | "banConfirm"
+  >("menu");
+  const [isRoomAdmin, setIsRoomAdmin] = useState(false);
   const [participants, setParticipants] = useState<Participant[]>([]);
-
+  const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
+  const [brokenAvatarIds, setBrokenAvatarIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const mountedRef = useRef(true);
+  const fetchInProgressRef = useRef(false);
 
-  const handleBack = useCallback(() => {
-    if (router.canGoBack()) {
-      router.back();
-      return;
-    }
-
-    if (id) {
-      router.replace({
-        pathname: "/(app)/room-chat/[id]",
-        params: { id },
-      });
-    }
-  }, [id]);
+  const isRoomOwner = Boolean(
+    currentUserId && roomCreatorId && currentUserId === roomCreatorId,
+  );
 
   useEffect(() => {
-    const load = async () => {
-      if (!id) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadParticipants = useCallback(
+    async (silent = false) => {
+      if (!roomId) {
+        setErrorMessage("This room could not be identified.");
         setLoading(false);
+        setRefreshing(false);
         return;
       }
 
+      if (fetchInProgressRef.current) return;
+      fetchInProgressRef.current = true;
+      if (silent) setRefreshing(true);
+      else setLoading(true);
+      setErrorMessage("");
+
       try {
-        const { data: room, error: roomError } = await supabase
-          .from("rooms")
-          .select("name")
-          .eq("id", id)
-          .single();
-
-        if (roomError) {
-          throw roomError;
+        const [authResult, roomResult, membersResult] = await Promise.all([
+          supabase.auth.getUser(),
+          supabase.from("rooms").select("*").eq("id", roomId).maybeSingle(),
+          supabase.from("room_members").select("*").eq("room_id", roomId),
+        ]);
+        if (authResult.error) {
+          console.warn(
+            "Unable to identify current user for participant management:",
+            authResult.error.message,
+          );
         }
+        const nextCurrentUserId = authResult.data.user?.id ?? null;
 
-        if (isRecord(room)) {
-          setRoomName(getString(room, ["name"]) ?? "Participants");
-        }
+        if (membersResult.error) throw membersResult.error;
 
-        const { data: members, error: membersError } = await supabase
-          .from("room_members")
-          .select("*")
-          .eq("room_id", id);
+        const room = (roomResult.data || null) as DatabaseRow | null;
+        const nextRoomName = getRoomTitle(room);
+        const nextCreatorId = room?.creator_id ? String(room.creator_id) : null;
+        setCurrentUserId(nextCurrentUserId);
+        setRoomCreatorId(nextCreatorId);
+        const memberRows = ((membersResult.data || []) as DatabaseRow[]).filter(
+          isCurrentMember,
+        );
+        const currentMembership = memberRows.find(
+          (row) =>
+            String(row.user_id || "") === String(nextCurrentUserId || ""),
+        );
+        setIsRoomAdmin(
+          Boolean(nextCurrentUserId && nextCreatorId === nextCurrentUserId) ||
+            ["admin", "moderator", "owner"].includes(
+              String(currentMembership?.role || ""),
+            ),
+        );
+        const userIds = [
+          ...new Set(
+            memberRows.map((row) => String(row.user_id || "")).filter(Boolean),
+          ),
+        ];
 
-        if (membersError) {
-          throw membersError;
-        }
-
-        const rows = (members ?? []).filter(isRecord);
-
-        const ids = rows
-          .map((row) => getString(row, ["user_id"]))
-          .filter((value): value is string => Boolean(value));
-
-        const profiles = new Map<string, RawRecord>();
-
-        if (ids.length) {
-          const { data: profileRows, error: profileError } = await supabase
+        let profiles: DatabaseRow[] = [];
+        if (userIds.length) {
+          const profilesResult = await supabase
             .from("profiles")
             .select("*")
-            .in("id", ids);
+            .in("id", userIds);
 
-          if (profileError) {
-            throw profileError;
-          }
-
-          for (const row of profileRows ?? []) {
-            if (!isRecord(row)) {
-              continue;
-            }
-
-            const profileId = getString(row, ["id"]);
-
-            if (profileId) {
-              profiles.set(profileId, row);
-            }
+          if (profilesResult.error) {
+            console.warn(
+              "Unable to load participant profiles:",
+              profilesResult.error.message,
+            );
+          } else {
+            profiles = (profilesResult.data || []) as DatabaseRow[];
           }
         }
 
-        setParticipants(
-          rows
-            .map((member) => {
-              const userId = getString(member, ["user_id"]);
+        const profilesById: Record<string, DatabaseRow> = {};
+        for (const profile of profiles) {
+          if (profile?.id) profilesById[String(profile.id)] = profile;
+        }
 
-              if (!userId) {
-                return null;
-              }
+        const nextParticipants: Participant[] = memberRows
+          .map((row): Participant | null => {
+            const id = String(row.user_id || "");
+            if (!id) return null;
+            const profile = profilesById[id];
+            return {
+              id,
+              name: getDisplayName(profile),
+              username: getUsername(profile),
+              avatarUrl: null,
+              avatarSource: getProfileAvatar(profile),
+              isAdmin: Boolean(
+                (nextCreatorId && id === nextCreatorId) ||
+                ["admin", "moderator", "owner"].includes(
+                  String(row.role || ""),
+                ),
+              ),
+              isCreator: Boolean(nextCreatorId && id === nextCreatorId),
+            };
+          })
+          .filter(
+            (participant): participant is Participant => participant !== null,
+          )
+          .sort((a, b) => {
+            if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+            return a.name.localeCompare(b.name, undefined, {
+              sensitivity: "base",
+            });
+          });
 
-              const profile = profiles.get(userId) ?? {};
-
-              return {
-                id: userId,
-                name: getDisplayName(profile),
-                username: getString(profile, ["username"]),
-                avatarUrl: getAvatarUrl(profile),
-                role: getString(member, ["role", "member_role"]) ?? "Member",
-              };
-            })
-            .filter((value): value is Participant => Boolean(value)),
-        );
-      } catch (error) {
-        console.error("[1Go] Failed to load participants:", error);
-      } finally {
+        if (!mountedRef.current) return;
+        setRoomName(nextRoomName);
+        setParticipants(nextParticipants);
+        setBrokenAvatarIds(new Set());
         setLoading(false);
-      }
-    };
+        setRefreshing(false);
 
-    load();
-  }, [id]);
+        // Let the participant list render first. Private Supabase Storage paths
+        // are resolved in parallel afterward so image signing doesn't block UI.
+        void Promise.all(
+          nextParticipants.map(async (participant) => ({
+            id: participant.id,
+            url: await resolveProfileImage(participant.avatarSource),
+          })),
+        ).then((resolvedImages) => {
+          if (!mountedRef.current) return;
+          const urlsById = new Map(
+            resolvedImages.map((entry) => [entry.id, entry.url]),
+          );
+          setParticipants((current) =>
+            current.map((participant) => ({
+              ...participant,
+              avatarUrl: urlsById.get(participant.id) || participant.avatarUrl,
+            })),
+          );
+        });
+
+        if (roomResult.error) {
+          console.warn(
+            "Unable to load room details for the participants screen:",
+            roomResult.error.message,
+          );
+        }
+      } catch (error) {
+        console.warn("Unable to load room participants:", error);
+        if (mountedRef.current) {
+          setErrorMessage(
+            "We couldn’t load the participants. Please try again.",
+          );
+          setLoading(false);
+          setRefreshing(false);
+        }
+      } finally {
+        fetchInProgressRef.current = false;
+      }
+    },
+    [roomId],
+  );
+
+  useEffect(() => {
+    void loadParticipants(false);
+
+    if (!roomId) return undefined;
+    const channel = supabase
+      .channel(`room-participants:${roomId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "room_members",
+          filter: `room_id=eq.${roomId}`,
+        },
+        () => {
+          void loadParticipants(true);
+        },
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [loadParticipants, roomId]);
+
+  const filteredParticipants = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return participants;
+
+    return participants.filter((participant) => {
+      const name = participant.name.toLowerCase();
+      const username = (participant.username || "").toLowerCase();
+      return name.includes(query) || username.includes(query);
+    });
+  }, [participants, searchQuery]);
+
+  const openProfile = useCallback(
+    (profileId: string) => {
+      router.push({
+        pathname: "/(app)/profile/[id]",
+        params: { id: profileId },
+      } as any);
+    },
+    [router],
+  );
+
+  const markAvatarBroken = useCallback((profileId: string) => {
+    setBrokenAvatarIds((previous) => {
+      if (previous.has(profileId)) return previous;
+      const next = new Set(previous);
+      next.add(profileId);
+      return next;
+    });
+  }, []);
+
+  const openParticipantActions = useCallback(
+    (participant: Participant) => {
+      if (
+        !roomId ||
+        !currentUserId ||
+        participant.id === currentUserId ||
+        removingParticipantId
+      ) {
+        return;
+      }
+
+      setSelectedParticipantForActions(participant);
+      setParticipantActionStep("menu");
+    },
+    [currentUserId, removingParticipantId, roomId],
+  );
+
+  const closeParticipantActions = useCallback(() => {
+    if (removingParticipantId) return;
+    setSelectedParticipantForActions(null);
+    setParticipantActionStep("menu");
+  }, [removingParticipantId]);
+
+  const reportParticipant = useCallback(
+    async (participant: Participant, reason: string) => {
+      if (!roomId || !currentUserId || participant.id === currentUserId) return;
+      try {
+        const { error } = await (supabase as any).rpc("report_room_content", {
+          p_room_id: roomId,
+          p_message_id: null,
+          p_reported_user_id: participant.id,
+          p_reason: reason,
+          p_details: null,
+        });
+        if (error) throw error;
+        Alert.alert("Report submitted", "Room admins can review this report.");
+      } catch (error) {
+        Alert.alert(
+          "Could not submit report",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    },
+    [currentUserId, roomId],
+  );
+
+  const executeParticipantAction = useCallback(
+    async (action: "remove" | "ban" | "promote" | "demote") => {
+      const participant = selectedParticipantForActions;
+      const isRoleAction = action === "promote" || action === "demote";
+      if (
+        !roomId ||
+        !currentUserId ||
+        !isRoomAdmin ||
+        !participant ||
+        participant.isCreator ||
+        participant.id === currentUserId ||
+        removingParticipantId
+      )
+        return;
+      if (!isRoleAction && (!isRoomAdmin || participant.isAdmin)) return;
+
+      setRemovingParticipantId(participant.id);
+      try {
+        if (isRoleAction) {
+          const { error } = await (supabase as any).rpc(
+            "set_room_member_role",
+            {
+              p_room_id: roomId,
+              p_user_id: participant.id,
+              p_role: action === "promote" ? "admin" : "member",
+            },
+          );
+          if (error) throw error;
+          setParticipants((current) =>
+            current.map((item) =>
+              item.id === participant.id
+                ? { ...item, isAdmin: action === "promote" }
+                : item,
+            ),
+          );
+        } else {
+          const rpcName =
+            action === "ban"
+              ? "ban_room_participant"
+              : "remove_room_participant";
+          const rpcArgs: Record<string, string> = {
+            p_room_id: roomId,
+            p_user_id: participant.id,
+          };
+          if (action === "ban")
+            rpcArgs.p_reason = "Removed and banned by room admin";
+          const { error } = await (supabase as any).rpc(rpcName, rpcArgs);
+          if (error) throw error;
+          setParticipants((current) =>
+            current.filter((item) => item.id !== participant.id),
+          );
+        }
+        setSelectedParticipantForActions(null);
+        setParticipantActionStep("menu");
+      } catch (error) {
+        const actionLabel =
+          action === "ban"
+            ? "remove and ban participant"
+            : action === "remove"
+              ? "remove participant"
+              : action === "promote"
+                ? "promote participant"
+                : "remove admin privileges";
+        Alert.alert(
+          `Could not ${actionLabel}`,
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setRemovingParticipantId(null);
+      }
+    },
+    [
+      currentUserId,
+      isRoomAdmin,
+      removingParticipantId,
+      roomId,
+      selectedParticipantForActions,
+    ],
+  );
+
+  const renderParticipant = useCallback(
+    ({ item }: { item: Participant }) => {
+      const avatarUri = brokenAvatarIds.has(item.id) ? null : item.avatarUrl;
+      const canRemove =
+        isRoomAdmin &&
+        !item.isAdmin &&
+        !item.isCreator &&
+        item.id !== currentUserId;
+      const canManageRoles =
+        isRoomAdmin && !item.isCreator && item.id !== currentUserId;
+      const isManaging = removingParticipantId === item.id;
+
+      return (
+        <View style={styles.participantRow}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Open ${item.name}'s profile${item.isAdmin ? ", room admin" : ""}`}
+            onPress={() => openProfile(item.id)}
+            style={({ pressed }) => [
+              styles.participantProfile,
+              { backgroundColor: pressed ? colors.surface : "transparent" },
+            ]}
+          >
+            <Image
+              source={avatarUri ? { uri: avatarUri } : FALLBACK_AVATAR}
+              onError={avatarUri ? () => markAvatarBroken(item.id) : undefined}
+              style={[styles.avatar, { backgroundColor: colors.surface }]}
+              resizeMode="cover"
+            />
+
+            <View style={styles.participantDetails}>
+              <View style={styles.nameAndBadge}>
+                <Text
+                  style={[
+                    styles.participantName,
+                    { color: colors.textPrimary },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {item.name}
+                </Text>
+                {item.isAdmin ? (
+                  <View
+                    style={[
+                      styles.adminBadge,
+                      { backgroundColor: colors.primary },
+                    ]}
+                  >
+                    <Ionicons
+                      name="shield-checkmark"
+                      size={11}
+                      color="#FFFFFF"
+                    />
+                    <Text style={styles.adminBadgeText}>Admin</Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text
+                style={[styles.username, { color: colors.textSecondary }]}
+                numberOfLines={1}
+              >
+                {item.username
+                  ? `@${item.username}`
+                  : item.isCreator
+                    ? "Room creator"
+                    : item.isAdmin
+                      ? "Room admin"
+                      : "Participant"}
+              </Text>
+            </View>
+            {!isRoomOwner ? (
+              <Ionicons
+                name="chevron-forward"
+                size={18}
+                color={colors.textSecondary}
+              />
+            ) : null}
+          </Pressable>
+
+          {item.id !== currentUserId ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Manage ${item.name} in room`}
+              disabled={Boolean(removingParticipantId)}
+              onPress={() => openParticipantActions(item)}
+              hitSlop={8}
+              style={({ pressed }) => [
+                styles.manageParticipantButton,
+                {
+                  backgroundColor: pressed
+                    ? colors.disabledBackground
+                    : "transparent",
+                  opacity: removingParticipantId && !isManaging ? 0.45 : 1,
+                },
+              ]}
+            >
+              {isManaging ? (
+                <ActivityIndicator size="small" color={colors.primary} />
+              ) : (
+                <Ionicons
+                  name="ellipsis-horizontal"
+                  size={20}
+                  color={colors.textSecondary}
+                />
+              )}
+            </Pressable>
+          ) : null}
+        </View>
+      );
+    },
+    [
+      brokenAvatarIds,
+      colors,
+      currentUserId,
+      isRoomAdmin,
+      isRoomOwner,
+      markAvatarBroken,
+      openProfile,
+      openParticipantActions,
+      removingParticipantId,
+      reportParticipant,
+    ],
+  );
+
+  const renderEmptyState = () => {
+    if (loading) {
+      return (
+        <View style={styles.centerState}>
+          <ActivityIndicator size="large" color={colors.primary} />
+          <Text style={[styles.stateTitle, { color: colors.textPrimary }]}>
+            Loading participants
+          </Text>
+          <Text style={[styles.stateCaption, { color: colors.textSecondary }]}>
+            This should only take a moment.
+          </Text>
+        </View>
+      );
+    }
+
+    if (errorMessage) {
+      return (
+        <View style={styles.centerState}>
+          <View
+            style={[styles.stateIconWrap, { backgroundColor: colors.surface }]}
+          >
+            <Ionicons
+              name="cloud-offline-outline"
+              size={26}
+              color={colors.textSecondary}
+            />
+          </View>
+          <Text style={[styles.stateTitle, { color: colors.textPrimary }]}>
+            Couldn’t load participants
+          </Text>
+          <Text style={[styles.stateCaption, { color: colors.textSecondary }]}>
+            {errorMessage}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void loadParticipants(false)}
+            style={({ pressed }) => [
+              styles.retryButton,
+              { backgroundColor: colors.primary, opacity: pressed ? 0.86 : 1 },
+            ]}
+          >
+            <Text style={styles.retryButtonText}>Try again</Text>
+          </Pressable>
+        </View>
+      );
+    }
+
+    if (searchQuery.trim()) {
+      return (
+        <View style={styles.centerState}>
+          <View
+            style={[styles.stateIconWrap, { backgroundColor: colors.surface }]}
+          >
+            <Ionicons
+              name="search-outline"
+              size={25}
+              color={colors.textSecondary}
+            />
+          </View>
+          <Text style={[styles.stateTitle, { color: colors.textPrimary }]}>
+            No results found
+          </Text>
+          <Text style={[styles.stateCaption, { color: colors.textSecondary }]}>
+            Try a different name or username.
+          </Text>
+        </View>
+      );
+    }
+
+    return (
+      <View style={styles.centerState}>
+        <View
+          style={[styles.stateIconWrap, { backgroundColor: colors.surface }]}
+        >
+          <Ionicons
+            name="people-outline"
+            size={26}
+            color={colors.textSecondary}
+          />
+        </View>
+        <Text style={[styles.stateTitle, { color: colors.textPrimary }]}>
+          No participants yet
+        </Text>
+        <Text style={[styles.stateCaption, { color: colors.textSecondary }]}>
+          Participants will appear here when they join this room.
+        </Text>
+      </View>
+    );
+  };
 
   return (
     <SafeAreaView
-      style={[
-        styles.safeArea,
-        {
-          backgroundColor: colors.background,
-        },
-      ]}
+      style={[styles.safeArea, { backgroundColor: colors.background }]}
+      edges={["top", "left", "right"]}
     >
-      <View
-        style={[
-          styles.header,
-          {
-            backgroundColor: colors.surface,
-            borderBottomColor: colors.divider,
-          },
-        ]}
-      >
-        <Pressable onPress={handleBack} style={styles.backButton}>
-          <Ionicons name="arrow-back" size={23} color={colors.textPrimary} />
+      <View style={styles.header}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Go back to room"
+          onPress={() => router.back()}
+          hitSlop={10}
+          style={({ pressed }) => [
+            styles.headerButton,
+            {
+              backgroundColor: pressed ? colors.surface : "transparent",
+              borderColor: colors.border,
+            },
+          ]}
+        >
+          <Ionicons name="arrow-back" size={21} color={colors.textPrimary} />
         </Pressable>
 
-        <View style={styles.headerTitleWrap}>
-          <Text
-            style={[
-              styles.title,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
+        <View style={styles.headerTitles}>
+          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
             Participants
           </Text>
-
           <Text
-            style={[
-              styles.subtitle,
-              {
-                color: colors.textSecondary,
-              },
-            ]}
+            style={[styles.headerSubtitle, { color: colors.textSecondary }]}
             numberOfLines={1}
           >
             {roomName}
           </Text>
         </View>
+
+        <View
+          style={[
+            styles.countBadge,
+            { backgroundColor: colors.surface, borderColor: colors.border },
+          ]}
+        >
+          <Ionicons
+            name="people-outline"
+            size={15}
+            color={colors.textSecondary}
+          />
+          <Text style={[styles.countText, { color: colors.textPrimary }]}>
+            {participants.length}
+          </Text>
+        </View>
       </View>
 
-      {loading ? (
-        <View style={styles.loading}>
-          <ActivityIndicator color={colors.primary} />
-        </View>
-      ) : (
-        <ScrollView
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.content}
-        >
-          <Text
+      <View
+        style={[
+          styles.searchContainer,
+          {
+            backgroundColor: colors.surface,
+            borderColor: colors.inputBorder || colors.border,
+          },
+        ]}
+      >
+        <Ionicons
+          name="search-outline"
+          size={19}
+          color={colors.textSecondary}
+        />
+        <TextInput
+          value={searchQuery}
+          onChangeText={setSearchQuery}
+          placeholder="Search participants"
+          placeholderTextColor={colors.textSecondary}
+          returnKeyType="search"
+          autoCapitalize="none"
+          autoCorrect={false}
+          clearButtonMode="while-editing"
+          style={[styles.searchInput, { color: colors.textPrimary }]}
+          accessibilityLabel="Search participants"
+        />
+        {searchQuery.length > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Clear search"
+            onPress={() => setSearchQuery("")}
+            hitSlop={8}
+          >
+            <Ionicons
+              name="close-circle"
+              size={19}
+              color={colors.textSecondary}
+            />
+          </Pressable>
+        ) : null}
+      </View>
+
+      <View style={styles.listHeading}>
+        <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
+          IN THIS ROOM
+        </Text>
+        <Text style={[styles.sectionMeta, { color: colors.textSecondary }]}>
+          {searchQuery.trim()
+            ? `${filteredParticipants.length} found`
+            : `${participants.length} ${participants.length === 1 ? "person" : "people"}`}
+        </Text>
+      </View>
+
+      <FlatList
+        data={filteredParticipants}
+        keyExtractor={(item) => item.id}
+        renderItem={renderParticipant}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[
+          styles.listContent,
+          filteredParticipants.length === 0 ? styles.emptyListContent : null,
+          { paddingBottom: Math.max(insets.bottom, 18) + 12 },
+        ]}
+        ItemSeparatorComponent={() => (
+          <View
             style={[
-              styles.count,
+              styles.separator,
+              { backgroundColor: colors.divider || colors.border },
+            ]}
+          />
+        )}
+        ListEmptyComponent={renderEmptyState}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void loadParticipants(true)}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
+      />
+
+      <Modal
+        visible={Boolean(selectedParticipantForActions)}
+        transparent
+        animationType="slide"
+        onRequestClose={closeParticipantActions}
+        statusBarTranslucent
+      >
+        <View style={styles.actionModalRoot}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close participant actions"
+            style={styles.actionModalBackdrop}
+            onPress={closeParticipantActions}
+          />
+          <View
+            style={[
+              styles.actionSheet,
               {
-                color: colors.textSecondary,
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+                paddingBottom: Math.max(insets.bottom, 16),
               },
             ]}
           >
-            {participants.length}{" "}
-            {participants.length === 1 ? "person" : "people"} in this room
-          </Text>
-
-          {participants.map((participant) => (
             <View
-              key={participant.id}
               style={[
-                styles.row,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.divider,
-                },
+                styles.actionSheetHandle,
+                { backgroundColor: colors.border },
+              ]}
+            />
+            <View
+              style={[
+                styles.actionSheetHeader,
+                { borderBottomColor: colors.divider },
               ]}
             >
-              {participant.avatarUrl ? (
-                <Image
-                  source={{
-                    uri: participant.avatarUrl,
-                  }}
-                  style={styles.avatar}
-                />
-              ) : (
-                <Image
-                  source={require("@/assets/images/icon.png")}
-                  style={styles.avatar}
-                />
-              )}
-
-              <View style={styles.identity}>
+              <View style={styles.actionSheetHeaderText}>
                 <Text
                   style={[
-                    styles.name,
-                    {
-                      color: colors.textPrimary,
-                    },
+                    styles.actionSheetTitle,
+                    { color: colors.textPrimary },
                   ]}
                 >
-                  {participant.name}
+                  {participantActionStep === "menu"
+                    ? "Manage participant"
+                    : participantActionStep === "removeConfirm"
+                      ? "Remove participant?"
+                      : "Remove and ban?"}
                 </Text>
+                <Text
+                  style={[
+                    styles.actionSheetSubtitle,
+                    { color: colors.textSecondary },
+                  ]}
+                  numberOfLines={2}
+                >
+                  {selectedParticipantForActions?.name || "Participant"}
+                  {participantActionStep === "menu"
+                    ? ` · ${roomName}`
+                    : participantActionStep === "removeConfirm"
+                      ? " will be able to join this room again."
+                      : " will not be able to join this room again."}
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close"
+                hitSlop={10}
+                disabled={Boolean(removingParticipantId)}
+                onPress={closeParticipantActions}
+                style={styles.actionCloseButton}
+              >
+                <Ionicons name="close" size={22} color={colors.textSecondary} />
+              </Pressable>
+            </View>
 
-                {participant.username && (
-                  <Text
-                    style={[
-                      styles.username,
+            {participantActionStep === "menu" ? (
+              <View style={styles.actionOptionsList}>
+                {isRoomAdmin && !selectedParticipantForActions?.isAdmin ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={Boolean(removingParticipantId)}
+                    onPress={() =>
+                      Alert.alert(
+                        "Promote to admin?",
+                        `Give ${selectedParticipantForActions?.name || "this participant"} admin controls for this room?`,
+                        [
+                          { text: "Cancel", style: "cancel" },
+                          {
+                            text: "Promote",
+                            onPress: () =>
+                              void executeParticipantAction("promote"),
+                          },
+                        ],
+                      )
+                    }
+                    style={({ pressed }) => [
+                      styles.actionOption,
                       {
-                        color: colors.textSecondary,
+                        backgroundColor: pressed
+                          ? colors.background
+                          : colors.surface,
+                        borderColor: colors.border,
                       },
                     ]}
                   >
-                    @{participant.username}
-                  </Text>
-                )}
+                    <View
+                      style={[
+                        styles.actionOptionIcon,
+                        { backgroundColor: colors.background },
+                      ]}
+                    >
+                      <Ionicons
+                        name="shield-checkmark-outline"
+                        size={20}
+                        color={colors.primary}
+                      />
+                    </View>
+                    <View style={styles.actionOptionTextWrap}>
+                      <Text
+                        style={[
+                          styles.actionOptionTitle,
+                          { color: colors.textPrimary },
+                        ]}
+                      >
+                        Promote to admin
+                      </Text>
+                      <Text
+                        style={[
+                          styles.actionOptionDescription,
+                          { color: colors.textSecondary },
+                        ]}
+                      >
+                        Allow them to help manage this room.
+                      </Text>
+                    </View>
+                    <Ionicons
+                      name="chevron-forward"
+                      size={18}
+                      color={colors.textSecondary}
+                    />
+                  </Pressable>
+                ) : null}
+                {isRoomAdmin &&
+                selectedParticipantForActions?.isAdmin &&
+                !selectedParticipantForActions?.isCreator ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={Boolean(removingParticipantId)}
+                    onPress={() =>
+                      Alert.alert(
+                        "Remove admin privileges?",
+                        `${selectedParticipantForActions?.name || "This participant"} will become a regular member.`,
+                        [
+                          { text: "Cancel", style: "cancel" },
+                          {
+                            text: "Remove privileges",
+                            style: "destructive",
+                            onPress: () =>
+                              void executeParticipantAction("demote"),
+                          },
+                        ],
+                      )
+                    }
+                    style={({ pressed }) => [
+                      styles.actionOption,
+                      {
+                        backgroundColor: pressed
+                          ? colors.background
+                          : colors.surface,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.actionOptionIcon,
+                        { backgroundColor: colors.background },
+                      ]}
+                    >
+                      <Ionicons
+                        name="shield-outline"
+                        size={20}
+                        color={colors.textPrimary}
+                      />
+                    </View>
+                    <View style={styles.actionOptionTextWrap}>
+                      <Text
+                        style={[
+                          styles.actionOptionTitle,
+                          { color: colors.textPrimary },
+                        ]}
+                      >
+                        Remove admin privileges
+                      </Text>
+                      <Text
+                        style={[
+                          styles.actionOptionDescription,
+                          { color: colors.textSecondary },
+                        ]}
+                      >
+                        Return this admin to member status.
+                      </Text>
+                    </View>
+                    <Ionicons
+                      name="chevron-forward"
+                      size={18}
+                      color={colors.textSecondary}
+                    />
+                  </Pressable>
+                ) : null}
+                {selectedParticipantForActions &&
+                selectedParticipantForActions.id !== currentUserId ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={Boolean(removingParticipantId)}
+                    onPress={() =>
+                      Alert.alert(
+                        "Report member",
+                        `Choose why you are reporting ${selectedParticipantForActions?.name || "this member"}.`,
+                        [
+                          {
+                            text: "Spam",
+                            onPress: () =>
+                              void reportParticipant(
+                                selectedParticipantForActions,
+                                "spam",
+                              ),
+                          },
+                          {
+                            text: "Harassment",
+                            onPress: () =>
+                              void reportParticipant(
+                                selectedParticipantForActions,
+                                "harassment",
+                              ),
+                          },
+                          {
+                            text: "Scam or harmful links",
+                            onPress: () =>
+                              void reportParticipant(
+                                selectedParticipantForActions,
+                                "scam_or_link",
+                              ),
+                          },
+                          {
+                            text: "Other",
+                            onPress: () =>
+                              void reportParticipant(
+                                selectedParticipantForActions,
+                                "other",
+                              ),
+                          },
+                          { text: "Cancel", style: "cancel" },
+                        ],
+                      )
+                    }
+                    style={({ pressed }) => [
+                      styles.actionOption,
+                      {
+                        backgroundColor: pressed
+                          ? colors.background
+                          : colors.surface,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.actionOptionIcon,
+                        { backgroundColor: colors.background },
+                      ]}
+                    >
+                      <Ionicons
+                        name="flag-outline"
+                        size={20}
+                        color={colors.textPrimary}
+                      />
+                    </View>
+                    <View style={styles.actionOptionTextWrap}>
+                      <Text
+                        style={[
+                          styles.actionOptionTitle,
+                          { color: colors.textPrimary },
+                        ]}
+                      >
+                        Report member
+                      </Text>
+                      <Text
+                        style={[
+                          styles.actionOptionDescription,
+                          { color: colors.textSecondary },
+                        ]}
+                      >
+                        Send this member to the moderation queue.
+                      </Text>
+                    </View>
+                    <Ionicons
+                      name="chevron-forward"
+                      size={18}
+                      color={colors.textSecondary}
+                    />
+                  </Pressable>
+                ) : null}
+                {isRoomAdmin &&
+                !selectedParticipantForActions?.isAdmin &&
+                !selectedParticipantForActions?.isCreator ? (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={Boolean(removingParticipantId)}
+                      onPress={() => setParticipantActionStep("removeConfirm")}
+                      style={({ pressed }) => [
+                        styles.actionOption,
+                        {
+                          backgroundColor: pressed
+                            ? colors.background
+                            : colors.surface,
+                          borderColor: colors.border,
+                        },
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.actionOptionIcon,
+                          { backgroundColor: colors.background },
+                        ]}
+                      >
+                        <Ionicons
+                          name="person-remove-outline"
+                          size={20}
+                          color={colors.textPrimary}
+                        />
+                      </View>
+                      <View style={styles.actionOptionTextWrap}>
+                        <Text
+                          style={[
+                            styles.actionOptionTitle,
+                            { color: colors.textPrimary },
+                          ]}
+                        >
+                          Remove from room
+                        </Text>
+                        <Text
+                          style={[
+                            styles.actionOptionDescription,
+                            { color: colors.textSecondary },
+                          ]}
+                        >
+                          They can join again later.
+                        </Text>
+                      </View>
+                      <Ionicons
+                        name="chevron-forward"
+                        size={18}
+                        color={colors.textSecondary}
+                      />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={Boolean(removingParticipantId)}
+                      onPress={() => setParticipantActionStep("banConfirm")}
+                      style={({ pressed }) => [
+                        styles.actionOption,
+                        {
+                          backgroundColor: pressed
+                            ? colors.background
+                            : colors.surface,
+                          borderColor: colors.border,
+                        },
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.actionOptionIcon,
+                          { backgroundColor: "rgba(220,38,38,0.10)" },
+                        ]}
+                      >
+                        <Ionicons
+                          name="ban-outline"
+                          size={20}
+                          color="#DC2626"
+                        />
+                      </View>
+                      <View style={styles.actionOptionTextWrap}>
+                        <Text
+                          style={[
+                            styles.actionOptionTitle,
+                            { color: "#DC2626" },
+                          ]}
+                        >
+                          Remove and ban
+                        </Text>
+                        <Text
+                          style={[
+                            styles.actionOptionDescription,
+                            { color: colors.textSecondary },
+                          ]}
+                        >
+                          They cannot rejoin this room.
+                        </Text>
+                      </View>
+                      <Ionicons
+                        name="chevron-forward"
+                        size={18}
+                        color={colors.textSecondary}
+                      />
+                    </Pressable>
+                  </>
+                ) : null}
               </View>
+            ) : (
+              <View style={styles.actionConfirmContent}>
+                <View
+                  style={[
+                    styles.actionConfirmIcon,
+                    {
+                      backgroundColor:
+                        participantActionStep === "banConfirm"
+                          ? "rgba(220,38,38,0.10)"
+                          : colors.background,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name={
+                      participantActionStep === "banConfirm"
+                        ? "ban-outline"
+                        : "person-remove-outline"
+                    }
+                    size={26}
+                    color={
+                      participantActionStep === "banConfirm"
+                        ? "#DC2626"
+                        : colors.textPrimary
+                    }
+                  />
+                </View>
+                <Text
+                  style={[
+                    styles.actionConfirmDescription,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  {participantActionStep === "removeConfirm"
+                    ? `${selectedParticipantForActions?.name || "This participant"} will be removed from ${roomName} and may join again later.`
+                    : `${selectedParticipantForActions?.name || "This participant"} will be removed from ${roomName} and blocked from joining again.`}
+                </Text>
+                <View style={styles.actionConfirmButtons}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={Boolean(removingParticipantId)}
+                    onPress={() => setParticipantActionStep("menu")}
+                    style={({ pressed }) => [
+                      styles.actionSecondaryButton,
+                      {
+                        borderColor: colors.border,
+                        backgroundColor: pressed
+                          ? colors.background
+                          : colors.surface,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.actionSecondaryButtonText,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Back
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={Boolean(removingParticipantId)}
+                    onPress={() =>
+                      void executeParticipantAction(
+                        participantActionStep === "banConfirm"
+                          ? "ban"
+                          : "remove",
+                      )
+                    }
+                    style={({ pressed }) => [
+                      styles.actionDestructiveButton,
+                      {
+                        backgroundColor: "#DC2626",
+                        opacity: pressed || removingParticipantId ? 0.75 : 1,
+                      },
+                    ]}
+                  >
+                    {removingParticipantId ? (
+                      <ActivityIndicator color="#FFFFFF" size="small" />
+                    ) : (
+                      <Text style={styles.actionDestructiveButtonText}>
+                        {participantActionStep === "banConfirm"
+                          ? "Remove and ban"
+                          : "Remove"}
+                      </Text>
+                    )}
+                  </Pressable>
+                </View>
+              </View>
+            )}
 
-              <View
-                style={[
-                  styles.rolePill,
+            {participantActionStep === "menu" ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={Boolean(removingParticipantId)}
+                onPress={closeParticipantActions}
+                style={({ pressed }) => [
+                  styles.actionCancelButton,
                   {
-                    backgroundColor: colors.disabledBackground,
+                    backgroundColor: pressed
+                      ? colors.background
+                      : colors.surface,
+                    borderColor: colors.border,
                   },
                 ]}
               >
                 <Text
                   style={[
-                    styles.roleText,
-                    {
-                      color: colors.textSecondary,
-                    },
+                    styles.actionCancelButtonText,
+                    { color: colors.textPrimary },
                   ]}
                 >
-                  {participant.role}
+                  Cancel
                 </Text>
-              </View>
-            </View>
-          ))}
-        </ScrollView>
-      )}
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -340,93 +1433,355 @@ const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
   },
-
   header: {
-    minHeight: 72,
-    paddingHorizontal: 10,
+    minHeight: 74,
     flexDirection: "row",
     alignItems: "center",
-    borderBottomWidth: 1,
+    paddingHorizontal: 18,
+    paddingVertical: 12,
+    gap: 12,
   },
-
-  backButton: {
+  headerButton: {
     width: 42,
     height: 42,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
   },
-
-  headerTitleWrap: {
+  headerTitles: {
     flex: 1,
-    marginLeft: 4,
+    minWidth: 0,
   },
-
-  title: {
+  headerTitle: {
+    fontSize: 20,
+    lineHeight: 25,
+    fontWeight: "700",
+    letterSpacing: -0.35,
+  },
+  headerSubtitle: {
+    marginTop: 2,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  countBadge: {
+    minHeight: 34,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  countText: {
+    fontSize: 13,
+    fontWeight: "700",
+    fontVariant: ["tabular-nums"],
+  },
+  searchContainer: {
+    marginHorizontal: 18,
+    marginTop: 5,
+    marginBottom: 22,
+    height: 48,
+    borderWidth: 1,
+    borderRadius: 15,
+    paddingHorizontal: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  searchInput: {
+    flex: 1,
+    minWidth: 0,
+    paddingVertical: 0,
+    fontSize: 15,
+  },
+  listHeading: {
+    paddingHorizontal: 20,
+    marginBottom: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  sectionTitle: {
+    fontSize: 11,
+    fontWeight: "800",
+    letterSpacing: 1.15,
+  },
+  sectionMeta: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  listContent: {
+    paddingHorizontal: 16,
+  },
+  emptyListContent: {
+    flexGrow: 1,
+  },
+  participantRow: {
+    minHeight: 78,
+    borderRadius: 16,
+    paddingHorizontal: 8,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  participantProfile: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 58,
+    borderRadius: 13,
+    paddingHorizontal: 4,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  manageParticipantButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    marginLeft: 4,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  actionModalRoot: {
+    flex: 1,
+    justifyContent: "flex-end",
+  },
+  actionModalBackdrop: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "rgba(0,0,0,0.48)",
+  },
+  actionSheet: {
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 18,
+    paddingTop: 9,
+    overflow: "hidden",
+  },
+  actionSheetHandle: {
+    width: 42,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: "center",
+    marginBottom: 8,
+  },
+  actionSheetHeader: {
+    minHeight: 58,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingBottom: 13,
+  },
+  actionSheetHeaderText: {
+    flex: 1,
+    minWidth: 0,
+    marginRight: 14,
+  },
+  actionSheetTitle: {
     fontSize: 18,
+    lineHeight: 24,
     fontWeight: "800",
   },
-
-  subtitle: {
-    fontSize: 11,
-    marginTop: 2,
+  actionSheetSubtitle: {
+    marginTop: 3,
+    fontSize: 12,
+    lineHeight: 17,
   },
-
-  loading: {
-    flex: 1,
+  actionCloseButton: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     alignItems: "center",
     justifyContent: "center",
   },
-
-  content: {
-    padding: 16,
-    paddingBottom: 28,
+  actionOptionsList: {
+    paddingTop: 14,
   },
-
-  count: {
-    fontSize: 12,
-    marginBottom: 12,
-  },
-
-  row: {
-    minHeight: 66,
-    borderRadius: 15,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    marginBottom: 9,
+  actionOption: {
+    minHeight: 76,
     flexDirection: "row",
     alignItems: "center",
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    marginBottom: 10,
   },
-
-  avatar: {
+  actionOptionIcon: {
     width: 42,
     height: 42,
-    borderRadius: 21,
+    borderRadius: 13,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
   },
-
-  identity: {
+  actionOptionTextWrap: {
     flex: 1,
-    marginLeft: 11,
+    minWidth: 0,
   },
-
-  name: {
+  actionOptionTitle: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: "800",
+  },
+  actionOptionDescription: {
+    marginTop: 3,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  actionCancelButton: {
+    minHeight: 46,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderRadius: 15,
+    marginTop: 2,
+    marginBottom: 8,
+  },
+  actionCancelButtonText: {
+    fontSize: 14,
+    fontWeight: "800",
+  },
+  actionConfirmContent: {
+    alignItems: "center",
+    paddingTop: 20,
+  },
+  actionConfirmIcon: {
+    width: 60,
+    height: 60,
+    borderRadius: 20,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  actionConfirmDescription: {
+    maxWidth: 300,
+    marginTop: 14,
+    fontSize: 13,
+    lineHeight: 20,
+    textAlign: "center",
+  },
+  actionConfirmButtons: {
+    width: "100%",
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 22,
+    marginBottom: 10,
+  },
+  actionSecondaryButton: {
+    flex: 1,
+    minHeight: 46,
+    borderWidth: 1,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  actionSecondaryButtonText: {
     fontSize: 14,
     fontWeight: "700",
   },
-
+  actionDestructiveButton: {
+    flex: 1.35,
+    minHeight: 46,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  actionDestructiveButtonText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "800",
+  },
+  avatar: {
+    width: 50,
+    height: 50,
+    borderRadius: 25,
+  },
+  participantDetails: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: "center",
+  },
+  nameAndBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 7,
+  },
+  participantName: {
+    maxWidth: "100%",
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  adminBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 7,
+  },
+  adminBadgeText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "800",
+    letterSpacing: 0.1,
+  },
   username: {
-    fontSize: 11,
     marginTop: 3,
+    fontSize: 12,
+    lineHeight: 16,
   },
-
-  rolePill: {
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
+  separator: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 70,
+    marginRight: 8,
   },
-
-  roleText: {
-    fontSize: 9,
+  centerState: {
+    flexGrow: 1,
+    minHeight: 260,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 28,
+    paddingVertical: 32,
+  },
+  stateIconWrap: {
+    width: 58,
+    height: 58,
+    borderRadius: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 16,
+  },
+  stateTitle: {
+    fontSize: 16,
     fontWeight: "700",
-    textTransform: "uppercase",
+    textAlign: "center",
+  },
+  stateCaption: {
+    marginTop: 7,
+    maxWidth: 280,
+    fontSize: 13,
+    lineHeight: 19,
+    textAlign: "center",
+  },
+  retryButton: {
+    marginTop: 18,
+    minHeight: 42,
+    paddingHorizontal: 20,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  retryButtonText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "700",
   },
 });

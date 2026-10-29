@@ -8,13 +8,17 @@ import React, {
 
 import {
   Alert,
+  Animated,
+  BackHandler,
   Image,
+  PanResponder,
   Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  ToastAndroid,
   useColorScheme,
   useWindowDimensions,
   View,
@@ -37,6 +41,28 @@ const STORAGE_BUCKET = "room-media";
 const MESSAGE_META_MARKER = "\u20631GO_META:";
 const MESSAGE_META_SEPARATOR = "\u2063";
 const CENTER_CACHE_TTL = 30 * 1000;
+
+const CONVERSATION_PREFERENCES_TABLE = "conversation_preferences";
+
+const LIVE_WINDOW_MS = 5 * 60 * 1000;
+const LIVE_RECENT_WINDOW_MS = 60 * 1000;
+const LIVE_MIN_MESSAGES_5M = 8;
+const LIVE_MIN_UNIQUE_USERS_5M = 3;
+const LIVE_MIN_MESSAGES_1M = 2;
+
+type ConversationPreference = {
+  isArchived: boolean;
+  isFavorite: boolean;
+  isDeleted: boolean;
+};
+
+type SelectionKey = `${ConversationKind}:${string}`;
+
+const DEFAULT_CONVERSATION_PREFERENCE: ConversationPreference = {
+  isArchived: false,
+  isFavorite: false,
+  isDeleted: false,
+};
 
 /**
  * In-memory cache keeps the Messages screen immediately available when the
@@ -74,8 +100,8 @@ const storageImageUrlCache = new Map<
 const roomReadAtCache = new Map<string, number>();
 const privateReadAtCache = new Map<string, number>();
 
-type MessageTab = "all" | "rooms" | "messages";
-type ConversationFilter = "all" | "unread";
+type ConversationFilter = "all" | "unread" | "favorite" | "archived";
+type ConversationKind = "room" | "message";
 type MessageStatus = "sent" | "delivered" | "read" | null;
 
 type RoomConversation = {
@@ -90,6 +116,7 @@ type RoomConversation = {
   people: number;
   messageCount: number;
   status: "Live now" | "Upcoming" | "Active";
+  isLive: boolean;
   isPresenting: boolean;
   hasMention: boolean;
   lastMessageIsOwn: boolean;
@@ -142,6 +169,70 @@ type ForwardDestination =
       id: string;
       label: string;
     };
+
+type RoomThumbnailWithFallbackProps = {
+  imageUrl: string | null;
+  colors: ThemeColors;
+  size: number;
+  showLiveDot?: boolean;
+};
+
+/**
+ * Keep the database-backed room image whenever one exists. Use the app icon
+ * only when the room has no profile image.
+ */
+function RoomThumbnailWithFallback({
+  imageUrl,
+  colors,
+  size,
+  showLiveDot = false,
+}: RoomThumbnailWithFallbackProps) {
+  if (imageUrl?.trim()) {
+    return (
+      <RoomThumbnail
+        imageUrl={imageUrl}
+        colors={colors}
+        size={size}
+        showLiveDot={showLiveDot}
+      />
+    );
+  }
+
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size / 2,
+        overflow: "hidden",
+        position: "relative",
+        backgroundColor: colors.surface,
+      }}
+    >
+      <Image
+        source={require("@/assets/images/icon.png")}
+        style={{ width: "100%", height: "100%" }}
+        resizeMode="cover"
+        fadeDuration={0}
+      />
+      {showLiveDot ? (
+        <View
+          style={{
+            position: "absolute",
+            right: 0,
+            bottom: 0,
+            width: 12,
+            height: 12,
+            borderRadius: 6,
+            borderWidth: 2,
+            borderColor: colors.background,
+            backgroundColor: colors.online,
+          }}
+        />
+      ) : null}
+    </View>
+  );
+}
 
 /* ============================================================
    HELPERS
@@ -300,27 +391,68 @@ function decodeMessageBody(value: string | null): {
     username: string;
     name: string;
   }[];
+  kind: string | null;
+  payload: DynamicRecord | null;
 } {
+  const emptyDecoded = {
+    body: null,
+    replyToId: null,
+    mentions: [],
+    kind: null,
+    payload: null,
+  };
+
   if (typeof value !== "string") {
-    return { body: null, replyToId: null, mentions: [] };
+    return emptyDecoded;
   }
 
-  if (!value.startsWith(MESSAGE_META_MARKER)) {
-    return { body: value, replyToId: null, mentions: [] };
-  }
-
-  const separatorIndex = value.indexOf(
-    MESSAGE_META_SEPARATOR,
-    MESSAGE_META_MARKER.length,
+  // Private chats use 1GO_PRIVATE_META while room messages use 1GO_META.
+  // Support both marker styles (with or without the invisible separator at
+  // the start) so encoded metadata is never shown as regular message text.
+  const markers = [
+    MESSAGE_META_MARKER,
+    `${MESSAGE_META_SEPARATOR}1GO_PRIVATE_META:`,
+    "1GO_PRIVATE_META:",
+    "1GO_META:",
+  ];
+  const marker = markers.find(
+    (candidate) =>
+      value.slice(0, candidate.length).toLowerCase() ===
+      candidate.toLowerCase(),
   );
 
-  if (separatorIndex < 0) {
-    return { body: value, replyToId: null, mentions: [] };
+  if (!marker) {
+    return {
+      body: value,
+      replyToId: null,
+      mentions: [],
+      kind: null,
+      payload: null,
+    };
   }
 
+  const isPrivateMeta = marker.toLowerCase().includes("1go_private_meta:");
+  const separatorIndex = value.indexOf(MESSAGE_META_SEPARATOR, marker.length);
+  const encodedSeparator = value
+    .toLowerCase()
+    .indexOf("%e2%81%a3", marker.length);
+  const hasLiteralSeparator = separatorIndex >= 0;
+  const metadataEnd = hasLiteralSeparator
+    ? separatorIndex
+    : encodedSeparator >= 0
+      ? encodedSeparator
+      : value.length;
+  const separatorLength = hasLiteralSeparator
+    ? MESSAGE_META_SEPARATOR.length
+    : encodedSeparator >= 0
+      ? "%E2%81%A3".length
+      : 0;
+
   try {
-    const encoded = value.slice(MESSAGE_META_MARKER.length, separatorIndex);
-    const body = value.slice(separatorIndex + MESSAGE_META_SEPARATOR.length);
+    const encoded = value.slice(marker.length, metadataEnd);
+    const body = separatorLength
+      ? value.slice(metadataEnd + separatorLength)
+      : "";
     const metadata = JSON.parse(decodeURIComponent(encoded));
 
     return {
@@ -328,9 +460,26 @@ function decodeMessageBody(value: string | null): {
       replyToId:
         typeof metadata?.replyToId === "string" ? metadata.replyToId : null,
       mentions: Array.isArray(metadata?.mentions) ? metadata.mentions : [],
+      kind:
+        isPrivateMeta && typeof metadata?.kind === "string"
+          ? metadata.kind
+          : null,
+      payload:
+        isPrivateMeta && isRecord(metadata?.payload) ? metadata.payload : null,
     };
   } catch {
-    return { body: value, replyToId: null, mentions: [] };
+    // If legacy or malformed metadata is encountered, hide the internal
+    // prefix and retain only any readable body after the separator.
+    const fallbackBody = separatorLength
+      ? value.slice(metadataEnd + separatorLength)
+      : "";
+    return {
+      body: fallbackBody,
+      replyToId: null,
+      mentions: [],
+      kind: null,
+      payload: null,
+    };
   }
 }
 
@@ -345,10 +494,36 @@ function getMessagePreview(
   const messageType = getMessageType(record);
   const decoded = decodeMessageBody(getMessageBody(record));
   const body = decoded.body?.trim() ?? "";
+  const metaKind = decoded.kind?.toLowerCase();
+  const payload = decoded.payload ?? {};
+  const payloadLabel = getString(payload, [
+    "name",
+    "fileName",
+    "filename",
+    "label",
+    "title",
+  ]);
 
   let preview = body;
 
-  if (messageType === "image") {
+  if (metaKind === "document") {
+    const documentName =
+      getString(payload, ["name", "fileName", "filename", "title"]) ??
+      (body && !/^document$/i.test(body) ? body : null);
+    preview = documentName ? `📎 ${documentName}` : "📎 Document";
+  } else if (metaKind === "location") {
+    const locationLabel =
+      payloadLabel ?? (body && !/^shared location$/i.test(body) ? body : null);
+    preview = locationLabel ? `📍 ${locationLabel}` : "📍 Location shared";
+  } else if (metaKind === "call") {
+    const callLabel =
+      payloadLabel ?? (body && !/^call$/i.test(body) ? body : null);
+    preview = callLabel ? `📞 ${callLabel}` : "📞 Call";
+  } else if (metaKind === "event") {
+    const eventLabel =
+      payloadLabel ?? (body && !/^event$/i.test(body) ? body : null);
+    preview = eventLabel ? `📅 ${eventLabel}` : "📅 Event";
+  } else if (messageType === "image") {
     preview = body ? `📷 ${body}` : "📷 Photo";
   } else if (messageType === "audio") {
     preview = "🎤 Voice message";
@@ -460,6 +635,76 @@ function formatConversationTimestamp(timestamp: number): string {
   });
 }
 
+async function loadRoomLiveMetrics(
+  roomIds: string[],
+): Promise<Map<string, boolean>> {
+  const result = new Map<string, boolean>();
+
+  if (roomIds.length === 0) return result;
+
+  const now = Date.now();
+  const fiveMinuteCutoff = new Date(now - LIVE_WINDOW_MS).toISOString();
+
+  const { data, error } = await supabase
+    .from("room_messages")
+    .select("room_id, sender_id, created_at")
+    .in("room_id", roomIds)
+    .gte("created_at", fiveMinuteCutoff)
+    .is("deleted_at", null)
+    .order("created_at", { ascending: false })
+    .limit(Math.min(Math.max(roomIds.length * 60, 500), 5000));
+
+  if (error) {
+    console.warn("[1Go Messages] Room live metrics unavailable:", error);
+    return result;
+  }
+
+  const byRoom = new Map<
+    string,
+    { timestamps: number[]; senders: Set<string> }
+  >();
+
+  for (const raw of data ?? []) {
+    if (!isRecord(raw)) continue;
+    const roomId = getString(raw, ["room_id"]);
+    const senderId = getString(raw, ["sender_id"]);
+    const createdAt = getDateValue(raw, ["created_at"]);
+    if (!roomId || !createdAt) continue;
+
+    const bucket = byRoom.get(roomId) ?? {
+      timestamps: [],
+      senders: new Set<string>(),
+    };
+    bucket.timestamps.push(createdAt);
+    if (senderId) bucket.senders.add(senderId);
+    byRoom.set(roomId, bucket);
+  }
+
+  for (const roomId of roomIds) {
+    const bucket = byRoom.get(roomId);
+    if (!bucket) {
+      result.set(roomId, false);
+      continue;
+    }
+
+    const recentCutoff = now - LIVE_RECENT_WINDOW_MS;
+    const messagesLastMinute = bucket.timestamps.filter(
+      (time) => time >= recentCutoff,
+    ).length;
+    const messagesLastFive = bucket.timestamps.length;
+    const uniqueUsersLastFive = bucket.senders.size;
+
+    result.set(
+      roomId,
+      messagesLastFive >= LIVE_MIN_MESSAGES_5M &&
+        uniqueUsersLastFive >= LIVE_MIN_UNIQUE_USERS_5M &&
+        messagesLastMinute >= LIVE_MIN_MESSAGES_1M,
+    );
+  }
+
+  return result;
+}
+
 function getRoomStatus(
   room: DynamicRecord,
 ): "Live now" | "Upcoming" | "Active" {
@@ -523,6 +768,82 @@ function truncatePreview(value: string, maxLength = 52): string {
   return `${normalized.slice(0, Math.max(1, maxLength - 3)).trim()}...`;
 }
 
+async function loadConversationPreferences(
+  userId: string,
+): Promise<Record<SelectionKey, ConversationPreference>> {
+  const output: Record<SelectionKey, ConversationPreference> = {};
+
+  try {
+    const { data, error } = await (supabase as any)
+      .from(CONVERSATION_PREFERENCES_TABLE)
+      .select(
+        "conversation_type, conversation_id, is_archived, is_favorite, is_deleted",
+      )
+      .eq("user_id", userId);
+
+    if (error) {
+      console.warn(
+        "[1Go Messages] Conversation preferences unavailable:",
+        error,
+      );
+      return output;
+    }
+
+    for (const row of data ?? []) {
+      if (!isRecord(row)) continue;
+      const kind = getString(row, [
+        "conversation_type",
+      ]) as ConversationKind | null;
+      const id = getString(row, ["conversation_id"]);
+      if (!kind || !id || (kind !== "room" && kind !== "message")) continue;
+      output[`${kind}:${id}`] = {
+        isArchived: getBoolean(row, ["is_archived"]) ?? false,
+        isFavorite: getBoolean(row, ["is_favorite"]) ?? false,
+        isDeleted: getBoolean(row, ["is_deleted"]) ?? false,
+      };
+    }
+  } catch (error) {
+    console.warn(
+      "[1Go Messages] Failed to load conversation preferences:",
+      error,
+    );
+  }
+
+  return output;
+}
+
+async function upsertConversationPreference(
+  userId: string,
+  kind: ConversationKind,
+  conversationId: string,
+  patch: Partial<ConversationPreference>,
+): Promise<ConversationPreference> {
+  const payload = {
+    user_id: userId,
+    conversation_type: kind,
+    conversation_id: conversationId,
+    is_archived: patch.isArchived ?? false,
+    is_favorite: patch.isFavorite ?? false,
+    is_deleted: patch.isDeleted ?? false,
+  };
+
+  const { data, error } = await (supabase as any)
+    .from(CONVERSATION_PREFERENCES_TABLE)
+    .upsert(payload, {
+      onConflict: "user_id,conversation_type,conversation_id",
+    })
+    .select("is_archived, is_favorite, is_deleted")
+    .single();
+
+  if (error) throw error;
+
+  return {
+    isArchived: Boolean(data?.is_archived),
+    isFavorite: Boolean(data?.is_favorite),
+    isDeleted: Boolean(data?.is_deleted),
+  };
+}
+
 /* ============================================================
    SCREEN
 ============================================================ */
@@ -536,12 +857,23 @@ export default function MessagesScreen() {
   const { session } = useAuth();
   const params = useLocalSearchParams<{
     tab?: string | string[];
+    filter?: string | string[];
     forward?: string | string[];
   }>();
 
-  const [activeTab, setActiveTab] = useState<MessageTab>("all");
+  const [activeTab, setActiveTab] = useState<"all" | "rooms" | "messages">(
+    "all",
+  );
+  const activeTabRef = useRef<"all" | "rooms" | "messages">("all");
   const [conversationFilter, setConversationFilter] =
     useState<ConversationFilter>("all");
+  const [conversationPreferences, setConversationPreferences] = useState<
+    Record<SelectionKey, ConversationPreference>
+  >({});
+  const [selectedConversations, setSelectedConversations] = useState<
+    Set<SelectionKey>
+  >(new Set());
+  const [selectionBusy, setSelectionBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
   const [joinedRooms, setJoinedRooms] = useState<RoomConversation[]>([]);
@@ -567,6 +899,61 @@ export default function MessagesScreen() {
   const joinedRoomIdsRef = useRef<Set<string>>(new Set());
   const privateChatIdsRef = useRef<Set<string>>(new Set());
   const realtimeChannelRef = useRef<any>(null);
+  const suppressNextPressRef = useRef(false);
+  const lastScrollYRef = useRef(0);
+  const lastBackPressAtRef = useRef(0);
+  const filterHiddenRef = useRef(false);
+  const filterBarHeight = useRef(new Animated.Value(44)).current;
+  const selectionEntrance = useRef(new Animated.Value(0)).current;
+
+  const tabSwipeResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_event, gestureState) => {
+        const horizontal = Math.abs(gestureState.dx);
+        const vertical = Math.abs(gestureState.dy);
+        return horizontal > 18 && horizontal > vertical * 1.25;
+      },
+      onPanResponderRelease: (_event, gestureState) => {
+        const horizontal = gestureState.dx;
+
+        if (Math.abs(horizontal) < 45) {
+          return;
+        }
+
+        exitSelection();
+
+        const tabOrder = ["all", "rooms", "messages"] as const;
+        const currentIndex = tabOrder.indexOf(activeTabRef.current);
+        const direction = horizontal < 0 ? 1 : -1;
+        const nextIndex = Math.max(
+          0,
+          Math.min(tabOrder.length - 1, currentIndex + direction),
+        );
+
+        if (nextIndex !== currentIndex) {
+          setActiveTab(tabOrder[nextIndex]);
+        }
+      },
+    }),
+  ).current;
+
+  useEffect(() => {
+    if (selectedConversations.size > 0) {
+      selectionEntrance.setValue(0);
+      Animated.spring(selectionEntrance, {
+        toValue: 1,
+        friction: 7,
+        tension: 85,
+        useNativeDriver: true,
+      }).start();
+    } else {
+      selectionEntrance.setValue(0);
+    }
+  }, [selectedConversations.size, selectionEntrance]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
   useEffect(() => {
     userIdRef.current = currentUserId;
@@ -578,6 +965,29 @@ export default function MessagesScreen() {
       privateMessages.map((message) => message.id),
     );
   }, [joinedRooms, privateMessages]);
+
+  useEffect(() => {
+    const onBackPress = () => {
+      const now = Date.now();
+      const elapsed = now - lastBackPressAtRef.current;
+
+      if (elapsed < 2000) {
+        BackHandler.exitApp();
+        return true;
+      }
+
+      lastBackPressAtRef.current = now;
+      ToastAndroid.show("Press back again to exit", ToastAndroid.SHORT);
+      return true;
+    };
+
+    const subscription = BackHandler.addEventListener(
+      "hardwareBackPress",
+      onBackPress,
+    );
+
+    return () => subscription.remove();
+  }, []);
 
   /* ==========================================================
      LOAD JOINED ROOMS
@@ -655,7 +1065,7 @@ export default function MessagesScreen() {
         };
       });
 
-      const [roomsResult, messagesResult, roomMetricResults] =
+      const [roomsResult, messagesResult, roomMetricResults, liveMetrics] =
         await Promise.all([
           supabase.from("rooms").select("*").in("id", roomIds),
           supabase
@@ -666,6 +1076,7 @@ export default function MessagesScreen() {
             .order("created_at", { ascending: false })
             .limit(messageLimit),
           Promise.all(roomMetricPromises),
+          loadRoomLiveMetrics(roomIds),
         ]);
 
       const roomMetrics = new Map(
@@ -829,6 +1240,7 @@ export default function MessagesScreen() {
               getNumber(raw, ["current_participants", "participants"]),
             messageCount: roomMetrics.get(roomId)?.messageCount ?? 0,
             status: getRoomStatus(raw),
+            isLive: liveMetrics.get(roomId) === true,
             isPresenting,
             hasMention: getMentionState(latest, userId),
             lastMessageIsOwn: latestSenderId === userId,
@@ -881,9 +1293,71 @@ export default function MessagesScreen() {
         rows = (data ?? []) as unknown as DynamicRecord[];
       }
 
-      const normalized = rows
+      const normalizedRows = rows
         .map(normalizeSuggestedRoom)
         .filter((room) => room.id.length > 0 && !joinedRoomIds.has(room.id));
+
+      // Use the canonical rooms table for images, exactly like the All
+      // conversations list. The recommendations RPC can return a different
+      // shape, so its image field alone is not a reliable source.
+      const suggestedRoomIds = normalizedRows.map((room) => room.id);
+      const canonicalRoomImageMap = new Map<string, string>();
+      let canonicalRoomRowsLoaded = false;
+
+      if (suggestedRoomIds.length > 0) {
+        const { data: canonicalRooms, error: canonicalRoomsError } =
+          await supabase.from("rooms").select("*").in("id", suggestedRoomIds);
+
+        if (canonicalRoomsError) {
+          console.warn(
+            "[1Go Messages] Suggested room image lookup failed:",
+            canonicalRoomsError,
+          );
+        } else {
+          canonicalRoomRowsLoaded = true;
+
+          await Promise.all(
+            ((canonicalRooms ?? []) as unknown as DynamicRecord[]).map(
+              async (raw) => {
+                const roomId = getString(raw, ["id"]);
+                if (!roomId) return;
+
+                // This is the same field lookup and storage resolution used
+                // by the regular All rooms list above.
+                const roomImage = await resolveStorageImage(
+                  getOptionalImageUrl(raw),
+                  STORAGE_BUCKET,
+                );
+
+                if (roomImage) {
+                  canonicalRoomImageMap.set(roomId, roomImage);
+                }
+              },
+            ),
+          );
+        }
+      }
+
+      const baseNormalized: SuggestedRoom[] = await Promise.all(
+        normalizedRows.map(async (room) => ({
+          ...room,
+          imageUrl: canonicalRoomRowsLoaded
+            ? (canonicalRoomImageMap.get(room.id) ?? null)
+            : await resolveStorageImage(room.imageUrl, STORAGE_BUCKET),
+        })),
+      );
+
+      const liveMetrics = await loadRoomLiveMetrics(
+        baseNormalized.map((room) => room.id),
+      );
+      const normalized: SuggestedRoom[] = baseNormalized.map((room) => ({
+        ...room,
+        status: (liveMetrics.get(room.id)
+          ? "Live now"
+          : room.status === "Starting soon"
+            ? "Starting soon"
+            : "Active") as SuggestedRoom["status"],
+      }));
 
       setSuggestedRooms(normalized);
 
@@ -1188,13 +1662,15 @@ export default function MessagesScreen() {
           setIsLoading(true);
         }
 
-        const [rooms, privateConversations] = await Promise.all([
+        const [rooms, privateConversations, preferences] = await Promise.all([
           loadJoinedRooms(userId),
           loadPrivateMessages(userId),
+          loadConversationPreferences(userId),
         ]);
 
         const joinedRoomIds = new Set(rooms.map((room) => room.id));
 
+        setConversationPreferences(preferences);
         messagesCenterCache.set(userId, {
           rooms,
           privateMessages: privateConversations,
@@ -1223,13 +1699,7 @@ export default function MessagesScreen() {
         setIsRefreshing(false);
       }
     },
-    [
-      session?.userId,
-      loadJoinedRooms,
-      loadPrivateMessages,
-      loadSuggestedRooms,
-      suggestedRooms,
-    ],
+    [session?.userId, loadJoinedRooms, loadPrivateMessages, loadSuggestedRooms],
   );
 
   useEffect(() => {
@@ -1246,6 +1716,7 @@ export default function MessagesScreen() {
       setJoinedRooms(cached.rooms);
       setPrivateMessages(cached.privateMessages);
       setSuggestedRooms(cached.suggestedRooms);
+      void loadConversationPreferences(userId).then(setConversationPreferences);
       setIsLoading(false);
 
       const freshEnough = Date.now() - cached.cachedAt < CENTER_CACHE_TTL;
@@ -1263,6 +1734,7 @@ export default function MessagesScreen() {
 
   const routeForwardValue = getRouteParam(params.forward);
   const routeTabValue = getRouteParam(params.tab);
+  const routeFilterValue = getRouteParam(params.filter);
 
   useEffect(() => {
     if (
@@ -1271,6 +1743,22 @@ export default function MessagesScreen() {
       routeTabValue === "messages"
     ) {
       setActiveTab(routeTabValue);
+    } else if (
+      routeTabValue === "unread" ||
+      routeTabValue === "favorite" ||
+      routeTabValue === "archived"
+    ) {
+      // Backward-compatible support for older links that used `tab` for the filter.
+      setConversationFilter(routeTabValue);
+    }
+
+    if (
+      routeFilterValue === "all" ||
+      routeFilterValue === "unread" ||
+      routeFilterValue === "favorite" ||
+      routeFilterValue === "archived"
+    ) {
+      setConversationFilter(routeFilterValue);
     }
 
     if (routeForwardValue) {
@@ -1278,15 +1766,53 @@ export default function MessagesScreen() {
       setForwardPayload(payload);
       setSelectedForwardDestination(null);
       setActiveTab("all");
+      setConversationFilter("all");
     } else {
       setForwardPayload(null);
       setSelectedForwardDestination(null);
     }
-  }, [routeForwardValue, routeTabValue]);
+  }, [routeFilterValue, routeForwardValue, routeTabValue]);
 
   /* ==========================================================
      REALTIME MESSAGE CENTER
   ========================================================== */
+
+  useEffect(() => {
+    const refreshLiveState = async () => {
+      const joinedIds = Array.from(joinedRoomIdsRef.current);
+      const suggestedIds = suggestedRooms.map((room) => room.id);
+      const roomIds = Array.from(new Set([...joinedIds, ...suggestedIds]));
+
+      if (roomIds.length === 0) return;
+
+      const liveMap = await loadRoomLiveMetrics(roomIds);
+
+      setJoinedRooms((current) =>
+        current.map((room) => ({
+          ...room,
+          isLive: liveMap.get(room.id) === true,
+        })),
+      );
+
+      setSuggestedRooms((current) =>
+        current.map((room) => ({
+          ...room,
+          status: liveMap.get(room.id)
+            ? "Live now"
+            : room.status === "Starting soon"
+              ? "Starting soon"
+              : "Active",
+        })),
+      );
+    };
+
+    void refreshLiveState();
+    const interval = setInterval(() => {
+      void refreshLiveState();
+    }, 30 * 1000);
+
+    return () => clearInterval(interval);
+  }, [suggestedRooms.map((room) => room.id).join(",")]);
 
   useEffect(() => {
     const userId = session?.userId;
@@ -1322,35 +1848,55 @@ export default function MessagesScreen() {
           const incomingFromOther = senderId !== currentUser;
           const createdAt = getDateValue(row, ["created_at"]);
 
-          setJoinedRooms((current) => {
-            const existing = current.find((room) => room.id === roomId);
+          void loadRoomLiveMetrics([roomId]).then((liveMap) => {
+            setJoinedRooms((current) => {
+              const existing = current.find((room) => room.id === roomId);
+              if (!existing) return current;
 
-            if (!existing) {
-              return current;
-            }
+              const nextRoom: RoomConversation = {
+                ...existing,
+                preview: truncatePreview(
+                  getMessagePreview(
+                    row,
+                    senderId === currentUser ? "You" : null,
+                  ),
+                  58,
+                ),
+                time: formatConversationTimestamp(createdAt),
+                lastActivity: createdAt,
+                unread: incomingFromOther
+                  ? existing.unread + 1
+                  : existing.unread,
+                hasMention: getMentionState(row, currentUser ?? ""),
+                lastMessageIsOwn: senderId === currentUser,
+                lastMessageStatus: getMessageStatus(
+                  row,
+                  senderId === currentUser,
+                ),
+                searchText:
+                  `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
+                messageCount: Math.max(0, existing.messageCount + 1),
+                isLive: liveMap.get(roomId) === true,
+              };
 
-            const nextRoom: RoomConversation = {
-              ...existing,
-              preview: truncatePreview(
-                getMessagePreview(row, senderId === currentUser ? "You" : null),
-                58,
-              ),
-              time: formatConversationTimestamp(createdAt),
-              lastActivity: createdAt,
-              unread: incomingFromOther ? existing.unread + 1 : existing.unread,
-              hasMention: getMentionState(row, currentUser ?? ""),
-              lastMessageIsOwn: senderId === currentUser,
-              lastMessageStatus: getMessageStatus(
-                row,
-                senderId === currentUser,
-              ),
-              searchText:
-                `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
-              messageCount: Math.max(0, existing.messageCount + 1),
-            };
-
-            return [nextRoom, ...current.filter((room) => room.id !== roomId)];
+              return [
+                nextRoom,
+                ...current.filter((room) => room.id !== roomId),
+              ];
+            });
           });
+
+          const preference = getConversationPreference("room", roomId);
+          if (preference.isDeleted && currentUser) {
+            const next = { ...preference, isDeleted: false };
+            updatePreferenceState(`room:${roomId}`, next);
+            void upsertConversationPreference(
+              currentUser,
+              "room",
+              roomId,
+              next,
+            ).catch(() => undefined);
+          }
         },
       )
       .on(
@@ -1409,29 +1955,32 @@ export default function MessagesScreen() {
           const senderId = getString(row, ["sender_id"]);
           const createdAt = getDateValue(row, ["created_at"]);
 
-          setJoinedRooms((current) => {
-            const existing = current.find((room) => room.id === roomId);
+          void loadRoomLiveMetrics([roomId]).then((liveMap) => {
+            setJoinedRooms((current) => {
+              const existing = current.find((room) => room.id === roomId);
 
-            if (!existing) {
-              return current;
-            }
+              if (!existing) {
+                return current;
+              }
 
-            const updated = {
-              ...existing,
-              preview: truncatePreview(
-                getMessagePreview(row, senderId === userId ? "You" : null),
-                58,
-              ),
-              lastActivity: createdAt,
-              time: formatConversationTimestamp(createdAt),
-              hasMention: getMentionState(row, userId),
-              lastMessageIsOwn: senderId === userId,
-              lastMessageStatus: getMessageStatus(row, senderId === userId),
-              searchText:
-                `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
-            };
+              const updated = {
+                ...existing,
+                preview: truncatePreview(
+                  getMessagePreview(row, senderId === userId ? "You" : null),
+                  58,
+                ),
+                lastActivity: createdAt,
+                time: formatConversationTimestamp(createdAt),
+                hasMention: getMentionState(row, userId),
+                lastMessageIsOwn: senderId === userId,
+                lastMessageStatus: getMessageStatus(row, senderId === userId),
+                searchText:
+                  `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
+                isLive: liveMap.get(roomId) === true,
+              };
 
-            return [updated, ...current.filter((room) => room.id !== roomId)];
+              return [updated, ...current.filter((room) => room.id !== roomId)];
+            });
           });
         },
       )
@@ -1457,6 +2006,18 @@ export default function MessagesScreen() {
           const senderId = getString(row, ["sender_id"]);
           const createdAt = getDateValue(row, ["created_at"]);
           const incomingFromOther = senderId !== userId;
+
+          const preference = getConversationPreference("message", chatId);
+          if (preference.isDeleted && userId) {
+            const nextPreference = { ...preference, isDeleted: false };
+            updatePreferenceState(`message:${chatId}`, nextPreference);
+            void upsertConversationPreference(
+              userId,
+              "message",
+              chatId,
+              nextPreference,
+            ).catch(() => undefined);
+          }
 
           setPrivateMessages((current) => {
             const existing = current.find((message) => message.id === chatId);
@@ -1542,48 +2103,140 @@ export default function MessagesScreen() {
     };
   }, [session?.userId]);
 
+  const getConversationPreference = useCallback(
+    (kind: ConversationKind, id: string): ConversationPreference => {
+      return (
+        conversationPreferences[`${kind}:${id}`] ??
+        DEFAULT_CONVERSATION_PREFERENCE
+      );
+    },
+    [conversationPreferences],
+  );
+
+  const updatePreferenceState = useCallback(
+    (key: SelectionKey, next: ConversationPreference) => {
+      setConversationPreferences((current) => ({ ...current, [key]: next }));
+    },
+    [],
+  );
+
+  const enterSelection = useCallback((kind: ConversationKind, id: string) => {
+    setSelectedConversations((current) => {
+      const next = new Set(current);
+      next.add(`${kind}:${id}` as SelectionKey);
+      return next;
+    });
+  }, []);
+
+  const toggleSelection = useCallback((kind: ConversationKind, id: string) => {
+    setSelectedConversations((current) => {
+      const next = new Set(current);
+      const key = `${kind}:${id}` as SelectionKey;
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  const exitSelection = useCallback(() => {
+    setSelectedConversations(new Set());
+  }, []);
+
+  const leaveRooms = useCallback(
+    async (roomIds: string[]) => {
+      const userId = userIdRef.current;
+      if (!userId || roomIds.length === 0) return;
+      try {
+        setSelectionBusy(true);
+        const { error } = await (supabase as any)
+          .from("room_members")
+          .update({ status: "left" })
+          .eq("user_id", userId)
+          .in("room_id", roomIds);
+        if (error) throw error;
+
+        await Promise.all(
+          roomIds.map(async (roomId) => {
+            const current = getConversationPreference("room", roomId);
+            const next = { ...current, isDeleted: true };
+            updatePreferenceState(`room:${roomId}`, next);
+            try {
+              await upsertConversationPreference(userId, "room", roomId, next);
+            } catch (preferenceError) {
+              console.warn(
+                "[1Go Messages] Could not persist room leave preference:",
+                preferenceError,
+              );
+            }
+          }),
+        );
+
+        setJoinedRooms((current) =>
+          current.filter((room) => !roomIds.includes(room.id)),
+        );
+        exitSelection();
+      } catch (error: any) {
+        Alert.alert(
+          "Unable to leave room",
+          error?.message || "Please try again.",
+        );
+      } finally {
+        setSelectionBusy(false);
+      }
+    },
+    [exitSelection, getConversationPreference, updatePreferenceState],
+  );
+
+  const longPressAction = useCallback(
+    (kind: ConversationKind, id: string) => {
+      // Match the familiar mobile messaging interaction: a long press immediately
+      // enters selection mode for that conversation; no system alert/menu is shown.
+      suppressNextPressRef.current = true;
+      setTimeout(() => {
+        suppressNextPressRef.current = false;
+      }, 450);
+      enterSelection(kind, id);
+    },
+    [enterSelection],
+  );
+
   /* ==========================================================
      SEARCH + FILTER
   ========================================================== */
 
   const query = searchQuery.trim().toLowerCase();
 
-  const filteredRooms = useMemo(() => {
+  const visibleRooms = useMemo(() => {
     return joinedRooms.filter((room) => {
-      if (conversationFilter === "unread" && room.unread <= 0) {
+      const preference = getConversationPreference("room", room.id);
+      if (preference.isDeleted) return false;
+      if (conversationFilter === "archived") return preference.isArchived;
+      if (preference.isArchived) return false;
+      if (conversationFilter === "unread" && room.unread <= 0) return false;
+      if (conversationFilter === "favorite" && !preference.isFavorite)
         return false;
-      }
-
-      if (!query) {
-        return true;
-      }
-
-      return room.searchText.includes(query);
+      if (query && !room.searchText.includes(query)) return false;
+      return true;
     });
-  }, [joinedRooms, conversationFilter, query]);
+  }, [joinedRooms, conversationFilter, getConversationPreference, query]);
 
-  const filteredMessages = useMemo(() => {
+  const visibleMessages = useMemo(() => {
     return privateMessages.filter((message) => {
-      if (conversationFilter === "unread" && message.unread <= 0) {
+      const preference = getConversationPreference("message", message.id);
+      if (preference.isDeleted) return false;
+      if (conversationFilter === "archived") return preference.isArchived;
+      if (preference.isArchived) return false;
+      if (conversationFilter === "unread" && message.unread <= 0) return false;
+      if (conversationFilter === "favorite" && !preference.isFavorite)
         return false;
-      }
-
-      if (!query) {
-        return true;
-      }
-
-      return message.searchText.includes(query);
+      if (query && !message.searchText.includes(query)) return false;
+      return true;
     });
-  }, [privateMessages, conversationFilter, query]);
+  }, [privateMessages, conversationFilter, getConversationPreference, query]);
 
   const combinedConversations = useMemo<
     Array<
-      | {
-          kind: "room";
-          id: string;
-          activity: number;
-          room: RoomConversation;
-        }
+      | { kind: "room"; id: string; activity: number; room: RoomConversation }
       | {
           kind: "message";
           id: string;
@@ -1592,38 +2245,41 @@ export default function MessagesScreen() {
         }
     >
   >(() => {
-    const roomItems = filteredRooms.map((room) => ({
+    const roomItems = visibleRooms.map((room) => ({
       kind: "room" as const,
       id: `room-${room.id}`,
       activity: room.lastActivity,
       room,
     }));
 
-    const messageItems = filteredMessages.map((message) => ({
+    const messageItems = visibleMessages.map((message) => ({
       kind: "message" as const,
       id: `message-${message.id}`,
       activity: message.lastActivity,
       message,
     }));
 
-    return [...roomItems, ...messageItems].sort(
-      (a, b) => b.activity - a.activity,
-    );
-  }, [filteredRooms, filteredMessages]);
+    const combined =
+      activeTab === "rooms"
+        ? roomItems
+        : activeTab === "messages"
+          ? messageItems
+          : [...roomItems, ...messageItems];
 
-  const hasAnyConversations =
-    joinedRooms.length > 0 || privateMessages.length > 0;
+    return combined.sort((a, b) => b.activity - a.activity);
+  }, [activeTab, visibleRooms, visibleMessages]);
 
-  const hasSearchResults =
-    activeTab === "all"
-      ? combinedConversations.length > 0
-      : activeTab === "rooms"
-        ? filteredRooms.length > 0
-        : filteredMessages.length > 0;
+  const hasSearchResults = combinedConversations.length > 0;
 
   const totalUnread =
-    joinedRooms.reduce((sum, room) => sum + room.unread, 0) +
-    privateMessages.reduce((sum, message) => sum + message.unread, 0);
+    joinedRooms.reduce((sum, room) => {
+      const p = getConversationPreference("room", room.id);
+      return p.isDeleted || p.isArchived ? sum : sum + room.unread;
+    }, 0) +
+    privateMessages.reduce((sum, message) => {
+      const p = getConversationPreference("message", message.id);
+      return p.isDeleted || p.isArchived ? sum : sum + message.unread;
+    }, 0);
 
   /* ==========================================================
      NAVIGATION
@@ -1703,9 +2359,18 @@ export default function MessagesScreen() {
 
   const handleRoomPress = useCallback(
     (roomId: string) => {
+      if (suppressNextPressRef.current) {
+        suppressNextPressRef.current = false;
+        return;
+      }
+
+      if (selectedConversations.size > 0) {
+        toggleSelection("room", roomId);
+        return;
+      }
+
       if (forwardPayload) {
         const selected = joinedRooms.find((room) => room.id === roomId);
-
         if (selected) {
           setSelectedForwardDestination({
             kind: "room",
@@ -1713,29 +2378,40 @@ export default function MessagesScreen() {
             label: selected.name,
           });
         }
-
         return;
       }
 
       markRoomRead(roomId);
-
       router.push({
         pathname: "/(app)/room-chat/[id]",
-        params: {
-          id: roomId,
-        },
+        params: { id: roomId },
       });
     },
-    [forwardPayload, joinedRooms, markRoomRead],
+    [
+      forwardPayload,
+      joinedRooms,
+      markRoomRead,
+      selectedConversations.size,
+      toggleSelection,
+    ],
   );
 
   const handleConversationPress = useCallback(
     (chatId: string) => {
+      if (suppressNextPressRef.current) {
+        suppressNextPressRef.current = false;
+        return;
+      }
+
+      if (selectedConversations.size > 0) {
+        toggleSelection("message", chatId);
+        return;
+      }
+
       if (forwardPayload) {
         const selected = privateMessages.find(
           (message) => message.id === chatId,
         );
-
         if (selected) {
           setSelectedForwardDestination({
             kind: "message",
@@ -1743,20 +2419,160 @@ export default function MessagesScreen() {
             label: selected.name,
           });
         }
-
         return;
       }
 
       markPrivateRead(chatId);
-
-      router.push({
-        pathname: "/(app)/chat/[id]",
-        params: {
-          id: chatId,
-        },
-      });
+      router.push({ pathname: "/(app)/chat/[id]", params: { id: chatId } });
     },
-    [forwardPayload, markPrivateRead, privateMessages],
+    [
+      forwardPayload,
+      markPrivateRead,
+      privateMessages,
+      selectedConversations.size,
+      toggleSelection,
+    ],
+  );
+
+  const selectedEntries = useMemo(() => {
+    return Array.from(selectedConversations).map((key) => {
+      const separator = key.indexOf(":");
+      return {
+        kind: key.slice(0, separator) as ConversationKind,
+        id: key.slice(separator + 1),
+      };
+    });
+  }, [selectedConversations]);
+
+  const selectionContainsOnlyRooms =
+    selectedEntries.length > 0 &&
+    selectedEntries.every((entry) => entry.kind === "room");
+
+  const applySelectionPreference = useCallback(
+    async (
+      patchFactory: (current: ConversationPreference) => ConversationPreference,
+    ) => {
+      const userId = userIdRef.current;
+      if (!userId || selectedEntries.length === 0) return;
+      try {
+        setSelectionBusy(true);
+        await Promise.all(
+          selectedEntries.map(async ({ kind, id }) => {
+            const current = getConversationPreference(kind, id);
+            const next = patchFactory(current);
+            updatePreferenceState(`${kind}:${id}`, next);
+            await upsertConversationPreference(userId, kind, id, next);
+          }),
+        );
+        exitSelection();
+      } catch (error: any) {
+        Alert.alert(
+          "Unable to update selection",
+          error?.message || "Please try again.",
+        );
+      } finally {
+        setSelectionBusy(false);
+      }
+    },
+    [
+      exitSelection,
+      getConversationPreference,
+      selectedEntries,
+      updatePreferenceState,
+    ],
+  );
+
+  const archiveSelection = useCallback(() => {
+    const shouldUnarchive = conversationFilter === "archived";
+    void applySelectionPreference((current) => ({
+      ...current,
+      isArchived: shouldUnarchive ? false : true,
+    }));
+  }, [applySelectionPreference, conversationFilter]);
+
+  const favoriteSelection = useCallback(() => {
+    const allFavorite = selectedEntries.every(
+      ({ kind, id }) => getConversationPreference(kind, id).isFavorite,
+    );
+    void applySelectionPreference((current) => ({
+      ...current,
+      isFavorite: !allFavorite,
+    }));
+  }, [applySelectionPreference, getConversationPreference, selectedEntries]);
+
+  const deleteSelection = useCallback(() => {
+    Alert.alert(
+      "Remove from Messages?",
+      "This removes the selected items from your Messages list. It does not delete the underlying conversations or rooms.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Remove",
+          style: "destructive",
+          onPress: () => {
+            void applySelectionPreference((current) => ({
+              ...current,
+              isDeleted: true,
+            }));
+          },
+        },
+      ],
+    );
+  }, [applySelectionPreference]);
+
+  const leaveSelectedRooms = useCallback(() => {
+    if (!selectionContainsOnlyRooms) return;
+    Alert.alert(
+      selectedEntries.length === 1 ? "Leave room?" : "Leave rooms?",
+      "You will leave the selected rooms.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Leave",
+          style: "destructive",
+          onPress: () => {
+            void leaveRooms(selectedEntries.map((entry) => entry.id));
+          },
+        },
+      ],
+    );
+  }, [leaveRooms, selectedEntries, selectionContainsOnlyRooms]);
+
+  const handleConversationListScroll = useCallback(
+    (event: any) => {
+      const y = Math.max(0, Number(event?.nativeEvent?.contentOffset?.y ?? 0));
+      const delta = y - lastScrollYRef.current;
+
+      if (y <= 8) {
+        if (filterHiddenRef.current) {
+          filterHiddenRef.current = false;
+          Animated.parallel([
+            Animated.timing(filterBarHeight, {
+              toValue: 44,
+              duration: 180,
+              useNativeDriver: false,
+            }),
+          ]).start();
+        }
+      } else if (delta > 4 && !filterHiddenRef.current) {
+        filterHiddenRef.current = true;
+        Animated.timing(filterBarHeight, {
+          toValue: 0,
+          duration: 180,
+          useNativeDriver: false,
+        }).start();
+      } else if (delta < -4 && filterHiddenRef.current) {
+        filterHiddenRef.current = false;
+        Animated.timing(filterBarHeight, {
+          toValue: 44,
+          duration: 180,
+          useNativeDriver: false,
+        }).start();
+      }
+
+      lastScrollYRef.current = y;
+    },
+    [filterBarHeight],
   );
 
   /* ==========================================================
@@ -1973,6 +2789,26 @@ export default function MessagesScreen() {
               </View>
             ) : null}
           </View>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open notifications"
+            hitSlop={8}
+            onPress={() => router.push("/(app)/notifications" as any)}
+            style={[
+              styles.notificationButton,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+              },
+            ]}
+          >
+            <Ionicons
+              name="notifications-outline"
+              size={22}
+              color={colors.textPrimary}
+            />
+          </Pressable>
         </View>
 
         {/* SEARCH */}
@@ -2028,171 +2864,296 @@ export default function MessagesScreen() {
           )}
         </View>
 
-        {/* MESSAGE TABS */}
-
-        <View
-          style={[
-            styles.tabsContainer,
-            {
-              borderBottomColor: colors.divider,
-            },
-          ]}
-        >
-          <MessageTabButton
-            label="All"
-            active={activeTab === "all"}
-            colors={colors}
-            onPress={() => setActiveTab("all")}
-          />
-
-          <MessageTabButton
-            label="Rooms"
-            active={activeTab === "rooms"}
-            colors={colors}
-            onPress={() => setActiveTab("rooms")}
-          />
-
-          <MessageTabButton
-            label="Messages"
-            active={activeTab === "messages"}
-            colors={colors}
-            onPress={() => setActiveTab("messages")}
-          />
-        </View>
-
-        {/* ALL / UNREAD FILTER */}
-
-        <View
-          style={[
-            styles.filterBar,
-            {
-              borderBottomColor: colors.divider,
-            },
-          ]}
-        >
-          <FilterButton
-            label="All"
-            active={conversationFilter === "all"}
-            colors={colors}
-            onPress={() => setConversationFilter("all")}
-          />
-
-          <FilterButton
-            label={
-              totalUnread > 0
-                ? `Unread ${totalUnread > 99 ? "99+" : totalUnread}`
-                : "Unread"
-            }
-            active={conversationFilter === "unread"}
-            colors={colors}
-            onPress={() => setConversationFilter("unread")}
-          />
-        </View>
-
-        {/* FORWARD MODE */}
-
-        {forwardPayload ? (
+        <View style={styles.swipeArea} {...tabSwipeResponder.panHandlers}>
           <View
             style={[
-              styles.forwardBar,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-              },
+              styles.tabsContainer,
+              { borderBottomColor: colors.divider },
             ]}
           >
-            <Pressable
-              accessibilityRole="button"
-              onPress={cancelForward}
-              style={styles.forwardCancelButton}
-            >
-              <Ionicons name="close" size={19} color={colors.textSecondary} />
-            </Pressable>
+            <MessageTabButton
+              label="All"
+              active={activeTab === "all"}
+              colors={colors}
+              onPress={() => {
+                exitSelection();
+                setActiveTab("all");
+              }}
+            />
+            <MessageTabButton
+              label="Rooms"
+              active={activeTab === "rooms"}
+              colors={colors}
+              onPress={() => {
+                exitSelection();
+                setActiveTab("rooms");
+              }}
+            />
+            <MessageTabButton
+              label="Messages"
+              active={activeTab === "messages"}
+              colors={colors}
+              onPress={() => {
+                exitSelection();
+                setActiveTab("messages");
+              }}
+            />
+          </View>
 
-            <View style={styles.forwardBarText}>
-              <Text
-                style={[
-                  styles.forwardBarTitle,
-                  {
-                    color: colors.textPrimary,
-                  },
-                ]}
-              >
-                Forward message
-              </Text>
-
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.forwardBarSubtitle,
-                  {
-                    color: colors.textSecondary,
-                  },
-                ]}
-              >
-                {selectedForwardDestination
-                  ? `Selected: ${selectedForwardDestination.label}`
-                  : "Select a room or conversation"}
-              </Text>
-            </View>
-
-            <Pressable
-              disabled={!selectedForwardDestination || forwarding}
-              onPress={() => void completeForward()}
+          <Animated.View
+            pointerEvents={filterHiddenRef.current ? "none" : "auto"}
+            style={[styles.filterBarWrap, { height: filterBarHeight }]}
+          >
+            <Animated.View
               style={[
-                styles.forwardAction,
+                styles.filterBar,
                 {
-                  backgroundColor:
-                    selectedForwardDestination && !forwarding
-                      ? colors.primary
-                      : colors.disabledBackground,
+                  borderBottomColor: colors.divider,
+                  opacity: filterBarHeight.interpolate({
+                    inputRange: [0, 44],
+                    outputRange: [0, 1],
+                  }),
+                  transform: [
+                    {
+                      translateY: filterBarHeight.interpolate({
+                        inputRange: [0, 44],
+                        outputRange: [-10, 0],
+                      }),
+                    },
+                  ],
                 },
               ]}
             >
-              <Ionicons
-                name={forwarding ? "hourglass-outline" : "arrow-forward"}
-                size={17}
-                color={
-                  selectedForwardDestination && !forwarding
-                    ? "#FFFFFF"
-                    : colors.textSecondary
-                }
+              <FilterButton
+                label="All"
+                active={conversationFilter === "all"}
+                colors={colors}
+                onPress={() => setConversationFilter("all")}
               />
-            </Pressable>
-          </View>
-        ) : null}
+              <FilterButton
+                label={
+                  totalUnread > 0
+                    ? `Unread ${totalUnread > 99 ? "99+" : totalUnread}`
+                    : "Unread"
+                }
+                active={conversationFilter === "unread"}
+                colors={colors}
+                onPress={() => setConversationFilter("unread")}
+              />
+              <FilterButton
+                label="Archive"
+                active={conversationFilter === "archived"}
+                colors={colors}
+                onPress={() => setConversationFilter("archived")}
+              />
+              <FilterButton
+                label="Favorites"
+                active={conversationFilter === "favorite"}
+                colors={colors}
+                onPress={() => setConversationFilter("favorite")}
+              />
+            </Animated.View>
+          </Animated.View>
 
-        {/* CONTENT */}
-
-        <ScrollView
-          style={styles.scrollView}
-          contentContainerStyle={[
-            styles.listContent,
-            {
-              paddingHorizontal: horizontalPadding,
-              paddingBottom: 24,
-            },
-          ]}
-          showsVerticalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-          refreshControl={
-            <RefreshControl
-              refreshing={isRefreshing}
-              onRefresh={() => void loadData("refresh")}
-              tintColor={colors.primary}
-            />
-          }
-        >
-          {query && !hasSearchResults ? (
-            <SearchEmptyState
-              colors={colors}
-              query={searchQuery}
-              onClear={() => setSearchQuery("")}
-            />
+          {selectedConversations.size > 0 ? (
+            <Animated.View
+              style={[
+                styles.selectionBar,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface,
+                  opacity: selectionEntrance,
+                  transform: [
+                    {
+                      scale: selectionEntrance.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0.96, 1],
+                      }),
+                    },
+                    {
+                      translateY: selectionEntrance.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [-5, 0],
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              <Pressable
+                onPress={exitSelection}
+                style={styles.selectionClose}
+                hitSlop={8}
+              >
+                <Ionicons name="close" size={21} color={colors.textPrimary} />
+              </Pressable>
+              <Text
+                style={[styles.selectionTitle, { color: colors.textPrimary }]}
+              >
+                {selectedConversations.size} selected
+              </Text>
+              <View style={styles.selectionActions}>
+                <Pressable
+                  onPress={archiveSelection}
+                  disabled={selectionBusy}
+                  style={styles.selectionAction}
+                >
+                  <Ionicons
+                    name="archive-outline"
+                    size={20}
+                    color={
+                      selectionBusy ? colors.textSecondary : colors.textPrimary
+                    }
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={favoriteSelection}
+                  disabled={selectionBusy}
+                  style={styles.selectionAction}
+                >
+                  <Ionicons
+                    name="star-outline"
+                    size={20}
+                    color={
+                      selectionBusy ? colors.textSecondary : colors.textPrimary
+                    }
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={deleteSelection}
+                  disabled={selectionBusy}
+                  style={styles.selectionAction}
+                >
+                  <Ionicons
+                    name="trash-outline"
+                    size={20}
+                    color={
+                      selectionBusy ? colors.textSecondary : colors.warning
+                    }
+                  />
+                </Pressable>
+                {selectionContainsOnlyRooms ? (
+                  <Pressable
+                    onPress={leaveSelectedRooms}
+                    disabled={selectionBusy}
+                    style={styles.selectionAction}
+                  >
+                    <Ionicons
+                      name="exit-outline"
+                      size={20}
+                      color={
+                        selectionBusy ? colors.textSecondary : colors.warning
+                      }
+                    />
+                  </Pressable>
+                ) : null}
+              </View>
+            </Animated.View>
           ) : null}
 
-          {activeTab === "all" ? (
-            combinedConversations.length > 0 ? (
+          {/* FORWARD MODE */}
+
+          {forwardPayload ? (
+            <View
+              style={[
+                styles.forwardBar,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <Pressable
+                accessibilityRole="button"
+                onPress={cancelForward}
+                style={styles.forwardCancelButton}
+              >
+                <Ionicons name="close" size={19} color={colors.textSecondary} />
+              </Pressable>
+
+              <View style={styles.forwardBarText}>
+                <Text
+                  style={[
+                    styles.forwardBarTitle,
+                    {
+                      color: colors.textPrimary,
+                    },
+                  ]}
+                >
+                  Forward message
+                </Text>
+
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.forwardBarSubtitle,
+                    {
+                      color: colors.textSecondary,
+                    },
+                  ]}
+                >
+                  {selectedForwardDestination
+                    ? `Selected: ${selectedForwardDestination.label}`
+                    : "Select a room or conversation"}
+                </Text>
+              </View>
+
+              <Pressable
+                disabled={!selectedForwardDestination || forwarding}
+                onPress={() => void completeForward()}
+                style={[
+                  styles.forwardAction,
+                  {
+                    backgroundColor:
+                      selectedForwardDestination && !forwarding
+                        ? colors.primary
+                        : colors.disabledBackground,
+                  },
+                ]}
+              >
+                <Ionicons
+                  name={forwarding ? "hourglass-outline" : "arrow-forward"}
+                  size={17}
+                  color={
+                    selectedForwardDestination && !forwarding
+                      ? "#FFFFFF"
+                      : colors.textSecondary
+                  }
+                />
+              </Pressable>
+            </View>
+          ) : null}
+
+          {/* CONTENT */}
+
+          <ScrollView
+            style={styles.scrollView}
+            contentContainerStyle={[
+              styles.listContent,
+              {
+                paddingHorizontal: horizontalPadding,
+                paddingBottom: 24,
+              },
+            ]}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            scrollEventThrottle={16}
+            onScroll={handleConversationListScroll}
+            refreshControl={
+              <RefreshControl
+                refreshing={isRefreshing}
+                onRefresh={() => void loadData("refresh")}
+                tintColor={colors.primary}
+              />
+            }
+          >
+            {query && !hasSearchResults ? (
+              <SearchEmptyState
+                colors={colors}
+                query={searchQuery}
+                onClear={() => setSearchQuery("")}
+              />
+            ) : combinedConversations.length > 0 ? (
               combinedConversations.map((item) =>
                 item.kind === "room" ? (
                   <RoomConversationRow
@@ -2204,7 +3165,13 @@ export default function MessagesScreen() {
                       selectedForwardDestination.id === item.room.id
                     }
                     forwardMode={Boolean(forwardPayload)}
+                    selected={selectedConversations.has(`room:${item.room.id}`)}
+                    selectionMode={selectedConversations.size > 0}
+                    isFavorite={
+                      getConversationPreference("room", item.room.id).isFavorite
+                    }
                     onPress={() => handleRoomPress(item.room.id)}
+                    onLongPress={() => longPressAction("room", item.room.id)}
                   />
                 ) : (
                   <PrivateMessageRow
@@ -2216,75 +3183,45 @@ export default function MessagesScreen() {
                       selectedForwardDestination.id === item.message.id
                     }
                     forwardMode={Boolean(forwardPayload)}
+                    selected={selectedConversations.has(
+                      `message:${item.message.id}`,
+                    )}
+                    selectionMode={selectedConversations.size > 0}
+                    isFavorite={
+                      getConversationPreference("message", item.message.id)
+                        .isFavorite
+                    }
                     onPress={() => handleConversationPress(item.message.id)}
+                    onLongPress={() =>
+                      longPressAction("message", item.message.id)
+                    }
                   />
                 ),
               )
-            ) : !query ? (
+            ) : !query && conversationFilter === "all" ? (
               <EmptyMessageHub
                 colors={colors}
                 suggestedRooms={suggestedRooms}
                 onRoomPress={handleRoomPress}
               />
-            ) : null
-          ) : null}
-
-          {activeTab === "rooms" ? (
-            filteredRooms.length > 0 ? (
-              filteredRooms.map((room) => (
-                <RoomConversationRow
-                  key={room.id}
-                  room={room}
-                  colors={colors}
-                  forwardSelected={
-                    selectedForwardDestination?.kind === "room" &&
-                    selectedForwardDestination.id === room.id
-                  }
-                  forwardMode={Boolean(forwardPayload)}
-                  onPress={() => handleRoomPress(room.id)}
-                />
-              ))
             ) : !query ? (
-              <>
-                <EmptyRoomsState
-                  colors={colors}
-                  unreadFilter={conversationFilter === "unread"}
-                />
+              <EmptyFilteredState colors={colors} filter={conversationFilter} />
+            ) : null}
 
-                {conversationFilter === "all" && suggestedRooms.length > 0 ? (
-                  <SuggestedRoomsSection
-                    rooms={suggestedRooms}
-                    colors={colors}
-                    onRoomPress={handleRoomPress}
-                  />
-                ) : null}
-              </>
-            ) : null
-          ) : null}
-
-          {activeTab === "messages" ? (
-            filteredMessages.length > 0 ? (
-              filteredMessages.map((message) => (
-                <PrivateMessageRow
-                  key={message.id}
-                  message={message}
-                  colors={colors}
-                  forwardSelected={
-                    selectedForwardDestination?.kind === "message" &&
-                    selectedForwardDestination.id === message.id
-                  }
-                  forwardMode={Boolean(forwardPayload)}
-                  onPress={() => handleConversationPress(message.id)}
-                />
-              ))
-            ) : !query ? (
-              <EmptyPrivateMessagesState
+            {activeTab === "all" &&
+            conversationFilter === "all" &&
+            combinedConversations.length > 0 &&
+            suggestedRooms.length > 0 &&
+            !query &&
+            selectedConversations.size === 0 ? (
+              <SuggestedRoomsSection
+                rooms={suggestedRooms}
                 colors={colors}
-                unreadFilter={conversationFilter === "unread"}
+                onRoomPress={handleRoomPress}
               />
-            ) : null
-          ) : null}
-        </ScrollView>
+            ) : null}
+          </ScrollView>
+        </View>
       </View>
     </SafeAreaView>
   );
@@ -2328,7 +3265,7 @@ function MessageTabButton({
       {active && (
         <View
           style={[
-            styles.activeTabIndicator,
+            styles.conversationFilterIndicator,
             {
               backgroundColor: colors.primary,
             },
@@ -2352,20 +3289,22 @@ function FilterButton({
 }) {
   return (
     <Pressable
+      accessibilityRole="tab"
+      accessibilityState={{ selected: active }}
       onPress={onPress}
       style={[
         styles.filterButton,
         {
-          backgroundColor: active ? colors.primary : colors.surface,
-          borderColor: active ? colors.primary : colors.border,
+          backgroundColor: active ? colors.disabledBackground : "transparent",
         },
       ]}
     >
       <Text
+        numberOfLines={1}
         style={[
           styles.filterButtonText,
           {
-            color: active ? "#FFFFFF" : colors.textSecondary,
+            color: active ? colors.primary : colors.textSecondary,
           },
         ]}
       >
@@ -2407,36 +3346,67 @@ function RoomConversationRow({
   room,
   colors,
   onPress,
+  onLongPress,
   forwardMode,
   forwardSelected,
+  selected,
+  selectionMode,
+  isFavorite,
 }: {
   room: RoomConversation;
   colors: ThemeColors;
   onPress: () => void;
   forwardMode: boolean;
   forwardSelected: boolean;
+  selected: boolean;
+  selectionMode: boolean;
+  isFavorite: boolean;
+  onLongPress: () => void;
 }) {
-  const isLive = room.status === "Live now";
+  const isLive = room.isLive;
   const unread = room.unread > 0;
+  const hasTrailing = forwardMode || selectionMode || unread;
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`Open ${room.name}`}
       onPress={onPress}
+      onLongPress={forwardMode ? undefined : onLongPress}
+      delayLongPress={380}
       style={({ pressed }) => [
         styles.roomRow,
         {
-          backgroundColor: unread ? colors.disabledBackground : colors.surface,
-          borderColor: forwardSelected ? colors.primary : colors.border,
-          opacity: pressed ? 0.78 : 1,
+          backgroundColor: selected
+            ? colors.disabledBackground
+            : colors.background,
+          borderBottomColor:
+            forwardSelected || selected ? colors.primary : colors.divider,
+          opacity: pressed ? 0.72 : 1,
         },
       ]}
     >
-      <RoomThumbnail imageUrl={room.imageUrl} colors={colors} size={56} />
+      <RoomThumbnailWithFallback
+        imageUrl={room.imageUrl}
+        colors={colors}
+        size={56}
+      />
 
-      <View style={styles.roomContent}>
+      <View
+        style={[
+          styles.roomContent,
+          hasTrailing ? styles.conversationContentWithTrailing : null,
+        ]}
+      >
         <View style={styles.roomTopRow}>
+          {isFavorite ? (
+            <Ionicons
+              name="star"
+              size={12}
+              color={colors.warning}
+              style={styles.favoriteStar}
+            />
+          ) : null}
           <Text
             numberOfLines={1}
             style={[
@@ -2498,24 +3468,6 @@ function RoomConversationRow({
               ]}
             >
               {room.people}
-            </Text>
-          </View>
-
-          <View style={styles.roomMetaItem}>
-            <Ionicons
-              name="chatbubble-ellipses-outline"
-              size={12}
-              color={colors.textSecondary}
-            />
-            <Text
-              style={[
-                styles.roomMetaText,
-                {
-                  color: colors.textSecondary,
-                },
-              ]}
-            >
-              {room.messageCount}
             </Text>
           </View>
 
@@ -2581,44 +3533,37 @@ function RoomConversationRow({
       </View>
 
       <View style={styles.roomTrailing}>
-        {unread ? (
+        {forwardMode || selectionMode ? (
           <View
             style={[
-              styles.unreadBadge,
+              styles.forwardSelectCircle,
               {
-                backgroundColor: colors.primary,
+                backgroundColor: forwardMode
+                  ? forwardSelected
+                    ? colors.primary
+                    : colors.disabledBackground
+                  : selected
+                    ? colors.primary
+                    : colors.disabledBackground,
+                borderColor: (forwardMode ? forwardSelected : selected)
+                  ? colors.primary
+                  : colors.border,
               },
             ]}
+          >
+            {(forwardMode ? forwardSelected : selected) ? (
+              <Ionicons name="checkmark" size={15} color="#FFFFFF" />
+            ) : null}
+          </View>
+        ) : unread ? (
+          <View
+            style={[styles.unreadBadge, { backgroundColor: colors.primary }]}
           >
             <Text style={styles.unreadText}>
               {room.unread > 99 ? "99+" : room.unread}
             </Text>
           </View>
         ) : null}
-
-        {forwardMode ? (
-          <View
-            style={[
-              styles.forwardSelectCircle,
-              {
-                backgroundColor: forwardSelected
-                  ? colors.primary
-                  : colors.disabledBackground,
-                borderColor: forwardSelected ? colors.primary : colors.border,
-              },
-            ]}
-          >
-            {forwardSelected ? (
-              <Ionicons name="checkmark" size={15} color="#FFFFFF" />
-            ) : null}
-          </View>
-        ) : (
-          <Ionicons
-            name="chevron-forward"
-            size={17}
-            color={colors.textSecondary}
-          />
-        )}
       </View>
     </Pressable>
   );
@@ -2632,28 +3577,42 @@ function PrivateMessageRow({
   message,
   colors,
   onPress,
+  onLongPress,
   forwardMode,
   forwardSelected,
+  selected,
+  selectionMode,
+  isFavorite,
 }: {
   message: PrivateConversation;
   colors: ThemeColors;
   onPress: () => void;
   forwardMode: boolean;
   forwardSelected: boolean;
+  selected: boolean;
+  selectionMode: boolean;
+  isFavorite: boolean;
+  onLongPress: () => void;
 }) {
   const unread = message.unread > 0;
+  const hasTrailing = forwardMode || selectionMode || unread;
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`Open message with ${message.name}`}
       onPress={onPress}
+      onLongPress={forwardMode ? undefined : onLongPress}
+      delayLongPress={380}
       style={({ pressed }) => [
         styles.privateRow,
         {
-          backgroundColor: unread ? colors.disabledBackground : colors.surface,
-          borderColor: forwardSelected ? colors.primary : colors.border,
-          opacity: pressed ? 0.78 : 1,
+          backgroundColor: selected
+            ? colors.disabledBackground
+            : colors.background,
+          borderBottomColor:
+            forwardSelected || selected ? colors.primary : colors.divider,
+          opacity: pressed ? 0.72 : 1,
         },
       ]}
     >
@@ -2680,9 +3639,22 @@ function PrivateMessageRow({
         />
       </View>
 
-      <View style={styles.privateContent}>
+      <View
+        style={[
+          styles.privateContent,
+          hasTrailing ? styles.conversationContentWithTrailing : null,
+        ]}
+      >
         <View style={styles.privateTopRow}>
           <View style={styles.privateNameBlock}>
+            {isFavorite ? (
+              <Ionicons
+                name="star"
+                size={12}
+                color={colors.warning}
+                style={styles.favoriteStar}
+              />
+            ) : null}
             <Text
               numberOfLines={1}
               style={[
@@ -2695,20 +3667,6 @@ function PrivateMessageRow({
             >
               {message.name}
             </Text>
-
-            {message.username ? (
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.privateUsername,
-                  {
-                    color: colors.textSecondary,
-                  },
-                ]}
-              >
-                @{message.username.replace(/^@+/, "")}
-              </Text>
-            ) : null}
           </View>
 
           <Text
@@ -2744,36 +3702,39 @@ function PrivateMessageRow({
         </View>
       </View>
 
-      {forwardMode ? (
-        <View
-          style={[
-            styles.forwardSelectCircle,
-            {
-              backgroundColor: forwardSelected
-                ? colors.primary
-                : colors.disabledBackground,
-              borderColor: forwardSelected ? colors.primary : colors.border,
-            },
-          ]}
-        >
-          {forwardSelected ? (
-            <Ionicons name="checkmark" size={15} color="#FFFFFF" />
-          ) : null}
-        </View>
-      ) : unread ? (
-        <View
-          style={[
-            styles.unreadBadge,
-            {
-              backgroundColor: colors.primary,
-            },
-          ]}
-        >
-          <Text style={styles.unreadText}>
-            {message.unread > 99 ? "99+" : message.unread}
-          </Text>
-        </View>
-      ) : null}
+      <View style={styles.privateTrailing}>
+        {forwardMode || selectionMode ? (
+          <View
+            style={[
+              styles.forwardSelectCircle,
+              {
+                backgroundColor: forwardMode
+                  ? forwardSelected
+                    ? colors.primary
+                    : colors.disabledBackground
+                  : selected
+                    ? colors.primary
+                    : colors.disabledBackground,
+                borderColor: (forwardMode ? forwardSelected : selected)
+                  ? colors.primary
+                  : colors.border,
+              },
+            ]}
+          >
+            {(forwardMode ? forwardSelected : selected) ? (
+              <Ionicons name="checkmark" size={15} color="#FFFFFF" />
+            ) : null}
+          </View>
+        ) : unread ? (
+          <View
+            style={[styles.unreadBadge, { backgroundColor: colors.primary }]}
+          >
+            <Text style={styles.unreadText}>
+              {message.unread > 99 ? "99+" : message.unread}
+            </Text>
+          </View>
+        ) : null}
+      </View>
     </Pressable>
   );
 }
@@ -2999,6 +3960,58 @@ function SearchEmptyState({
   );
 }
 
+function EmptyFilteredState({
+  colors,
+  filter,
+}: {
+  colors: ThemeColors;
+  filter: ConversationFilter;
+}) {
+  const title =
+    filter === "unread"
+      ? "No unread conversations"
+      : filter === "favorite"
+        ? "No favorite conversations"
+        : "No archived conversations";
+  const description =
+    filter === "unread"
+      ? "You are all caught up."
+      : filter === "favorite"
+        ? "Favorite chats and rooms will appear here."
+        : "Archived chats and rooms will appear here.";
+
+  return (
+    <View style={styles.smallEmptyState}>
+      <View
+        style={[
+          styles.smallEmptyIcon,
+          { backgroundColor: colors.disabledBackground },
+        ]}
+      >
+        <Ionicons
+          name={
+            filter === "favorite"
+              ? "star-outline"
+              : filter === "archived"
+                ? "archive-outline"
+                : "mail-unread-outline"
+          }
+          size={24}
+          color={colors.primary}
+        />
+      </View>
+      <Text style={[styles.smallEmptyTitle, { color: colors.textPrimary }]}>
+        {title}
+      </Text>
+      <Text
+        style={[styles.smallEmptyDescription, { color: colors.textSecondary }]}
+      >
+        {description}
+      </Text>
+    </View>
+  );
+}
+
 /* ============================================================
    SUGGESTED ROOMS
 ============================================================ */
@@ -3054,13 +4067,13 @@ function SuggestedRoomsSection({
             style={({ pressed }) => [
               styles.suggestedRoomCard,
               {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-                opacity: pressed ? 0.82 : 1,
+                backgroundColor: colors.background,
+                borderBottomColor: colors.divider,
+                opacity: pressed ? 0.72 : 1,
               },
             ]}
           >
-            <RoomThumbnail
+            <RoomThumbnailWithFallback
               imageUrl={room.imageUrl}
               colors={colors}
               size={59}
@@ -3080,12 +4093,6 @@ function SuggestedRoomsSection({
                 >
                   {room.name}
                 </Text>
-
-                <Ionicons
-                  name="chevron-forward"
-                  size={18}
-                  color={colors.textSecondary}
-                />
               </View>
 
               <Text
@@ -3200,6 +4207,17 @@ const styles = StyleSheet.create({
 
   header: {
     minHeight: 64,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+
+  notificationButton: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    borderWidth: 1,
+    alignItems: "center",
     justifyContent: "center",
   },
 
@@ -3258,6 +4276,10 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
 
+  swipeArea: {
+    flex: 1,
+  },
+
   tabsContainer: {
     height: 57,
     flexDirection: "row",
@@ -3277,7 +4299,7 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
 
-  activeTabIndicator: {
+  conversationFilterIndicator: {
     position: "absolute",
     left: 12,
     right: 12,
@@ -3286,28 +4308,74 @@ const styles = StyleSheet.create({
     borderRadius: 3,
   },
 
-  filterBar: {
-    minHeight: 48,
+  selectionBar: {
+    minHeight: 54,
+    marginHorizontal: 12,
+    marginTop: 7,
+    borderWidth: 1,
+    borderRadius: 17,
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 18,
-    gap: 7,
+    paddingHorizontal: 10,
+    shadowColor: "#000",
+    shadowOpacity: 0.08,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 2,
+  },
+
+  filterBarWrap: {
+    overflow: "hidden",
+  },
+
+  filterBar: {
+    height: 44,
+    flexDirection: "row",
+    alignItems: "center",
     borderBottomWidth: 1,
+    paddingHorizontal: 8,
   },
 
   filterButton: {
-    minHeight: 30,
-    borderRadius: 15,
-    borderWidth: 1,
-    paddingHorizontal: 12,
+    flex: 1,
+    height: 36,
+    borderRadius: 18,
     alignItems: "center",
     justifyContent: "center",
+    paddingHorizontal: 10,
   },
 
   filterButtonText: {
     fontSize: 11.5,
     lineHeight: 15,
     fontWeight: "800",
+  },
+
+  selectionClose: {
+    width: 34,
+    height: 34,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  selectionTitle: {
+    flex: 1,
+    marginLeft: 6,
+    fontSize: 14,
+    fontWeight: "800",
+  },
+
+  selectionActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+
+  selectionAction: {
+    width: 36,
+    height: 36,
+    alignItems: "center",
+    justifyContent: "center",
   },
 
   forwardBar: {
@@ -3365,20 +4433,23 @@ const styles = StyleSheet.create({
 
   roomRow: {
     minHeight: 84,
-    marginHorizontal: -12,
-    borderRadius: 16,
-    borderWidth: 1,
+    width: "100%",
+    borderBottomWidth: 1,
     flexDirection: "row",
+    position: "relative",
     alignItems: "center",
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    marginBottom: 8,
+    paddingHorizontal: 0,
+    paddingVertical: 11,
   },
 
   roomContent: {
     flex: 1,
     minWidth: 0,
     marginLeft: 11,
+  },
+
+  conversationContentWithTrailing: {
+    paddingRight: 32,
   },
 
   roomTopRow: {
@@ -3394,6 +4465,7 @@ const styles = StyleSheet.create({
 
   roomTime: {
     marginLeft: 8,
+    flexShrink: 0,
     fontSize: 11,
     lineHeight: 15,
   },
@@ -3478,10 +4550,17 @@ const styles = StyleSheet.create({
   },
 
   roomTrailing: {
-    marginLeft: 8,
+    position: "absolute",
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: 28,
     alignItems: "flex-end",
     justifyContent: "center",
-    gap: 6,
+  },
+
+  favoriteStar: {
+    marginRight: 5,
   },
 
   unreadBadge: {
@@ -3510,14 +4589,14 @@ const styles = StyleSheet.create({
   },
 
   privateRow: {
-    minHeight: 78,
-    borderRadius: 16,
-    borderWidth: 1,
+    minHeight: 84,
+    width: "100%",
+    borderBottomWidth: 1,
     flexDirection: "row",
+    position: "relative",
     alignItems: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-    marginBottom: 8,
+    paddingHorizontal: 0,
+    paddingVertical: 11,
   },
 
   privateAvatar: {
@@ -3539,7 +4618,16 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     marginLeft: 13,
-    marginRight: 7,
+  },
+
+  privateTrailing: {
+    position: "absolute",
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: 28,
+    alignItems: "flex-end",
+    justifyContent: "center",
   },
 
   privateTopRow: {
@@ -3550,6 +4638,8 @@ const styles = StyleSheet.create({
   privateNameBlock: {
     flex: 1,
     minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
   },
 
   privateName: {
@@ -3557,15 +4647,9 @@ const styles = StyleSheet.create({
     lineHeight: 19,
   },
 
-  privateUsername: {
-    marginTop: 1,
-    fontSize: 10.5,
-    lineHeight: 14,
-    fontWeight: "500",
-  },
-
   privateTime: {
     marginLeft: 8,
+    flexShrink: 0,
     fontSize: 11,
     lineHeight: 15,
   },
@@ -3701,13 +4785,12 @@ const styles = StyleSheet.create({
 
   suggestedRoomCard: {
     minHeight: 92,
-    borderRadius: 16,
-    borderWidth: 1,
+    width: "100%",
+    borderBottomWidth: 1,
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-    marginBottom: 9,
+    paddingHorizontal: 0,
+    paddingVertical: 11,
   },
 
   suggestedRoomContent: {

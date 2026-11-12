@@ -6,22 +6,13 @@ import React, {
   useRef,
   useState,
 } from "react";
-import {
-  Animated,
-  Pressable,
-  StyleSheet,
-  Text,
-  useColorScheme,
-  View,
-} from "react-native";
+import { Animated, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { router, usePathname } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { themes, type ThemeColors } from "@/theme/colors";
+import { useAppTheme } from "@/features/auth/AuthProvider";
 import CreateSheet from "@/components/create/CreateSheet";
-
-const electricAzure = themes.electricAzure;
 
 type NavItem = {
   key: string;
@@ -116,14 +107,11 @@ function getActiveKey(pathname: string): string {
 const NAV_HEIGHT = 56;
 
 export default function AppBottomNav() {
-  const colorScheme = useColorScheme();
+  const { colors } = useAppTheme();
   const pathname = usePathname();
   const insets = useSafeAreaInsets();
 
   const { visible } = useBottomNav();
-
-  const colors: ThemeColors =
-    colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
 
   const activeKey = getActiveKey(pathname);
   const [createSheetVisible, setCreateSheetVisible] = useState(false);

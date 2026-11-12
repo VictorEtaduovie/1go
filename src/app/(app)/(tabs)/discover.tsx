@@ -19,8 +19,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
-
-const electricAzure = themes.electricAzure;
+import { useAuth } from "@/features/auth/AuthProvider";
 
 const FALLBACK_AVATAR = require("@/assets/images/icon.png");
 const ROOM_BUCKET = "room-media";
@@ -318,8 +317,11 @@ function SectionEmpty({
 export default function DiscoverScreen() {
   const colorScheme = useColorScheme();
   const { height, width } = useWindowDimensions();
-  const colors =
-    colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
+  useAuth();
+  const colors: ThemeColors =
+    colorScheme === "dark"
+      ? themes.electricAzure.dark
+      : themes.electricAzure.light;
 
   const [search, setSearch] = useState("");
   const [activeCategory, setActiveCategory] =

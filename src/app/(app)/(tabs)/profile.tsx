@@ -293,15 +293,94 @@ function formatProfileDate(value: string) {
   });
 }
 
-function roomStatus(room: ProfileRecord): RoomItem["status"] {
-  const now = Date.now();
+function isEligibleForLiveRoom(room: ProfileRecord) {
+  if (room.status !== "active" || room.visibility !== "public") return false;
+  if (
+    !room.start_time ||
+    new Date(String(room.start_time)).getTime() > Date.now()
+  ) {
+    return false;
+  }
+  if (room.room_type === "permanent") return true;
+  if (!room.expires_at) return true;
+  return new Date(String(room.expires_at)).getTime() > Date.now();
+}
+
+/**
+ * Use the same server-side activity check as Discover. Room-message RLS can
+ * hide messages from non-members, so the SECURITY DEFINER RPC is authoritative.
+ * Discover marks a room live only after >=8 non-deleted messages in 5 minutes,
+ * >=3 distinct senders in that window, and >=2 messages in the last minute.
+ */
+async function getStrictLiveRoomIds(roomIds: string[]): Promise<Set<string>> {
+  if (!roomIds.length) return new Set();
+
+  const { data, error } = await (supabase as any).rpc(
+    "get_discover_live_rooms",
+    {
+      p_room_ids: roomIds,
+    },
+  );
+
+  if (error) {
+    console.warn("[1Go Profile] Strict live-room activity unavailable:", error);
+    return new Set();
+  }
+
+  return new Set(
+    ((data ?? []) as Array<Record<string, unknown>>)
+      .map((row) => String(row.room_id ?? row.id ?? ""))
+      .filter(Boolean),
+  );
+}
+
+async function getDiscoverRoomParticipantCounts(): Promise<
+  Map<string, number>
+> {
+  const participantCounts = new Map<string, number>();
+
+  try {
+    const { data, error } = await (supabase as any).rpc("get_discover_rooms", {
+      p_limit: 30,
+    });
+
+    if (error) {
+      console.warn("[1Go Profile] Discover room-count lookup failed:", error);
+      return participantCounts;
+    }
+
+    for (const row of (data ?? []) as Array<Record<string, unknown>>) {
+      const roomId = String(row.id ?? row.room_id ?? "");
+      const rawCount = row.current_participants ?? row.participants;
+      const count = Number(rawCount);
+
+      if (
+        roomId &&
+        rawCount !== null &&
+        rawCount !== undefined &&
+        Number.isFinite(count)
+      ) {
+        participantCounts.set(roomId, count);
+      }
+    }
+  } catch (error) {
+    console.warn("[1Go Profile] Discover room-count lookup failed:", error);
+  }
+
+  return participantCounts;
+}
+
+function roomStatus(
+  room: ProfileRecord,
+  strictLiveRoomIds: Set<string>,
+): RoomItem["status"] {
   const start = parseDate(String(room.start_time ?? ""));
-  const expires = parseDate(String(room.expires_at ?? ""));
 
-  if (start && start > now) return "Upcoming";
-  if (!expires || expires > now) return "Live now";
+  if (start && start > Date.now()) return "Upcoming";
 
-  return "Active";
+  return isEligibleForLiveRoom(room) && strictLiveRoomIds.has(String(room.id))
+    ? "Live now"
+    : "Active";
 }
 
 function getStorageExtension(mimeType?: string | null) {
@@ -727,7 +806,7 @@ export default function ProfileScreen() {
             ? supabase
                 .from("rooms")
                 .select(
-                  "id, name, description, image_url, status, current_participants, created_at",
+                  "id, name, description, image_url, status, visibility, room_type, start_time, expires_at, current_participants, created_at",
                 )
                 .in("id", roomIds)
                 .order("created_at", { ascending: false })
@@ -811,29 +890,55 @@ export default function ProfileScreen() {
           }),
         );
 
+        const roomRows = (roomsResult.data ?? []) as ProfileRecord[];
+        const eligibleRoomIds = roomRows
+          .filter(isEligibleForLiveRoom)
+          .map((room) => String(room.id ?? ""))
+          .filter(Boolean);
+
+        // Use the same participant-count source as Discover. The joined-room
+        // rows remain the source of the profile list; this RPC only enriches
+        // their counts and never changes the list or its ordering.
+        const [discoverParticipantCounts, strictLiveRoomIds] =
+          await Promise.all([
+            getDiscoverRoomParticipantCounts(),
+            getStrictLiveRoomIds(eligibleRoomIds),
+          ]);
+
         const rooms: RoomItem[] = (
           await Promise.all(
-            ((roomsResult.data ?? []) as ProfileRecord[]).map(async (room) => ({
-              id: String(room.id),
-              name: pickString(room, ["name", "title", "room_name"]) || "Room",
-              description:
-                pickString(room, [
-                  "description",
-                  "room_description",
-                  "summary",
-                ]) || null,
-              imageUrl: await resolvePrivateUrl(
-                ROOM_BUCKET,
-                getRoomImage(room) || null,
-              ),
-              status: roomStatus(room),
-              people: pickNumber(
+            roomRows.map(async (room) => {
+              const roomId = String(room.id);
+              const canonicalParticipantCount = pickNumber(
                 room,
                 ["current_participants", "participants"],
-                0,
-              ),
-              isMember: memberRoomIds.has(String(room.id)),
-            })),
+                Number.NaN,
+              );
+              const participantCount = discoverParticipantCounts.has(roomId)
+                ? discoverParticipantCounts.get(roomId)!
+                : Number.isFinite(canonicalParticipantCount)
+                  ? canonicalParticipantCount
+                  : 0;
+
+              return {
+                id: roomId,
+                name:
+                  pickString(room, ["name", "title", "room_name"]) || "Room",
+                description:
+                  pickString(room, [
+                    "description",
+                    "room_description",
+                    "summary",
+                  ]) || null,
+                imageUrl: await resolvePrivateUrl(
+                  ROOM_BUCKET,
+                  getRoomImage(room) || null,
+                ),
+                status: roomStatus(room, strictLiveRoomIds),
+                people: participantCount,
+                isMember: memberRoomIds.has(roomId),
+              };
+            }),
           )
         ).filter((room) => Boolean(room.id));
 
@@ -2933,65 +3038,200 @@ export default function ProfileScreen() {
               },
             ]}
           >
-            <AboutRow
-              icon="person-outline"
-              title="Username"
-              value={username ? `@${username}` : "Not set"}
-              colors={colors}
-            />
+            {/* ABOUT ME CARD */}
+            <View
+              style={[
+                styles.aboutCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <View style={styles.aboutCardHeader}>
+                <View style={styles.aboutCardHeaderLeft}>
+                  <Ionicons name="person" size={22} color={colors.primary} />
+                  <Text
+                    style={[
+                      styles.aboutCardTitle,
+                      { color: colors.textPrimary },
+                    ]}
+                  >
+                    About Me
+                  </Text>
+                </View>
+              </View>
 
-            <AboutRow
-              icon="sparkles-outline"
-              title="Conversation interests"
-              value={
-                data.interests.length
-                  ? data.interests.join(", ")
-                  : "No interests added yet"
-              }
-              colors={colors}
-            />
+              <Text
+                style={[
+                  styles.aboutCardDescription,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                {bio || "No introduction added yet."}
+              </Text>
 
-            <AboutRow
-              icon="language-outline"
-              title="Languages"
-              value={language || "Not set"}
-              colors={colors}
-            />
+              {quote ? (
+                <View
+                  style={[
+                    styles.aboutCardQuoteWrap,
+                    { borderTopColor: colors.divider },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.aboutCardQuote,
+                      { color: colors.textSecondary },
+                    ]}
+                  >
+                    “{quote}”
+                  </Text>
+                </View>
+              ) : null}
+            </View>
 
-            <AboutRow
-              icon="location-outline"
-              title="Country"
-              value={country || "Not set"}
-              colors={colors}
-            />
+            {/* DETAILS CARD */}
+            <View
+              style={[
+                styles.aboutCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <View style={styles.aboutCardHeaderLeft}>
+                <Ionicons
+                  name="information-circle"
+                  size={22}
+                  color={colors.primary}
+                />
+                <Text
+                  style={[styles.aboutCardTitle, { color: colors.textPrimary }]}
+                >
+                  Details
+                </Text>
+              </View>
 
-            <AboutRow
-              icon="location-outline"
-              title="City"
-              value={city || "Not set"}
-              colors={colors}
-            />
+              <View style={styles.aboutDetailsList}>
+                <AboutDetailRow
+                  icon="person-outline"
+                  title="Username"
+                  value={username ? `@${username}` : "Not set"}
+                  colors={colors}
+                />
 
-            <AboutRow
-              icon="calendar-outline"
-              title="Date of birth"
-              value={dob || "Not set"}
-              colors={colors}
-            />
+                {pickString(data.profile, [
+                  "phone_number",
+                  "phone",
+                  "mobile_number",
+                  "mobile",
+                ]) ? (
+                  <AboutDetailRow
+                    icon="call-outline"
+                    title="Phone Number"
+                    value={pickString(data.profile, [
+                      "phone_number",
+                      "phone",
+                      "mobile_number",
+                      "mobile",
+                    ])}
+                    colors={colors}
+                  />
+                ) : null}
 
-            <AboutRow
-              icon="chatbubble-ellipses-outline"
-              title="Quote"
-              value={quote || "Add a quote"}
-              colors={colors}
-            />
+                <AboutDetailRow
+                  icon="language-outline"
+                  title="Languages"
+                  value={language || "Not set"}
+                  colors={colors}
+                />
 
-            <AboutRow
-              icon="calendar-number-outline"
-              title="Joined 1Go"
-              value={formatProfileDate(createdAt)}
-              colors={colors}
-            />
+                <AboutDetailRow
+                  icon="location-outline"
+                  title="Country"
+                  value={country || "Not set"}
+                  colors={colors}
+                />
+
+                <AboutDetailRow
+                  icon="location-outline"
+                  title="City"
+                  value={city || "Not set"}
+                  colors={colors}
+                />
+
+                <AboutDetailRow
+                  icon="calendar-outline"
+                  title="Date of birth"
+                  value={dob || "Not set"}
+                  colors={colors}
+                />
+
+                <AboutDetailRow
+                  icon="calendar-number-outline"
+                  title="Joined 1Go"
+                  value={formatProfileDate(createdAt)}
+                  colors={colors}
+                  showDivider={false}
+                />
+              </View>
+            </View>
+
+            {/* INTERESTS CARD */}
+            <View
+              style={[
+                styles.aboutCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <View style={styles.aboutCardHeaderLeft}>
+                <Ionicons name="pricetag" size={22} color={colors.primary} />
+                <Text
+                  style={[styles.aboutCardTitle, { color: colors.textPrimary }]}
+                >
+                  Interests
+                </Text>
+              </View>
+
+              {data.interests.length ? (
+                <View style={styles.aboutInterestsRow}>
+                  {data.interests.map((interest, index) => (
+                    <View
+                      key={`${interest}-${index}`}
+                      style={[
+                        styles.aboutInterestPill,
+                        {
+                          backgroundColor: colors.disabledBackground,
+                          borderColor: colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.aboutInterestText,
+                          { color: colors.primary },
+                        ]}
+                      >
+                        {interest}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : (
+                <Text
+                  style={[
+                    styles.aboutCardDescription,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  No interests added yet.
+                </Text>
+              )}
+            </View>
 
             <HelpSupportRow
               colors={colors}
@@ -5056,52 +5296,45 @@ function SettingsRow({
   );
 }
 
-function AboutRow({
+function AboutDetailRow({
   icon,
   title,
   value,
   colors,
+  showDivider = true,
 }: {
   icon: React.ComponentProps<typeof Ionicons>["name"];
   title: string;
   value: string;
   colors: ThemeColors;
+  showDivider?: boolean;
 }) {
   return (
-    <View
-      style={[
-        styles.aboutRow,
-        {
-          borderBottomColor: colors.divider,
-        },
-      ]}
-    >
-      <Ionicons name={icon} size={21} color={colors.textSecondary} />
+    <>
+      <View style={styles.aboutDetailRow}>
+        <View style={styles.aboutDetailLeft}>
+          <Ionicons name={icon} size={20} color={colors.primary} />
+          <Text
+            style={[styles.aboutDetailLabel, { color: colors.textSecondary }]}
+          >
+            {title}
+          </Text>
+        </View>
 
-      <View style={styles.aboutText}>
-        <Text
-          style={[
-            styles.aboutTitle,
-            {
-              color: colors.textSecondary,
-            },
-          ]}
-        >
-          {title}
-        </Text>
-
-        <Text
-          style={[
-            styles.aboutValue,
-            {
-              color: colors.textPrimary,
-            },
-          ]}
-        >
+        <Text style={[styles.aboutDetailValue, { color: colors.textPrimary }]}>
           {value}
         </Text>
       </View>
-    </View>
+
+      {showDivider ? (
+        <View
+          style={[
+            styles.aboutDetailDivider,
+            { backgroundColor: colors.divider },
+          ]}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -5875,6 +6108,110 @@ const styles = StyleSheet.create({
 
   aboutSection: {
     paddingTop: 5,
+    paddingBottom: 12,
+  },
+
+  aboutCard: {
+    width: "100%",
+    borderWidth: 1,
+    borderRadius: 16,
+    marginTop: 15,
+    padding: 16,
+  },
+
+  aboutCardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+
+  aboutCardHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+
+  aboutCardTitle: {
+    fontSize: 17,
+    fontWeight: "800",
+  },
+
+  aboutCardDescription: {
+    fontSize: 14,
+    lineHeight: 21,
+    fontWeight: "500",
+    marginTop: 13,
+  },
+
+  aboutCardQuoteWrap: {
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: 1,
+  },
+
+  aboutCardQuote: {
+    fontSize: 13,
+    lineHeight: 19,
+    fontWeight: "500",
+    fontStyle: "italic",
+  },
+
+  aboutDetailsList: {
+    marginTop: 13,
+  },
+
+  aboutDetailRow: {
+    minHeight: 39,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+
+  aboutDetailLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flex: 1,
+    gap: 11,
+  },
+
+  aboutDetailLabel: {
+    fontSize: 13.5,
+    fontWeight: "600",
+  },
+
+  aboutDetailValue: {
+    maxWidth: "58%",
+    flexShrink: 1,
+    textAlign: "right",
+    fontSize: 13.5,
+    fontWeight: "600",
+  },
+
+  aboutDetailDivider: {
+    height: 1,
+    marginVertical: 5,
+  },
+
+  aboutInterestsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    marginTop: 15,
+  },
+
+  aboutInterestPill: {
+    minHeight: 32,
+    borderWidth: 1,
+    borderRadius: 17,
+    paddingHorizontal: 13,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 7,
+    marginBottom: 7,
+  },
+
+  aboutInterestText: {
+    fontSize: 13,
+    fontWeight: "700",
   },
 
   aboutRow: {

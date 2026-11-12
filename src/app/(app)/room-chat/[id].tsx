@@ -15,6 +15,7 @@ import {
   Image,
   ImageStyle,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -42,12 +43,18 @@ import {
   useAudioRecorder,
 } from "expo-audio";
 import { File } from "expo-file-system";
+import * as FileSystem from "expo-file-system/legacy";
+import * as DocumentPicker from "expo-document-picker";
+import * as ImagePicker from "expo-image-picker";
+import * as Location from "expo-location";
+import * as IntentLauncher from "expo-intent-launcher";
+import * as Sharing from "expo-sharing";
 import { Ionicons } from "@expo/vector-icons";
 import {
   SafeAreaView,
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
@@ -56,7 +63,7 @@ import {
   RoomPollCard,
   type RoomEventData,
   type RoomPollData,
-} from "../../../components/rooms/RoomEngagementCards";
+} from "@/components/rooms/RoomEngagementCards";
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -64,6 +71,102 @@ import {
 
 type RoomData = Record<string, any>;
 type ProfileData = Record<string, any>;
+
+// Keep client feedback aligned with the database link detector. The database
+// trigger remains authoritative for every insert and edit.
+function containsRoomLink(value: string): boolean {
+  return /(?:https?:\/\/|www\.|(?:^|[\s(])[a-z0-9-]+(?:\.[a-z]{2,})(?:\/[^\s]*)?)/i.test(
+    value,
+  );
+}
+
+function createRoomMapsUrl(
+  latitude: unknown,
+  longitude: unknown,
+): string | null {
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  )
+    return null;
+  return `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
+}
+
+const ROOM_ATTACHMENT_MIME_TYPES: Record<string, string> = {
+  pdf: "application/pdf",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  txt: "text/plain",
+  csv: "text/csv",
+  rtf: "application/rtf",
+  odt: "application/vnd.oasis.opendocument.text",
+  ods: "application/vnd.oasis.opendocument.spreadsheet",
+  odp: "application/vnd.oasis.opendocument.presentation",
+  zip: "application/zip",
+  rar: "application/vnd.rar",
+  "7z": "application/x-7z-compressed",
+  tar: "application/x-tar",
+  gz: "application/gzip",
+  json: "application/json",
+  xml: "application/xml",
+  html: "text/html",
+  htm: "text/html",
+  md: "text/markdown",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  gif: "image/gif",
+  webp: "image/webp",
+  heic: "image/heic",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+};
+
+function getRoomAttachmentMimeType(
+  fileName: string,
+  suppliedMimeType?: string | null,
+): string {
+  const normalized = suppliedMimeType?.trim().toLowerCase();
+  if (
+    normalized &&
+    normalized !== "application/octet-stream" &&
+    normalized !== "binary/octet-stream"
+  ) {
+    return normalized;
+  }
+  const extension = fileName.split(".").pop()?.toLowerCase() || "";
+  return (
+    ROOM_ATTACHMENT_MIME_TYPES[extension] ||
+    normalized ||
+    "application/octet-stream"
+  );
+}
+
+function safeRoomAttachmentName(value: string, mimeType?: string): string {
+  const clean =
+    value
+      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+      .trim()
+      .replace(/^\.+$/, "") || `attachment-${Date.now()}`;
+  if (/\.[a-z0-9]{1,10}$/i.test(clean)) return clean.slice(-160);
+  const knownExtension = Object.entries(ROOM_ATTACHMENT_MIME_TYPES).find(
+    ([, mappedMime]) => mappedMime === mimeType,
+  )?.[0];
+  return `${clean.slice(-150)}.${knownExtension || "bin"}`;
+}
 
 type CameraPhoto = {
   uri: string;
@@ -110,6 +213,8 @@ type ChatMessage = {
   }[];
   audioDuration?: number;
   videoDuration?: number;
+  attachmentKind?: "document" | "location" | null;
+  attachmentMetadata?: Record<string, any> | null;
 };
 
 type RoomTimelineItem =
@@ -973,6 +1078,8 @@ const MessageBubble = memo(function MessageBubble({
   onAvatarPress,
   onImagePress,
   onImageSize,
+  onDocumentPress,
+  onLocationPress,
   onLongPress,
   onSwipeReply,
   reactions,
@@ -988,6 +1095,8 @@ const MessageBubble = memo(function MessageBubble({
   onAvatarPress: (participantId: string) => void;
   onImagePress: (message: ChatMessage) => void;
   onImageSize: (messageId: string, width: number, height: number) => void;
+  onDocumentPress: (message: ChatMessage) => void;
+  onLocationPress: (message: ChatMessage) => void;
   onLongPress: (message: ChatMessage) => void;
   onSwipeReply: (message: ChatMessage) => void;
   reactions: string[];
@@ -1347,6 +1456,98 @@ const MessageBubble = memo(function MessageBubble({
                 </View>
               </View>
             )
+          ) : item.attachmentKind === "document" ? (
+            <TouchableOpacity
+              activeOpacity={0.82}
+              onPress={() => onDocumentPress(item)}
+              style={[
+                styles.textBubble,
+                {
+                  backgroundColor: isOwn ? colors.primary : colors.surface,
+                  borderColor: isOwn ? colors.primary : colors.border,
+                },
+                isOwn ? styles.textBubbleOwn : styles.textBubbleOther,
+                styles.roomAttachmentRow,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={`Open ${item.attachmentMetadata?.name || item.messageBody || "document"}`}
+            >
+              <Ionicons
+                name="document-text-outline"
+                size={24}
+                color={isOwn ? "#FFFFFF" : colors.primary}
+              />
+              <View style={styles.roomAttachmentCopy}>
+                <Text
+                  style={[
+                    styles.roomAttachmentTitle,
+                    { color: isOwn ? "#FFFFFF" : colors.textPrimary },
+                  ]}
+                >
+                  Document
+                </Text>
+                <Text
+                  numberOfLines={2}
+                  style={[
+                    styles.roomAttachmentSubtitle,
+                    {
+                      color: isOwn
+                        ? "rgba(255,255,255,0.78)"
+                        : colors.textSecondary,
+                    },
+                  ]}
+                >
+                  {String(
+                    item.attachmentMetadata?.name || item.messageBody || "File",
+                  )}
+                </Text>
+              </View>
+            </TouchableOpacity>
+          ) : item.attachmentKind === "location" ? (
+            <TouchableOpacity
+              activeOpacity={0.82}
+              onPress={() => onLocationPress(item)}
+              style={[
+                styles.textBubble,
+                {
+                  backgroundColor: isOwn ? colors.primary : colors.surface,
+                  borderColor: isOwn ? colors.primary : colors.border,
+                },
+                isOwn ? styles.textBubbleOwn : styles.textBubbleOther,
+                styles.roomAttachmentRow,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Open shared location in Maps"
+            >
+              <Ionicons
+                name="location-outline"
+                size={24}
+                color={isOwn ? "#FFFFFF" : colors.primary}
+              />
+              <View style={styles.roomAttachmentCopy}>
+                <Text
+                  style={[
+                    styles.roomAttachmentTitle,
+                    { color: isOwn ? "#FFFFFF" : colors.textPrimary },
+                  ]}
+                >
+                  Shared location
+                </Text>
+                <Text
+                  numberOfLines={2}
+                  style={[
+                    styles.roomAttachmentSubtitle,
+                    {
+                      color: isOwn
+                        ? "rgba(255,255,255,0.78)"
+                        : colors.textSecondary,
+                    },
+                  ]}
+                >
+                  {String(item.attachmentMetadata?.label || "Location")}
+                </Text>
+              </View>
+            </TouchableOpacity>
           ) : item.messageType === "video" ? (
             item.mediaUrl ? (
               <VideoMessageBubble
@@ -1620,6 +1821,8 @@ export default function RoomChatScreen() {
   const profileCacheRef = useRef<Record<string, ProfileData>>({});
 
   const [room, setRoom] = useState<RoomData | null>(null);
+  const roomRef = useRef<RoomData | null>(null);
+  const firstChatFocusRef = useRef(false);
 
   const [roomName, setRoomName] = useState(FALLBACK_ROOM_NAME);
 
@@ -1673,6 +1876,9 @@ export default function RoomChatScreen() {
   const [searchFeedback, setSearchFeedback] = useState("");
 
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [showAttachmentSheet, setShowAttachmentSheet] = useState(false);
+  const [showCameraChoice, setShowCameraChoice] = useState(false);
+  const [attachmentSending, setAttachmentSending] = useState(false);
 
   const [emojiCategory, setEmojiCategory] = useState<EmojiCategory>("Smileys");
 
@@ -1744,6 +1950,26 @@ export default function RoomChatScreen() {
 
   const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
 
+  useEffect(() => {
+    roomRef.current = room;
+  }, [room]);
+
+  const canSendRoomMessages =
+    Boolean(isMember) && (!room?.admins_only_messaging || isRoomAdmin);
+  const roomLinksAllowed =
+    Boolean(room) &&
+    room?.room_origin !== "general" &&
+    room?.allow_links !== false;
+
+  useEffect(() => {
+    if (!incomingCallRequest || !room) return;
+    const allowed =
+      incomingCallRequest.callType === "video"
+        ? room.room_origin !== "general" && room.allow_video_calls === true
+        : room.allow_voice_calls === true;
+    if (!allowed) setIncomingCallRequest(null);
+  }, [incomingCallRequest, room]);
+
   const visibleMessages = useMemo(
     () => messages.filter((message) => !hiddenMessageIds.has(message.id)),
     [hiddenMessageIds, messages],
@@ -1770,13 +1996,13 @@ export default function RoomChatScreen() {
         timestamp: Date.parse(message.createdAt) || 0,
         message,
       })),
-      ...roomPolls.map((poll) => ({
+      ...(room?.allow_polls === true ? roomPolls : []).map((poll) => ({
         kind: "poll" as const,
         key: `poll:${poll.id}`,
         timestamp: Date.parse(poll.created_at) || 0,
         poll,
       })),
-      ...roomEvents.map((event) => ({
+      ...(room?.allow_events === true ? roomEvents : []).map((event) => ({
         kind: "event" as const,
         key: `event:${event.id}`,
         timestamp:
@@ -1787,12 +2013,12 @@ export default function RoomChatScreen() {
     return items.sort(
       (a, b) => a.timestamp - b.timestamp || a.key.localeCompare(b.key),
     );
-  }, [roomEvents, roomPolls, visibleMessages]);
+  }, [room, roomEvents, roomPolls, visibleMessages]);
 
   const loadRoomActivities = useCallback(async () => {
     if (!roomId) return;
     try {
-      const [pollResult, eventResult] = await Promise.all([
+      const [pollResult, eventResult, roomSettingsResult] = await Promise.all([
         (supabase as any)
           .from("room_polls")
           .select("*")
@@ -1805,9 +2031,42 @@ export default function RoomChatScreen() {
           .eq("room_id", roomId)
           .order("created_at", { ascending: false })
           .limit(100),
+        supabase.from("rooms").select("*").eq("id", roomId).maybeSingle(),
       ]);
       if (pollResult.error) throw pollResult.error;
       if (eventResult.error) throw eventResult.error;
+      if (!roomSettingsResult.error && roomSettingsResult.data) {
+        const latestRoom = roomSettingsResult.data as Record<string, any>;
+        const previousRoom = roomRef.current;
+        const settingKeys = [
+          "room_origin",
+          "join_approval_required",
+          "admins_only_messaging",
+          "allow_links",
+          "allow_voice_calls",
+          "allow_video_calls",
+          "allow_polls",
+          "allow_events",
+          "allow_photos",
+          "allow_videos",
+          "allow_documents",
+          "allow_locations",
+          "allow_voice_messages",
+          "messages_per_minute",
+          "spam_warnings_before_removal",
+          "spam_window_minutes",
+        ];
+        const settingsChanged =
+          !previousRoom ||
+          settingKeys.some((key) => previousRoom[key] !== latestRoom[key]);
+        roomRef.current = latestRoom;
+        if (settingsChanged) setRoom(latestRoom);
+      } else if (roomSettingsResult.error) {
+        console.warn(
+          "[1Go Room Chat] Could not refresh room settings:",
+          roomSettingsResult.error.message,
+        );
+      }
 
       const rawPolls: Record<string, any>[] = pollResult.data || [];
       const rawEvents: Record<string, any>[] = eventResult.data || [];
@@ -1896,6 +2155,16 @@ export default function RoomChatScreen() {
       .on(
         "postgres_changes",
         {
+          event: "UPDATE",
+          schema: "public",
+          table: "rooms",
+          filter: `id=eq.${roomId}`,
+        },
+        requestRefresh,
+      )
+      .on(
+        "postgres_changes",
+        {
           event: "*",
           schema: "public",
           table: "room_polls",
@@ -1972,6 +2241,10 @@ export default function RoomChatScreen() {
 
   const voteInChat = useCallback(
     async (poll: RoomPollData, option: Record<string, any>) => {
+      if (roomRef.current?.allow_polls !== true) {
+        Alert.alert("Voting unavailable", "Polls are disabled in this room.");
+        return;
+      }
       if (!userIdRef.current) {
         Alert.alert("Sign in required", "Sign in to vote in this poll.");
         return;
@@ -1995,7 +2268,7 @@ export default function RoomChatScreen() {
 
   const closePollInChat = useCallback(
     (poll: RoomPollData) => {
-      if (!isRoomAdmin) return;
+      if (!isRoomAdmin || roomRef.current?.allow_polls !== true) return;
       Alert.alert("Close poll?", "Members will no longer be able to vote.", [
         { text: "Cancel", style: "cancel" },
         {
@@ -2026,6 +2299,13 @@ export default function RoomChatScreen() {
 
   const respondToEventInChat = useCallback(
     async (event: RoomEventData, response: "going" | "maybe" | "not_going") => {
+      if (roomRef.current?.allow_events !== true) {
+        Alert.alert(
+          "RSVP unavailable",
+          "Room events are disabled in this room.",
+        );
+        return;
+      }
       if (!userIdRef.current) {
         Alert.alert("Sign in required", "Sign in to respond to this event.");
         return;
@@ -2340,7 +2620,8 @@ export default function RoomChatScreen() {
           : null;
 
       const directUrl =
-        ["image", "video", "audio"].includes(String(row.message_type || "")) &&
+        (["image", "video", "audio"].includes(String(row.message_type || "")) ||
+          row.attachment_kind === "document") &&
         mediaPath &&
         /^https?:\/\//i.test(mediaPath)
           ? mediaPath
@@ -2366,6 +2647,15 @@ export default function RoomChatScreen() {
           : String(row.message_type || "text"),
 
         messageBody: decodedBody.body,
+        attachmentKind:
+          row.attachment_kind === "document" ||
+          row.attachment_kind === "location"
+            ? row.attachment_kind
+            : null,
+        attachmentMetadata:
+          row.attachment_metadata && typeof row.attachment_metadata === "object"
+            ? (row.attachment_metadata as Record<string, any>)
+            : null,
         isPinned: Boolean(row.is_pinned),
         adminDeletedAt,
 
@@ -2423,7 +2713,8 @@ export default function RoomChatScreen() {
         (message) =>
           (message.messageType === "image" ||
             message.messageType === "video" ||
-            message.messageType === "audio") &&
+            message.messageType === "audio" ||
+            message.attachmentKind === "document") &&
           message.mediaPath &&
           !message.mediaUrl,
       );
@@ -2477,7 +2768,8 @@ export default function RoomChatScreen() {
         setRoomDescription(cachedRoom.roomDescription);
         setRoomImage(cachedRoom.imageUrl);
         setParticipantCount(cachedRoom.participantCount);
-        setIsMember(cachedRoom.isMember);
+        // Do not trust a cached membership flag for access-sensitive controls.
+        // The current account's membership is revalidated from Supabase below.
         setMessages(cachedRoom.messages);
         setLoading(false);
       }
@@ -2500,14 +2792,11 @@ export default function RoomChatScreen() {
           .or("status.is.null,status.in.(active,muted)")
           .maybeSingle(),
 
-        supabase
-          .from("room_members")
-          .select("user_id", {
-            count: "exact",
-            head: true,
-          })
-          .eq("room_id", roomId)
-          .or("status.is.null,status.in.(active,muted)"),
+        // Participant totals remain visible on public room previews, while
+        // the room_members table itself is now restricted to room members.
+        (supabase as any).rpc("get_room_participant_count", {
+          p_room_id: roomId,
+        }),
 
         supabase
           .from("room_members")
@@ -2584,16 +2873,27 @@ export default function RoomChatScreen() {
         });
       }
 
-      setIsMember(Boolean(membershipResult.data));
+      const isRoomCreator = String(roomData.creator_id || "") === currentUserId;
+      setIsMember(Boolean(membershipResult.data) || isRoomCreator);
       setIsRoomAdmin(
-        String(roomData.creator_id || "") === currentUserId ||
+        isRoomCreator ||
           ["admin", "moderator", "owner"].includes(
             String((membershipResult.data as any)?.role || ""),
           ),
       );
 
-      if (typeof participantResult.count === "number") {
-        setParticipantCount(participantResult.count);
+      let publicParticipantTotal = Number.NaN;
+      if (participantResult.error) {
+        console.warn(
+          "[1Go Room Chat] Unable to load the public participant total:",
+          participantResult.error.message,
+        );
+      } else {
+        publicParticipantTotal = Number(participantResult.data ?? Number.NaN);
+      }
+      if (Number.isFinite(publicParticipantTotal)) {
+        publicParticipantTotal = Math.max(0, publicParticipantTotal);
+        setParticipantCount(publicParticipantTotal);
       }
 
       const recentRows = (messagesResult.data || []) as Record<string, any>[];
@@ -2732,10 +3032,9 @@ export default function RoomChatScreen() {
         room: roomData,
         roomName: getRoomName(roomData),
         roomDescription: getRoomDescription(roomData),
-        participantCount:
-          typeof participantResult.count === "number"
-            ? participantResult.count
-            : 0,
+        participantCount: Number.isFinite(publicParticipantTotal)
+          ? publicParticipantTotal
+          : 0,
         isMember: Boolean(membershipResult.data),
         imageUrl: directRoomImage,
         messages: visibleBasicMessages,
@@ -2861,6 +3160,20 @@ export default function RoomChatScreen() {
 
     const channel = supabase
       .channel(`room-chat-${roomId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "rooms",
+          filter: `id=eq.${roomId}`,
+        },
+        (payload) => {
+          const updatedRoom = payload.new as Record<string, any>;
+          roomRef.current = updatedRoom;
+          setRoom(updatedRoom);
+        },
+      )
       .on(
         "postgres_changes",
         {
@@ -3075,6 +3388,13 @@ export default function RoomChatScreen() {
           if (!callType) {
             return;
           }
+          const currentRoom = roomRef.current;
+          const callAllowed =
+            callType === "video"
+              ? currentRoom?.room_origin !== "general" &&
+                currentRoom?.allow_video_calls === true
+              : currentRoom?.allow_voice_calls === true;
+          if (!callAllowed) return;
 
           await loadProfiles([requesterId]);
           const profile = profileCacheRef.current[requesterId];
@@ -3294,6 +3614,25 @@ export default function RoomChatScreen() {
     };
   }, [getCurrentUser, loadRoom, loadRoomActivities, startRealtime]);
 
+  useFocusEffect(
+    useCallback(() => {
+      if (!firstChatFocusRef.current) {
+        firstChatFocusRef.current = true;
+        return;
+      }
+      const currentUserId = userIdRef.current;
+      if (!currentUserId) return;
+      void loadRoom(currentUserId)
+        .then(() => loadRoomActivities())
+        .catch((error: any) => {
+          console.warn(
+            "[1Go Room Chat] Could not refresh room settings on return:",
+            error?.message || error,
+          );
+        });
+    }, [loadRoom, loadRoomActivities]),
+  );
+
   useEffect(() => {
     initialScrollDoneRef.current = false;
     isNearBottomRef.current = true;
@@ -3428,13 +3767,16 @@ export default function RoomChatScreen() {
   }, [roomId, router]);
 
   const openParticipants = useCallback(() => {
+    // Membership is required to open the participant directory. The destination
+    // screen and Supabase RLS enforce the same rule as a second layer.
+    if (!roomId || isMember !== true) return;
     router.push({
       pathname: "/(app)/room-participants/[id]",
       params: {
         id: roomId,
       },
     } as any);
-  }, [roomId, router]);
+  }, [isMember, roomId, router]);
 
   /* ------------------------------------------------------------------------ */
   /* Participant profile navigation                                           */
@@ -3902,6 +4244,20 @@ export default function RoomChatScreen() {
   }, [router, selectedMessage]);
 
   const startAudioRecording = useCallback(async () => {
+    if (roomRef.current?.allow_voice_messages === false) {
+      Alert.alert(
+        "Voice messages disabled",
+        "The room admin has disabled voice messages.",
+      );
+      return;
+    }
+    if (!canSendRoomMessages) {
+      Alert.alert(
+        "Messaging restricted",
+        "Only room admins can send messages in this room.",
+      );
+      return;
+    }
     try {
       const permission = await AudioModule.requestRecordingPermissionsAsync();
 
@@ -3930,7 +4286,7 @@ export default function RoomChatScreen() {
         error?.message || "Audio recording could not be started.",
       );
     }
-  }, [audioRecorder]);
+  }, [audioRecorder, canSendRoomMessages]);
 
   const stopAudioRecording = useCallback(async () => {
     const optimisticId = `local-audio-${Date.now()}-${Math.random()
@@ -3958,7 +4314,14 @@ export default function RoomChatScreen() {
 
       const currentUserId = userIdRef.current;
 
-      if (!currentUserId || !roomId || !isMember) {
+      if (!currentUserId || !roomId || !canSendRoomMessages) {
+        return;
+      }
+      if (roomRef.current?.allow_voice_messages === false) {
+        Alert.alert(
+          "Voice messages disabled",
+          "The room admin disabled voice messages before this recording was sent.",
+        );
         return;
       }
 
@@ -4130,7 +4493,14 @@ export default function RoomChatScreen() {
           "Something went wrong while sending the audio message.",
       );
     }
-  }, [audioRecorder, isMember, mapRow, recordingSeconds, replyingTo, roomId]);
+  }, [
+    audioRecorder,
+    canSendRoomMessages,
+    mapRow,
+    recordingSeconds,
+    replyingTo,
+    roomId,
+  ]);
 
   const selectMention = useCallback(
     (member: MentionMember) => {
@@ -4151,6 +4521,22 @@ export default function RoomChatScreen() {
       const currentUserId = userIdRef.current;
 
       if (!currentUserId || !roomId || !isMember) {
+        return;
+      }
+      const currentRoom = roomRef.current || room;
+      const allowed =
+        type === "video"
+          ? currentRoom?.room_origin !== "general" &&
+            currentRoom?.allow_video_calls === true
+          : currentRoom?.allow_voice_calls === true;
+      if (!allowed) {
+        Alert.alert(
+          "Call unavailable",
+          type === "video"
+            ? "Video calls are disabled in this room."
+            : "Voice calls are disabled in this room.",
+        );
+        setCallRequestVisible(false);
         return;
       }
 
@@ -4174,7 +4560,7 @@ export default function RoomChatScreen() {
         type === "voice" ? "Voice" : type === "video" ? "Video" : "Phone";
       Alert.alert("Call requested", `${label} call request sent to the room.`);
     },
-    [isMember, roomId],
+    [isMember, room, roomId],
   );
 
   const respondToCallRequest = useCallback(
@@ -4186,6 +4572,20 @@ export default function RoomChatScreen() {
       const currentUserId = userIdRef.current;
 
       if (!currentUserId) {
+        return;
+      }
+      const currentRoom = roomRef.current || room;
+      const callAllowed =
+        incomingCallRequest.callType === "video"
+          ? currentRoom?.room_origin !== "general" &&
+            currentRoom?.allow_video_calls === true
+          : currentRoom?.allow_voice_calls === true;
+      if (status === "accepted" && !callAllowed) {
+        setIncomingCallRequest(null);
+        Alert.alert(
+          "Call unavailable",
+          "This room's call setting has been turned off.",
+        );
         return;
       }
 
@@ -4216,7 +4616,7 @@ export default function RoomChatScreen() {
         );
       }
     },
-    [incomingCallRequest, roomId],
+    [incomingCallRequest, room, roomId],
   );
 
   const exportChat = useCallback(async () => {
@@ -4283,7 +4683,20 @@ export default function RoomChatScreen() {
 
       const currentUserId = userIdRef.current;
 
-      if (!text || !currentUserId || !roomId || !isMember) {
+      if (!text || !currentUserId || !roomId || !canSendRoomMessages) {
+        if (text && room?.admins_only_messaging && !isRoomAdmin) {
+          Alert.alert(
+            "Messaging restricted",
+            "Only room admins can send messages in this room.",
+          );
+        }
+        return;
+      }
+      if (!roomLinksAllowed && containsRoomLink(text)) {
+        Alert.alert(
+          "Links are disabled",
+          "This room does not allow links in messages.",
+        );
         return;
       }
 
@@ -4481,9 +4894,12 @@ export default function RoomChatScreen() {
       }
     },
     [
+      canSendRoomMessages,
       editingMessageId,
-      isMember,
+      isRoomAdmin,
       mapRow,
+      room,
+      roomLinksAllowed,
       messageText,
       mentionMembers,
       messages,
@@ -4498,6 +4914,13 @@ export default function RoomChatScreen() {
   /* ------------------------------------------------------------------------ */
 
   const openCamera = useCallback(async () => {
+    if (roomRef.current?.allow_photos === false) {
+      Alert.alert(
+        "Photos disabled",
+        "The room admin has disabled photo sharing.",
+      );
+      return;
+    }
     try {
       const permission = await requestCameraPermission();
 
@@ -4522,6 +4945,13 @@ export default function RoomChatScreen() {
   }, [requestCameraPermission]);
 
   const openVideoCamera = useCallback(async () => {
+    if (roomRef.current?.allow_videos === false) {
+      Alert.alert(
+        "Videos disabled",
+        "The room admin has disabled video sharing.",
+      );
+      return;
+    }
     try {
       const cameraPermission = await requestCameraPermission();
       const microphonePermission = await requestMicrophonePermission();
@@ -4565,6 +4995,14 @@ export default function RoomChatScreen() {
   }, [videoRecording]);
 
   const capturePhotoFromCamera = useCallback(async () => {
+    if (roomRef.current?.allow_photos === false) {
+      Alert.alert(
+        "Photos disabled",
+        "The room admin has disabled photo sharing.",
+      );
+      closeCameraCapture();
+      return;
+    }
     try {
       if (!cameraRef.current || !cameraReady) {
         return;
@@ -4592,13 +5030,20 @@ export default function RoomChatScreen() {
         error?.message || "Unable to capture the photo.",
       );
     }
-  }, [cameraReady]);
+  }, [cameraReady, closeCameraCapture]);
 
   const sendVideo = useCallback(
     async (uri: string, durationSeconds: number) => {
       const currentUserId = userIdRef.current;
 
-      if (!currentUserId || !roomId || !isMember) {
+      if (!currentUserId || !roomId || !canSendRoomMessages) {
+        return;
+      }
+      if (roomRef.current?.allow_videos === false) {
+        Alert.alert(
+          "Videos disabled",
+          "The room admin has disabled video sharing.",
+        );
         return;
       }
 
@@ -4729,10 +5174,23 @@ export default function RoomChatScreen() {
         setVideoSending(false);
       }
     },
-    [createMediaUrl, isMember, mapRow, roomId],
+    [canSendRoomMessages, createMediaUrl, mapRow, roomId],
   );
 
   const toggleVideoRecording = useCallback(async () => {
+    if (roomRef.current?.allow_videos === false) {
+      if (videoRecording) {
+        discardVideoRef.current = true;
+        cameraRef.current?.stopRecording?.();
+        setVideoRecording(false);
+      }
+      Alert.alert(
+        "Videos disabled",
+        "The room admin has disabled video sharing.",
+      );
+      closeCameraCapture();
+      return;
+    }
     if (!cameraRef.current || !cameraReady || videoSending) {
       return;
     }
@@ -4774,7 +5232,13 @@ export default function RoomChatScreen() {
         error?.message || "Unable to record video.",
       );
     }
-  }, [cameraReady, sendVideo, videoRecording, videoSending]);
+  }, [
+    cameraReady,
+    closeCameraCapture,
+    sendVideo,
+    videoRecording,
+    videoSending,
+  ]);
 
   /* ------------------------------------------------------------------------ */
   /* Send photo                                                                */
@@ -4783,13 +5247,29 @@ export default function RoomChatScreen() {
   const sendPhoto = useCallback(async () => {
     const currentUserId = userIdRef.current;
 
-    if (!cameraPhoto || !currentUserId || !roomId || !isMember) {
+    if (!cameraPhoto || !currentUserId || !roomId || !canSendRoomMessages) {
+      return;
+    }
+    if (roomRef.current?.allow_photos === false) {
+      Alert.alert(
+        "Photos disabled",
+        "The room admin has disabled photo sharing.",
+      );
+      setCameraPhoto(null);
+      setShowCameraPreview(false);
       return;
     }
 
     const photo = cameraPhoto;
 
     const caption = cameraCaption.trim() || null;
+    if (caption && !roomLinksAllowed && containsRoomLink(caption)) {
+      Alert.alert(
+        "Links are disabled",
+        "This room does not allow links in messages.",
+      );
+      return;
+    }
 
     const optimisticId = `local-image-${Date.now()}-${Math.random()
       .toString(36)
@@ -5009,7 +5489,356 @@ export default function RoomChatScreen() {
     } finally {
       setUploadingImage(false);
     }
-  }, [cameraCaption, cameraPhoto, createMediaUrl, isMember, mapRow, roomId]);
+  }, [
+    cameraCaption,
+    cameraPhoto,
+    createMediaUrl,
+    canSendRoomMessages,
+    mapRow,
+    roomId,
+    roomLinksAllowed,
+  ]);
+
+  /* ------------------------------------------------------------------------ */
+  /* Room chat attachments                                                     */
+  /* ------------------------------------------------------------------------ */
+
+  const pickRoomGalleryMedia = useCallback(async () => {
+    setShowAttachmentSheet(false);
+    const allowPhotos = roomRef.current?.allow_photos !== false;
+    const allowVideos = roomRef.current?.allow_videos !== false;
+    if (!allowPhotos && !allowVideos) return;
+    try {
+      const permission =
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert(
+          "Photos permission",
+          "Allow 1Go to access your library to attach media.",
+        );
+        return;
+      }
+      const mediaTypes =
+        allowPhotos && allowVideos
+          ? ["images", "videos"]
+          : allowPhotos
+            ? ["images"]
+            : ["videos"];
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: mediaTypes as any,
+        quality: 0.92,
+        allowsEditing: false,
+        selectionLimit: 1,
+      });
+      if (result.canceled || !result.assets?.[0]) return;
+      const asset = result.assets[0];
+      const isVideo =
+        asset.type === "video" ||
+        String(asset.mimeType || "").startsWith("video/");
+      if (isVideo) {
+        if (roomRef.current?.allow_videos === false) {
+          Alert.alert(
+            "Videos disabled",
+            "The room admin has disabled video sharing.",
+          );
+          return;
+        }
+        await sendVideo(
+          asset.uri,
+          Math.max(1, Math.round(Number(asset.duration || 1000) / 1000)),
+        );
+        return;
+      }
+      if (roomRef.current?.allow_photos === false) {
+        Alert.alert(
+          "Photos disabled",
+          "The room admin has disabled photo sharing.",
+        );
+        return;
+      }
+      setCameraPhoto({
+        uri: asset.uri,
+        width: Number(asset.width || 1080),
+        height: Number(asset.height || 1080),
+        mimeType: asset.mimeType || "image/jpeg",
+      });
+      setCameraCaption("");
+      setShowCameraPreview(true);
+    } catch (error: any) {
+      Alert.alert(
+        "Media unavailable",
+        error?.message || "Unable to choose media.",
+      );
+    }
+  }, [sendVideo]);
+
+  const sendRoomDocument = useCallback(async () => {
+    setShowAttachmentSheet(false);
+    if (roomRef.current?.allow_documents === false) {
+      Alert.alert(
+        "Documents disabled",
+        "The room admin has disabled document sharing.",
+      );
+      return;
+    }
+    const currentUserId = userIdRef.current;
+    if (!currentUserId || !roomId || !canSendRoomMessages) return;
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (result.canceled || !result.assets?.[0]) return;
+      const picked = result.assets[0];
+      if (roomRef.current?.allow_documents === false) {
+        Alert.alert(
+          "Documents disabled",
+          "The room admin has disabled document sharing.",
+        );
+        return;
+      }
+      if (!canSendRoomMessages) return;
+      setAttachmentSending(true);
+      const localFile = new File(picked.uri);
+      const size = Number(picked.size ?? localFile.size ?? 0);
+      const arrayBuffer = await localFile.arrayBuffer();
+      if (!arrayBuffer.byteLength)
+        throw new Error("The selected file is empty or could not be read.");
+      const originalName = picked.name || `document-${Date.now()}`;
+      const mimeType = getRoomAttachmentMimeType(originalName, picked.mimeType);
+      const safeName = safeRoomAttachmentName(originalName, mimeType);
+      const storagePath = `${roomId}/${currentUserId}/files/${Date.now()}-${safeName}`;
+      const { error: uploadError } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .upload(storagePath, arrayBuffer, {
+          contentType: mimeType,
+          cacheControl: "3600",
+          upsert: false,
+        });
+      if (uploadError) throw uploadError;
+      const { data, error } = await (supabase as any)
+        .from("room_messages")
+        .insert({
+          room_id: roomId,
+          sender_id: currentUserId,
+          message_type: "text",
+          message_body: originalName,
+          media_url: storagePath,
+          attachment_kind: "document",
+          attachment_metadata: { name: originalName, mimeType, size },
+        })
+        .select("*")
+        .single();
+      if (error || !data) {
+        await supabase.storage.from(STORAGE_BUCKET).remove([storagePath]);
+        throw error || new Error("The document message was not saved.");
+      }
+      const mapped = mapRow(data as Record<string, any>, currentUserId);
+      setMessages((current) =>
+        current.some((item) => item.id === mapped.id)
+          ? current
+          : [...current, mapped],
+      );
+      const signedUrl = await createMediaUrl(storagePath, false);
+      if (signedUrl && mountedRef.current) {
+        setMessages((current) =>
+          current.map((item) =>
+            item.id === mapped.id ? { ...item, mediaUrl: signedUrl } : item,
+          ),
+        );
+      }
+      requestAnimationFrame(() =>
+        listRef.current?.scrollToEnd({ animated: true }),
+      );
+      setReplyingTo(null);
+    } catch (error: any) {
+      Alert.alert("Document not sent", error?.message || "Please try again.");
+    } finally {
+      setAttachmentSending(false);
+    }
+  }, [canSendRoomMessages, createMediaUrl, mapRow, roomId]);
+
+  const sendRoomLocation = useCallback(async () => {
+    setShowAttachmentSheet(false);
+    if (roomRef.current?.allow_locations === false) {
+      Alert.alert(
+        "Location sharing disabled",
+        "The room admin has disabled location sharing.",
+      );
+      return;
+    }
+    const currentUserId = userIdRef.current;
+    if (!currentUserId || !roomId || !canSendRoomMessages) return;
+    setAttachmentSending(true);
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
+      if (permission.status !== "granted") {
+        Alert.alert(
+          "Location permission",
+          "Allow location access to share your current location.",
+        );
+        return;
+      }
+      const position = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.Balanced,
+      });
+      const { latitude, longitude } = position.coords;
+      if (roomRef.current?.allow_locations === false) {
+        Alert.alert(
+          "Location sharing disabled",
+          "The room admin has disabled location sharing.",
+        );
+        return;
+      }
+      if (!canSendRoomMessages) return;
+      const url = createRoomMapsUrl(latitude, longitude);
+      if (!url) throw new Error("The current location could not be prepared.");
+      const { data, error } = await (supabase as any)
+        .from("room_messages")
+        .insert({
+          room_id: roomId,
+          sender_id: currentUserId,
+          message_type: "text",
+          message_body: "Shared location",
+          attachment_kind: "location",
+          attachment_metadata: {
+            latitude,
+            longitude,
+            url,
+            label: "Current location",
+          },
+        })
+        .select("*")
+        .single();
+      if (error || !data)
+        throw error || new Error("The location message was not saved.");
+      const mapped = mapRow(data as Record<string, any>, currentUserId);
+      setMessages((current) =>
+        current.some((item) => item.id === mapped.id)
+          ? current
+          : [...current, mapped],
+      );
+      requestAnimationFrame(() =>
+        listRef.current?.scrollToEnd({ animated: true }),
+      );
+      setReplyingTo(null);
+    } catch (error: any) {
+      Alert.alert("Location not sent", error?.message || "Please try again.");
+    } finally {
+      setAttachmentSending(false);
+    }
+  }, [canSendRoomMessages, mapRow, roomId]);
+
+  const openRoomAttachmentLocation = useCallback(async (item: ChatMessage) => {
+    const metadata = item.attachmentMetadata || {};
+    const url =
+      createRoomMapsUrl(metadata.latitude, metadata.longitude) ||
+      (typeof metadata.url === "string" ? metadata.url : "");
+    if (!url) {
+      Alert.alert(
+        "Location unavailable",
+        "This shared location does not contain valid coordinates.",
+      );
+      return;
+    }
+    try {
+      const latitude = Number(metadata.latitude);
+      const longitude = Number(metadata.longitude);
+      if (
+        Platform.OS === "android" &&
+        Number.isFinite(latitude) &&
+        Number.isFinite(longitude)
+      ) {
+        try {
+          await Linking.openURL(
+            `geo:${latitude},${longitude}?q=${latitude},${longitude}(Shared%20location)`,
+          );
+          return;
+        } catch {
+          // Continue to the browser URL when no Android map app handles geo:.
+        }
+      }
+      await Linking.openURL(url);
+    } catch (error: any) {
+      Alert.alert(
+        "Could not open location",
+        error?.message || "Install a maps app or browser and try again.",
+      );
+    }
+  }, []);
+
+  const openRoomAttachmentDocument = useCallback(
+    async (item: ChatMessage) => {
+      const name = String(
+        item.attachmentMetadata?.name || item.messageBody || "shared-file",
+      );
+      const mimeType = getRoomAttachmentMimeType(
+        name,
+        item.attachmentMetadata?.mimeType,
+      );
+      try {
+        const signedUrl = await createMediaUrl(
+          item.mediaPath || item.mediaUrl,
+          false,
+        );
+        if (!signedUrl)
+          throw new Error(
+            "The file link could not be prepared. Please try again.",
+          );
+        const baseDirectory =
+          FileSystem.cacheDirectory || FileSystem.documentDirectory;
+        if (!baseDirectory)
+          throw new Error(
+            "This device does not provide a writable file location.",
+          );
+        const safeName = safeRoomAttachmentName(name, mimeType);
+        const destination = `${baseDirectory}${baseDirectory.endsWith("/") ? "" : "/"}${Date.now()}-${safeName}`;
+        const downloaded = await FileSystem.downloadAsync(
+          signedUrl,
+          destination,
+        );
+        if (!downloaded?.uri)
+          throw new Error("The attachment could not be downloaded.");
+        if (Platform.OS === "android") {
+          try {
+            const contentUri = await FileSystem.getContentUriAsync(
+              downloaded.uri,
+            );
+            await IntentLauncher.startActivityAsync(
+              "android.intent.action.VIEW",
+              {
+                data: contentUri,
+                flags: 1,
+                type: mimeType,
+              },
+            );
+            return;
+          } catch (intentError) {
+            console.warn(
+              "No direct document viewer opened; falling back to share sheet:",
+              intentError,
+            );
+          }
+        }
+        if (await Sharing.isAvailableAsync()) {
+          await Sharing.shareAsync(downloaded.uri, {
+            mimeType,
+            dialogTitle: `Open or share ${safeName}`,
+          });
+          return;
+        }
+        throw new Error(
+          "No compatible app could open this file. Install a viewer and try again.",
+        );
+      } catch (error: any) {
+        Alert.alert(
+          "Unable to open attachment",
+          error?.message || "Check your connection and try again.",
+        );
+      }
+    },
+    [createMediaUrl],
+  );
 
   /* ------------------------------------------------------------------------ */
   /* Image dimensions                                                         */
@@ -5170,6 +5999,8 @@ export default function RoomChatScreen() {
           onAvatarPress={handleParticipantAvatarPress}
           onImagePress={openImage}
           onImageSize={handleImageSize}
+          onDocumentPress={openRoomAttachmentDocument}
+          onLocationPress={openRoomAttachmentLocation}
           onLongPress={handleMessageLongPress}
           onSwipeReply={startMessageReplyFromGesture}
           reactions={messageReactions[item.id] || []}
@@ -5190,6 +6021,8 @@ export default function RoomChatScreen() {
     [
       colors,
       handleImageSize,
+      openRoomAttachmentDocument,
+      openRoomAttachmentLocation,
       handleParticipantAvatarPress,
       handleMessageLongPress,
       messageReactions,
@@ -5414,13 +6247,21 @@ export default function RoomChatScreen() {
         </View>
       </TouchableOpacity>
 
-      <TouchableOpacity
-        activeOpacity={0.75}
-        onPress={openParticipants}
-        style={styles.headerButton}
-      >
-        <Ionicons name="people-outline" size={22} color={colors.textPrimary} />
-      </TouchableOpacity>
+      {isMember === true ? (
+        <TouchableOpacity
+          activeOpacity={0.75}
+          accessibilityRole="button"
+          accessibilityLabel="View room participants"
+          onPress={openParticipants}
+          style={styles.headerButton}
+        >
+          <Ionicons
+            name="people-outline"
+            size={22}
+            color={colors.textPrimary}
+          />
+        </TouchableOpacity>
+      ) : null}
 
       <TouchableOpacity
         activeOpacity={0.75}
@@ -5694,17 +6535,32 @@ export default function RoomChatScreen() {
           },
         ]}
       >
-        <TouchableOpacity
-          activeOpacity={0.75}
-          onPress={() => setShowEmojiPicker(true)}
-          style={styles.composerIconButton}
-        >
-          <Ionicons
-            name="happy-outline"
-            size={24}
-            color={colors.textSecondary}
-          />
-        </TouchableOpacity>
+        {room?.allow_photos !== false ||
+        room?.allow_videos !== false ||
+        room?.allow_documents !== false ||
+        room?.allow_locations !== false ||
+        (isRoomAdmin && room?.allow_events === true) ? (
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => setShowAttachmentSheet(true)}
+            disabled={attachmentSending || uploadingImage || videoSending}
+            style={styles.composerIconButton}
+            accessibilityRole="button"
+            accessibilityLabel="Add an attachment"
+          >
+            <Ionicons
+              name="add-circle-outline"
+              size={27}
+              color={
+                attachmentSending || uploadingImage || videoSending
+                  ? colors.textSecondary
+                  : colors.primary
+              }
+            />
+          </TouchableOpacity>
+        ) : (
+          <View style={styles.composerIconButton} />
+        )}
 
         <View
           style={[
@@ -5737,14 +6593,13 @@ export default function RoomChatScreen() {
 
           <TouchableOpacity
             activeOpacity={0.75}
-            onPress={openCamera}
-            onLongPress={openVideoCamera}
-            delayLongPress={420}
-            disabled={uploadingImage || videoSending}
+            onPress={() => setShowEmojiPicker(true)}
             style={styles.cameraInsideInput}
+            accessibilityRole="button"
+            accessibilityLabel="Open emoji picker"
           >
             <Ionicons
-              name="camera-outline"
+              name="happy-outline"
               size={22}
               color={colors.textSecondary}
             />
@@ -5754,13 +6609,13 @@ export default function RoomChatScreen() {
         {messageText.trim() ? (
           <TouchableOpacity
             activeOpacity={0.8}
-            disabled={sending || !isMember}
+            disabled={sending || !canSendRoomMessages}
             onPress={() => sendText()}
             style={[
               styles.sendButton,
               {
                 backgroundColor:
-                  !sending && isMember
+                  !sending && canSendRoomMessages
                     ? colors.primary
                     : colors.disabledBackground,
               },
@@ -5769,38 +6624,42 @@ export default function RoomChatScreen() {
             <Ionicons
               name="send"
               size={17}
-              color={!sending && isMember ? "#FFFFFF" : colors.textSecondary}
+              color={
+                !sending && canSendRoomMessages
+                  ? "#FFFFFF"
+                  : colors.textSecondary
+              }
             />
           </TouchableOpacity>
-        ) : (
+        ) : room?.allow_voice_messages !== false ? (
           <TouchableOpacity
             activeOpacity={0.8}
-            disabled={!isMember}
+            disabled={!canSendRoomMessages || attachmentSending}
             onPress={() => {
-              if (recording) {
-                void stopAudioRecording();
-              } else {
-                void startAudioRecording();
-              }
+              if (recording) void stopAudioRecording();
+              else void startAudioRecording();
             }}
             style={[
               styles.sendButton,
               {
                 backgroundColor: recording ? colors.warning : colors.primary,
+                opacity: canSendRoomMessages ? 1 : 0.5,
               },
             ]}
           >
             {recording ? (
               <View style={styles.recordingButtonContent}>
                 <Ionicons name="stop" size={14} color="#FFFFFF" />
-                <Text style={styles.recordingTimerText}>
-                  {`0:${String(recordingSeconds).padStart(2, "0")}`}
-                </Text>
+                <Text
+                  style={styles.recordingTimerText}
+                >{`0:${String(recordingSeconds).padStart(2, "0")}`}</Text>
               </View>
             ) : (
               <Ionicons name="mic" size={19} color="#FFFFFF" />
             )}
           </TouchableOpacity>
+        ) : (
+          <View style={styles.sendButton} />
         )}
       </View>
     </View>
@@ -6283,7 +7142,29 @@ export default function RoomChatScreen() {
             </View>
           ) : null}
 
-          {composer}
+          {canSendRoomMessages ? (
+            composer
+          ) : room?.admins_only_messaging && !isRoomAdmin ? (
+            <View
+              style={{
+                paddingHorizontal: 18,
+                paddingVertical: 14,
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: colors.border,
+                backgroundColor: colors.surface,
+              }}
+            >
+              <Text
+                style={{
+                  color: colors.textSecondary,
+                  fontSize: 13,
+                  textAlign: "center",
+                }}
+              >
+                Only room admins can send messages right now.
+              </Text>
+            </View>
+          ) : null}
         </KeyboardAvoidingView>
       )}
 
@@ -6708,17 +7589,6 @@ export default function RoomChatScreen() {
             />
 
             <MenuOption
-              icon="people-outline"
-              label="View participants"
-              colors={colors}
-              onPress={() => {
-                setShowMenu(false);
-
-                openParticipants();
-              }}
-            />
-
-            <MenuOption
               icon="play-circle-outline"
               label="Play Chat"
               colors={colors}
@@ -6735,31 +7605,35 @@ export default function RoomChatScreen() {
               }}
             />
 
-            <MenuOption
-              icon="bar-chart-outline"
-              label="Polls and voting"
-              colors={colors}
-              onPress={() => {
-                setShowMenu(false);
-                router.push({
-                  pathname: "/(app)/room-polls/[id]",
-                  params: { id: roomId },
-                } as any);
-              }}
-            />
-            <MenuOption
-              icon="calendar-outline"
-              label="Room events"
-              colors={colors}
-              onPress={() => {
-                setShowMenu(false);
-                router.push({
-                  pathname: "/(app)/room-events/[id]",
-                  params: { id: roomId },
-                } as any);
-              }}
-            />
-            {room?.allow_voice_calls !== false ? (
+            {room?.allow_polls === true ? (
+              <MenuOption
+                icon="bar-chart-outline"
+                label="Polls and voting"
+                colors={colors}
+                onPress={() => {
+                  setShowMenu(false);
+                  router.push({
+                    pathname: "/(app)/room-polls/[id]",
+                    params: { id: roomId },
+                  } as any);
+                }}
+              />
+            ) : null}
+            {room?.allow_events === true ? (
+              <MenuOption
+                icon="calendar-outline"
+                label="Room events"
+                colors={colors}
+                onPress={() => {
+                  setShowMenu(false);
+                  router.push({
+                    pathname: "/(app)/room-events/[id]",
+                    params: { id: roomId },
+                  } as any);
+                }}
+              />
+            ) : null}
+            {room?.allow_voice_calls === true ? (
               <MenuOption
                 icon="call-outline"
                 label="Request a voice call"
@@ -7020,9 +7894,16 @@ export default function RoomChatScreen() {
 
             {(
               [
-                ["voice", "Voice call", "mic-outline"],
-                ["phone", "Phone call", "call-outline"],
-                ["video", "Video call", "videocam-outline"],
+                ...(room?.allow_voice_calls === true
+                  ? [
+                      ["voice", "Voice call", "mic-outline"] as const,
+                      ["phone", "Phone call", "call-outline"] as const,
+                    ]
+                  : []),
+                ...(room?.room_origin !== "general" &&
+                room?.allow_video_calls === true
+                  ? [["video", "Video call", "videocam-outline"] as const]
+                  : []),
               ] as const
             ).map(([type, label, icon]) => (
               <React.Fragment key={type}>
@@ -7161,6 +8042,187 @@ export default function RoomChatScreen() {
             )}
           />
         </SafeAreaView>
+      </Modal>
+
+      {/* ------------------------------------------------------------------ */}
+      {/* Room chat attachment sheet                                          */}
+      {/* ------------------------------------------------------------------ */}
+      <Modal
+        visible={showAttachmentSheet}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowAttachmentSheet(false)}
+      >
+        <Pressable
+          style={styles.attachmentBackdrop}
+          onPress={() => setShowAttachmentSheet(false)}
+        >
+          <Pressable
+            style={[
+              styles.attachmentSheet,
+              {
+                backgroundColor: colors.surface,
+                paddingBottom: Math.max(18, insets.bottom + 14),
+              },
+            ]}
+            onPress={(event) => event.stopPropagation()}
+          >
+            <View
+              style={[
+                styles.attachmentHandle,
+                { backgroundColor: colors.border },
+              ]}
+            />
+            <Text
+              style={[
+                styles.attachmentSheetTitle,
+                { color: colors.textPrimary },
+              ]}
+            >
+              Attach
+            </Text>
+            <View style={styles.attachGrid}>
+              {room?.allow_photos !== false || room?.allow_videos !== false ? (
+                <RoomAttachAction
+                  icon="images-outline"
+                  label={
+                    room?.allow_photos !== false && room?.allow_videos !== false
+                      ? "Photos & videos"
+                      : room?.allow_photos !== false
+                        ? "Photos"
+                        : "Videos"
+                  }
+                  color={colors.primary}
+                  onPress={() => void pickRoomGalleryMedia()}
+                />
+              ) : null}
+              {room?.allow_photos !== false ? (
+                <RoomAttachAction
+                  icon="camera-outline"
+                  label="Camera"
+                  color={colors.primary}
+                  onPress={() => {
+                    setShowAttachmentSheet(false);
+                    setShowCameraChoice(true);
+                  }}
+                />
+              ) : null}
+              {room?.allow_videos !== false ? (
+                <RoomAttachAction
+                  icon="videocam-outline"
+                  label="Video"
+                  color={colors.primary}
+                  onPress={() => void openVideoCamera()}
+                />
+              ) : null}
+              {room?.allow_documents !== false ? (
+                <RoomAttachAction
+                  icon="document-outline"
+                  label="Document"
+                  color={colors.primary}
+                  onPress={() => void sendRoomDocument()}
+                />
+              ) : null}
+              {room?.allow_locations !== false ? (
+                <RoomAttachAction
+                  icon="location-outline"
+                  label="Location"
+                  color={colors.primary}
+                  onPress={() => void sendRoomLocation()}
+                />
+              ) : null}
+              {isRoomAdmin && room?.allow_events === true ? (
+                <RoomAttachAction
+                  icon="calendar-outline"
+                  label="Event"
+                  color={colors.primary}
+                  onPress={() => {
+                    setShowAttachmentSheet(false);
+                    router.push({
+                      pathname: "/(app)/room-events/[id]",
+                      params: { id: roomId },
+                    } as any);
+                  }}
+                />
+              ) : null}
+            </View>
+            {attachmentSending || uploadingImage || videoSending ? (
+              <View style={styles.attachmentBusyRow}>
+                <ActivityIndicator size="small" color={colors.primary} />
+                <Text
+                  style={[
+                    styles.attachmentBusyText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Preparing attachment…
+                </Text>
+              </View>
+            ) : null}
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <Modal
+        visible={showCameraChoice}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowCameraChoice(false)}
+      >
+        <Pressable
+          style={styles.attachmentBackdrop}
+          onPress={() => setShowCameraChoice(false)}
+        >
+          <Pressable
+            style={[
+              styles.attachmentSheet,
+              {
+                backgroundColor: colors.surface,
+                paddingBottom: Math.max(18, insets.bottom + 14),
+              },
+            ]}
+            onPress={(event) => event.stopPropagation()}
+          >
+            <View
+              style={[
+                styles.attachmentHandle,
+                { backgroundColor: colors.border },
+              ]}
+            />
+            <Text
+              style={[
+                styles.attachmentSheetTitle,
+                { color: colors.textPrimary },
+              ]}
+            >
+              Camera
+            </Text>
+            <View style={styles.attachGrid}>
+              {room?.allow_photos !== false ? (
+                <RoomAttachAction
+                  icon="camera-outline"
+                  label="Take photo"
+                  color={colors.primary}
+                  onPress={() => {
+                    setShowCameraChoice(false);
+                    void openCamera();
+                  }}
+                />
+              ) : null}
+              {room?.allow_videos !== false ? (
+                <RoomAttachAction
+                  icon="videocam-outline"
+                  label="Record video"
+                  color={colors.primary}
+                  onPress={() => {
+                    setShowCameraChoice(false);
+                    void openVideoCamera();
+                  }}
+                />
+              ) : null}
+            </View>
+          </Pressable>
+        </Pressable>
       </Modal>
 
       {/* ------------------------------------------------------------------ */}
@@ -7479,6 +8541,32 @@ function MenuOption({
 /* -------------------------------------------------------------------------- */
 /* Styles                                                                     */
 /* -------------------------------------------------------------------------- */
+
+function RoomAttachAction({
+  icon,
+  label,
+  color,
+  onPress,
+}: {
+  icon: React.ComponentProps<typeof Ionicons>["name"];
+  label: string;
+  color: string;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      style={styles.attachAction}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+    >
+      <View style={[styles.attachCircle, { backgroundColor: `${color}18` }]}>
+        <Ionicons name={icon} size={23} color={color} />
+      </View>
+      <Text style={styles.attachLabel}>{label}</Text>
+    </Pressable>
+  );
+}
 
 const styles = StyleSheet.create({
   safeArea: {
@@ -7844,6 +8932,67 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "500",
   },
+
+  /* Room attachments */
+
+  attachmentBackdrop: {
+    flex: 1,
+    justifyContent: "flex-end",
+    backgroundColor: "rgba(0,0,0,0.48)",
+  },
+  attachmentSheet: {
+    width: "100%",
+    maxHeight: "78%",
+    paddingHorizontal: 18,
+    paddingTop: 8,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+  },
+  attachmentHandle: {
+    alignSelf: "center",
+    width: 38,
+    height: 4,
+    borderRadius: 2,
+    marginBottom: 14,
+  },
+  attachmentSheetTitle: { fontSize: 17, fontWeight: "800", marginBottom: 14 },
+  attachGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+  },
+  attachAction: { width: "31%", alignItems: "center", marginBottom: 18 },
+  attachCircle: {
+    width: 50,
+    height: 50,
+    borderRadius: 25,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  attachLabel: {
+    marginTop: 6,
+    fontSize: 11,
+    color: "#667085",
+    textAlign: "center",
+  },
+  attachmentBusyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    paddingVertical: 7,
+  },
+  attachmentBusyText: { fontSize: 12 },
+  roomAttachmentRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+    minWidth: 210,
+    maxWidth: 290,
+  },
+  roomAttachmentCopy: { flex: 1, minWidth: 0 },
+  roomAttachmentTitle: { fontSize: 13, fontWeight: "800" },
+  roomAttachmentSubtitle: { fontSize: 11, lineHeight: 15, marginTop: 2 },
 
   /* Composer */
 

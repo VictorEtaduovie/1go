@@ -13,13 +13,13 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
 import {
   RoomEventCard,
   type RoomEventData,
-} from "../../../components/rooms/RoomEngagementCards";
+} from "@/components/rooms/RoomEngagementCards";
 
 type Row = Record<string, any>;
 type EventView = RoomEventData;
@@ -41,6 +41,7 @@ export default function RoomEventsScreen() {
   const [roomName, setRoomName] = useState("Room events");
   const [allowEvents, setAllowEvents] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [canViewRoom, setCanViewRoom] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
   const [events, setEvents] = useState<EventView[]>([]);
   const [loading, setLoading] = useState(true);
@@ -82,14 +83,29 @@ export default function RoomEventsScreen() {
       if (roomError) throw roomError;
       if (memberError) throw memberError;
       setRoomName(String((room as any)?.name || "Room events"));
-      setAllowEvents((room as any)?.allow_events !== false);
+      const membershipStatus = (member as any)?.status;
+      const activeMember =
+        Boolean(member) &&
+        (membershipStatus == null ||
+          ["active", "muted"].includes(String(membershipStatus)));
+      const isCreator = Boolean(
+        currentUserId && String((room as any)?.creator_id) === currentUserId,
+      );
+      setCanViewRoom(activeMember || isCreator);
+      setAllowEvents((room as any)?.allow_events === true);
       setIsAdmin(
         Boolean(
-          currentUserId &&
-          (String((room as any)?.creator_id) === currentUserId ||
-            String((member as any)?.role) === "admin"),
+          isCreator ||
+          (activeMember &&
+            ["admin", "moderator", "owner"].includes(
+              String((member as any)?.role || ""),
+            )),
         ),
       );
+      if (!activeMember && !isCreator) {
+        setEvents([]);
+        return;
+      }
       const { data: eventRows, error: eventError } = await (supabase as any)
         .from("room_events")
         .select("*")
@@ -128,11 +144,50 @@ export default function RoomEventsScreen() {
       setLoading(false);
     }
   }, [roomId]);
+  useFocusEffect(
+    useCallback(() => {
+      void load();
+    }, [load]),
+  );
   useEffect(() => {
-    void load();
+    if (!roomId) return;
+    const channel = supabase
+      .channel(`room-event-settings-${roomId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "rooms",
+          filter: `id=eq.${roomId}`,
+        },
+        () => {
+          void load();
+        },
+      )
+      .subscribe();
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [load, roomId]);
+  useEffect(() => {
+    if (!allowEvents) setModalVisible(false);
+  }, [allowEvents]);
+  useEffect(() => {
+    const refreshInterval = setInterval(() => {
+      void load();
+    }, 15000);
+    return () => clearInterval(refreshInterval);
   }, [load]);
 
   const createEvent = useCallback(async () => {
+    if (!canViewRoom || !isAdmin || !allowEvents) {
+      Alert.alert(
+        "Events unavailable",
+        "You need room-admin access and room events must be enabled to schedule an event.",
+      );
+      return;
+    }
     const trimmedTitle = title.trim();
     const parsedStart = new Date(startsAt.replace(" ", "T"));
     if (!trimmedTitle) {
@@ -179,10 +234,27 @@ export default function RoomEventsScreen() {
     } finally {
       setSaving(false);
     }
-  }, [description, load, reminderMinutes, roomId, startsAt, title]);
+  }, [
+    allowEvents,
+    canViewRoom,
+    description,
+    isAdmin,
+    load,
+    reminderMinutes,
+    roomId,
+    startsAt,
+    title,
+  ]);
 
   const updateRsvp = useCallback(
     async (event: EventView, response: "going" | "maybe" | "not_going") => {
+      if (!canViewRoom || !allowEvents) {
+        Alert.alert(
+          "RSVP unavailable",
+          "Room events are disabled or you are no longer a participant.",
+        );
+        return;
+      }
       setSaving(true);
       try {
         const { error } = await (supabase as any).rpc("set_room_event_rsvp", {
@@ -200,7 +272,7 @@ export default function RoomEventsScreen() {
         setSaving(false);
       }
     },
-    [load],
+    [allowEvents, canViewRoom, load],
   );
 
   return (
@@ -234,6 +306,8 @@ export default function RoomEventsScreen() {
         <View style={styles.center}>
           <ActivityIndicator color={colors.primary} />
         </View>
+      ) : !canViewRoom ? (
+        <Empty text="Join this room to view its events." colors={colors} />
       ) : !allowEvents ? (
         <Empty text="Room events are disabled in this room." colors={colors} />
       ) : events.length ? (

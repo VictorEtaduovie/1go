@@ -46,6 +46,11 @@ type Room = {
   allowVideoCalls: boolean;
   allowPolls: boolean;
   allowEvents: boolean;
+  allowPhotos: boolean;
+  allowVideos: boolean;
+  allowDocuments: boolean;
+  allowLocations: boolean;
+  allowVoiceMessages: boolean;
   messagesPerMinute: number;
   spamWarningsBeforeRemoval: number;
   spamWindowMinutes: number;
@@ -190,6 +195,7 @@ export default function RoomInfoScreen() {
   const [isGlobalAdmin, setIsGlobalAdmin] = useState(false);
   const [joinRequestPending, setJoinRequestPending] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsDirty, setSettingsDirty] = useState(false);
   const [notificationsMuted, setNotificationsMuted] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -283,11 +289,9 @@ export default function RoomInfoScreen() {
                 .or("status.is.null,status.in.(active,muted)")
                 .maybeSingle()
             : Promise.resolve({ data: null, error: null }),
-          supabase
-            .from("room_members")
-            .select("user_id", { count: "exact", head: true })
-            .eq("room_id", roomId)
-            .or("status.is.null,status.in.(active,muted)"),
+          (supabase as any).rpc("get_room_participant_count", {
+            p_room_id: roomId,
+          }),
         ]);
 
       if (membershipResult.error) throw membershipResult.error;
@@ -297,8 +301,12 @@ export default function RoomInfoScreen() {
           participantResult.error.message,
         );
       }
+      const participantCountValue = participantResult.error
+        ? Number.NaN
+        : Number(participantResult.data ?? Number.NaN);
 
       setImageFailed(false);
+      setSettingsDirty(false);
       setRoom({
         id: String(data.id ?? roomId),
         name:
@@ -312,14 +320,13 @@ export default function RoomInfoScreen() {
         imageUrl: resolvedImage,
         imagePath: storedImage,
         status: getString(data, ["status"]) ?? "active",
-        participants:
-          typeof participantResult.count === "number"
-            ? participantResult.count
-            : getNumber(data, [
-                "current_participants",
-                "participant_count",
-                "participants",
-              ]),
+        participants: Number.isFinite(participantCountValue)
+          ? Math.max(0, participantCountValue)
+          : getNumber(data, [
+              "current_participants",
+              "participant_count",
+              "participants",
+            ]),
         maxParticipants: getNumber(data, [
           "max_participants",
           "participant_limit",
@@ -337,6 +344,11 @@ export default function RoomInfoScreen() {
         allowVideoCalls: data.allow_video_calls === true,
         allowPolls: data.allow_polls !== false,
         allowEvents: data.allow_events !== false,
+        allowPhotos: data.allow_photos !== false,
+        allowVideos: data.allow_videos !== false,
+        allowDocuments: data.allow_documents !== false,
+        allowLocations: data.allow_locations !== false,
+        allowVoiceMessages: data.allow_voice_messages !== false,
         messagesPerMinute: getNumber(data, ["messages_per_minute"]) || 20,
         spamWarningsBeforeRemoval:
           getNumber(data, ["spam_warnings_before_removal"]) || 2,
@@ -613,7 +625,7 @@ export default function RoomInfoScreen() {
     setSettingsSaving(true);
     try {
       const { error } = await (supabase as any).rpc(
-        "update_room_moderation_settings",
+        "update_room_settings_with_attachments",
         {
           p_room_id: roomId,
           p_settings: {
@@ -626,6 +638,11 @@ export default function RoomInfoScreen() {
               room.roomOrigin === "general" ? false : room.allowVideoCalls,
             allow_polls: room.allowPolls,
             allow_events: room.allowEvents,
+            allow_photos: room.allowPhotos,
+            allow_videos: room.allowVideos,
+            allow_documents: room.allowDocuments,
+            allow_locations: room.allowLocations,
+            allow_voice_messages: room.allowVoiceMessages,
             messages_per_minute: room.messagesPerMinute,
             spam_warnings_before_removal: room.spamWarningsBeforeRemoval,
             spam_window_minutes: room.spamWindowMinutes,
@@ -633,12 +650,14 @@ export default function RoomInfoScreen() {
         },
       );
       if (error) throw error;
+      setSettingsDirty(false);
+      await loadRoomInfo();
       Alert.alert(
         "Settings saved",
         "Room moderation settings have been updated.",
       );
-      await loadRoomInfo();
     } catch (error) {
+      await loadRoomInfo();
       Alert.alert(
         "Could not save settings",
         error instanceof Error ? error.message : "Please try again.",
@@ -700,6 +719,13 @@ export default function RoomInfoScreen() {
 
   const changeRoomOrigin = useCallback(async () => {
     if (!roomId || !room || !isGlobalAdmin || settingsSaving) return;
+    if (settingsDirty) {
+      Alert.alert(
+        "Save room settings first",
+        "Save or discard your pending moderation changes before changing the room type.",
+      );
+      return;
+    }
     const nextOrigin = room.roomOrigin === "general" ? "individual" : "general";
     Alert.alert(
       nextOrigin === "general"
@@ -733,7 +759,14 @@ export default function RoomInfoScreen() {
         },
       ],
     );
-  }, [isGlobalAdmin, loadRoomInfo, room, roomId, settingsSaving]);
+  }, [
+    isGlobalAdmin,
+    loadRoomInfo,
+    room,
+    roomId,
+    settingsDirty,
+    settingsSaving,
+  ]);
 
   const leaveRoom = useCallback(() => {
     if (!roomId || !currentUserId || !room || isOwner || saving) return;
@@ -1076,13 +1109,14 @@ export default function RoomInfoScreen() {
                 description="New members must be approved before joining."
                 value={room.joinApprovalRequired}
                 disabled={settingsSaving}
-                onValueChange={(value) =>
+                onValueChange={(value) => {
                   setRoom((current) =>
                     current
                       ? { ...current, joinApprovalRequired: value }
                       : current,
-                  )
-                }
+                  );
+                  setSettingsDirty(true);
+                }}
               />
               <RoomSettingRow
                 colors={colors}
@@ -1090,13 +1124,14 @@ export default function RoomInfoScreen() {
                 description="Temporarily restrict normal members from posting."
                 value={room.adminsOnlyMessaging}
                 disabled={settingsSaving}
-                onValueChange={(value) =>
+                onValueChange={(value) => {
                   setRoom((current) =>
                     current
                       ? { ...current, adminsOnlyMessaging: value }
                       : current,
-                  )
-                }
+                  );
+                  setSettingsDirty(true);
+                }}
               />
               <RoomSettingRow
                 colors={colors}
@@ -1108,11 +1143,12 @@ export default function RoomInfoScreen() {
                 }
                 value={room.roomOrigin === "general" ? false : room.allowLinks}
                 disabled={settingsSaving || room.roomOrigin === "general"}
-                onValueChange={(value) =>
+                onValueChange={(value) => {
                   setRoom((current) =>
                     current ? { ...current, allowLinks: value } : current,
-                  )
-                }
+                  );
+                  setSettingsDirty(true);
+                }}
               />
               <RoomSettingRow
                 colors={colors}
@@ -1120,11 +1156,12 @@ export default function RoomInfoScreen() {
                 description="Allow members to request room voice calls."
                 value={room.allowVoiceCalls}
                 disabled={settingsSaving}
-                onValueChange={(value) =>
+                onValueChange={(value) => {
                   setRoom((current) =>
                     current ? { ...current, allowVoiceCalls: value } : current,
-                  )
-                }
+                  );
+                  setSettingsDirty(true);
+                }}
               />
               <RoomSettingRow
                 colors={colors}
@@ -1138,11 +1175,12 @@ export default function RoomInfoScreen() {
                   room.roomOrigin === "general" ? false : room.allowVideoCalls
                 }
                 disabled={settingsSaving || room.roomOrigin === "general"}
-                onValueChange={(value) =>
+                onValueChange={(value) => {
                   setRoom((current) =>
                     current ? { ...current, allowVideoCalls: value } : current,
-                  )
-                }
+                  );
+                  setSettingsDirty(true);
+                }}
               />
               <RoomSettingRow
                 colors={colors}
@@ -1150,11 +1188,12 @@ export default function RoomInfoScreen() {
                 description="Allow room admins to publish polls."
                 value={room.allowPolls}
                 disabled={settingsSaving}
-                onValueChange={(value) =>
+                onValueChange={(value) => {
                   setRoom((current) =>
                     current ? { ...current, allowPolls: value } : current,
-                  )
-                }
+                  );
+                  setSettingsDirty(true);
+                }}
               />
               <RoomSettingRow
                 colors={colors}
@@ -1162,11 +1201,96 @@ export default function RoomInfoScreen() {
                 description="Allow admins to schedule events and collect RSVPs."
                 value={room.allowEvents}
                 disabled={settingsSaving}
-                onValueChange={(value) =>
+                onValueChange={(value) => {
                   setRoom((current) =>
                     current ? { ...current, allowEvents: value } : current,
-                  )
-                }
+                  );
+                  setSettingsDirty(true);
+                }}
+              />
+              <Text
+                style={[
+                  styles.sectionTitle,
+                  { color: colors.textPrimary, marginTop: 18, marginBottom: 4 },
+                ]}
+              >
+                Message attachments
+              </Text>
+              <Text
+                style={[
+                  styles.helperText,
+                  { color: colors.textSecondary, marginBottom: 5 },
+                ]}
+              >
+                Choose which attachment types participants can send. These
+                restrictions also apply to room admins.
+              </Text>
+              <RoomSettingRow
+                colors={colors}
+                title="Photos and images"
+                description="Allow members to attach photos from their gallery or camera."
+                value={room.allowPhotos}
+                disabled={settingsSaving}
+                onValueChange={(value) => {
+                  setRoom((current) =>
+                    current ? { ...current, allowPhotos: value } : current,
+                  );
+                  setSettingsDirty(true);
+                }}
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Videos"
+                description="Allow members to attach or record videos."
+                value={room.allowVideos}
+                disabled={settingsSaving}
+                onValueChange={(value) => {
+                  setRoom((current) =>
+                    current ? { ...current, allowVideos: value } : current,
+                  );
+                  setSettingsDirty(true);
+                }}
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Documents and files"
+                description="Allow members to select and share documents and other files."
+                value={room.allowDocuments}
+                disabled={settingsSaving}
+                onValueChange={(value) => {
+                  setRoom((current) =>
+                    current ? { ...current, allowDocuments: value } : current,
+                  );
+                  setSettingsDirty(true);
+                }}
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Location sharing"
+                description="Allow members to share their current location."
+                value={room.allowLocations}
+                disabled={settingsSaving}
+                onValueChange={(value) => {
+                  setRoom((current) =>
+                    current ? { ...current, allowLocations: value } : current,
+                  );
+                  setSettingsDirty(true);
+                }}
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Voice messages"
+                description="Allow members to record and send voice messages."
+                value={room.allowVoiceMessages}
+                disabled={settingsSaving}
+                onValueChange={(value) => {
+                  setRoom((current) =>
+                    current
+                      ? { ...current, allowVoiceMessages: value }
+                      : current,
+                  );
+                  setSettingsDirty(true);
+                }}
               />
               <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
                 Message limit per minute
@@ -1174,7 +1298,8 @@ export default function RoomInfoScreen() {
               <TextInput
                 keyboardType="number-pad"
                 value={String(room.messagesPerMinute)}
-                onChangeText={(value) =>
+                onChangeText={(value) => {
+                  setSettingsDirty(true);
                   setRoom((current) =>
                     current
                       ? {
@@ -1188,8 +1313,8 @@ export default function RoomInfoScreen() {
                           ),
                         }
                       : current,
-                  )
-                }
+                  );
+                }}
                 style={[
                   styles.editInput,
                   {
@@ -1205,7 +1330,8 @@ export default function RoomInfoScreen() {
               <TextInput
                 keyboardType="number-pad"
                 value={String(room.spamWarningsBeforeRemoval)}
-                onChangeText={(value) =>
+                onChangeText={(value) => {
+                  setSettingsDirty(true);
                   setRoom((current) =>
                     current
                       ? {
@@ -1219,8 +1345,8 @@ export default function RoomInfoScreen() {
                           ),
                         }
                       : current,
-                  )
-                }
+                  );
+                }}
                 style={[
                   styles.editInput,
                   {
@@ -1236,7 +1362,8 @@ export default function RoomInfoScreen() {
               <TextInput
                 keyboardType="number-pad"
                 value={String(room.spamWindowMinutes)}
-                onChangeText={(value) =>
+                onChangeText={(value) => {
+                  setSettingsDirty(true);
                   setRoom((current) =>
                     current
                       ? {
@@ -1250,8 +1377,8 @@ export default function RoomInfoScreen() {
                           ),
                         }
                       : current,
-                  )
-                }
+                  );
+                }}
                 style={[
                   styles.editInput,
                   {
@@ -1261,15 +1388,25 @@ export default function RoomInfoScreen() {
                   },
                 ]}
               />
+              {settingsDirty ? (
+                <Text
+                  style={[
+                    styles.helperText,
+                    { color: colors.warning, marginTop: 8 },
+                  ]}
+                >
+                  You have unsaved room settings. Save changes to apply them.
+                </Text>
+              ) : null}
               <Pressable
                 onPress={() => void saveModerationSettings()}
-                disabled={settingsSaving}
+                disabled={settingsSaving || !settingsDirty}
                 style={[
                   styles.primaryButton,
                   {
                     backgroundColor: colors.primary,
                     marginTop: 14,
-                    opacity: settingsSaving ? 0.65 : 1,
+                    opacity: settingsSaving || !settingsDirty ? 0.65 : 1,
                   },
                 ]}
               >
@@ -1353,31 +1490,43 @@ export default function RoomInfoScreen() {
             </View>
           ) : null}
 
-          <View
-            style={[
-              styles.infoCard,
-              { backgroundColor: colors.surface, borderColor: colors.divider },
-            ]}
-          >
-            <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
-              Room activities
-            </Text>
-            <ManagementRow
-              colors={colors}
-              icon="bar-chart-outline"
-              title="Polls and voting"
-              subtitle="Create polls or vote in current polls"
-              onPress={openPolls}
-            />
-            <ManagementRow
-              colors={colors}
-              icon="calendar-outline"
-              title="Room events"
-              subtitle="View events, vote/RSVP and set reminders"
-              onPress={openEvents}
-              last
-            />
-          </View>
+          {isMember && (room.allowPolls || room.allowEvents) ? (
+            <View
+              style={[
+                styles.infoCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.divider,
+                },
+              ]}
+            >
+              <Text
+                style={[styles.sectionTitle, { color: colors.textPrimary }]}
+              >
+                Room activities
+              </Text>
+              {room.allowPolls ? (
+                <ManagementRow
+                  colors={colors}
+                  icon="bar-chart-outline"
+                  title="Polls and voting"
+                  subtitle="Create polls or vote in current polls"
+                  onPress={openPolls}
+                  last={!room.allowEvents}
+                />
+              ) : null}
+              {room.allowEvents ? (
+                <ManagementRow
+                  colors={colors}
+                  icon="calendar-outline"
+                  title="Room events"
+                  subtitle="View events, vote/RSVP and set reminders"
+                  onPress={openEvents}
+                  last
+                />
+              ) : null}
+            </View>
+          ) : null}
 
           {isMember ? (
             <View

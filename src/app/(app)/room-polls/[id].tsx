@@ -14,13 +14,13 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
 import {
   RoomPollCard,
   type RoomPollData,
-} from "../../../components/rooms/RoomEngagementCards";
+} from "@/components/rooms/RoomEngagementCards";
 
 type Row = Record<string, any>;
 type PollView = RoomPollData;
@@ -37,6 +37,7 @@ export default function RoomPollsScreen() {
   const [roomName, setRoomName] = useState("Room polls");
   const [allowPolls, setAllowPolls] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [canViewRoom, setCanViewRoom] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
   const [polls, setPolls] = useState<PollView[]>([]);
   const [loading, setLoading] = useState(true);
@@ -77,14 +78,29 @@ export default function RoomPollsScreen() {
       if (roomError) throw roomError;
       if (membershipError) throw membershipError;
       setRoomName(String((room as any)?.name || "Room polls"));
-      setAllowPolls((room as any)?.allow_polls !== false);
+      const membershipStatus = (membership as any)?.status;
+      const activeMember =
+        Boolean(membership) &&
+        (membershipStatus == null ||
+          ["active", "muted"].includes(String(membershipStatus)));
+      const isCreator = Boolean(
+        currentUserId && String((room as any)?.creator_id) === currentUserId,
+      );
+      setCanViewRoom(activeMember || isCreator);
+      setAllowPolls((room as any)?.allow_polls === true);
       setIsAdmin(
         Boolean(
-          currentUserId &&
-          (String((room as any)?.creator_id) === currentUserId ||
-            String((membership as any)?.role) === "admin"),
+          isCreator ||
+          (activeMember &&
+            ["admin", "moderator", "owner"].includes(
+              String((membership as any)?.role || ""),
+            )),
         ),
       );
+      if (!activeMember && !isCreator) {
+        setPolls([]);
+        return;
+      }
       const { data: pollRows, error: pollError } = await (supabase as any)
         .from("room_polls")
         .select("*")
@@ -128,11 +144,50 @@ export default function RoomPollsScreen() {
       setLoading(false);
     }
   }, [roomId]);
+  useFocusEffect(
+    useCallback(() => {
+      void load();
+    }, [load]),
+  );
   useEffect(() => {
-    void load();
+    if (!roomId) return;
+    const channel = supabase
+      .channel(`room-poll-settings-${roomId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "rooms",
+          filter: `id=eq.${roomId}`,
+        },
+        () => {
+          void load();
+        },
+      )
+      .subscribe();
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [load, roomId]);
+  useEffect(() => {
+    if (!allowPolls) setModalVisible(false);
+  }, [allowPolls]);
+  useEffect(() => {
+    const refreshInterval = setInterval(() => {
+      void load();
+    }, 15000);
+    return () => clearInterval(refreshInterval);
   }, [load]);
 
   const createPoll = useCallback(async () => {
+    if (!canViewRoom || !isAdmin || !allowPolls) {
+      Alert.alert(
+        "Polls unavailable",
+        "You need room-admin access and polls must be enabled to create a poll.",
+      );
+      return;
+    }
     const trimmedQuestion = question.trim();
     const options = optionInputs
       .map((value) => value.trim())
@@ -168,10 +223,26 @@ export default function RoomPollsScreen() {
     } finally {
       setSaving(false);
     }
-  }, [allowMultiple, load, optionInputs, question, roomId]);
+  }, [
+    allowMultiple,
+    allowPolls,
+    canViewRoom,
+    isAdmin,
+    load,
+    optionInputs,
+    question,
+    roomId,
+  ]);
 
   const vote = useCallback(
     async (poll: PollView, option: Row) => {
+      if (!canViewRoom || !allowPolls) {
+        Alert.alert(
+          "Voting unavailable",
+          "Polls are disabled in this room or you are no longer a participant.",
+        );
+        return;
+      }
       if (!userId) {
         Alert.alert("Sign in required", "Sign in to vote in this poll.");
         return;
@@ -193,11 +264,18 @@ export default function RoomPollsScreen() {
         setSaving(false);
       }
     },
-    [load, userId],
+    [allowPolls, canViewRoom, load, userId],
   );
 
   const closePoll = useCallback(
     async (poll: PollView) => {
+      if (!canViewRoom || !isAdmin) {
+        Alert.alert(
+          "Admin access required",
+          "Only room admins can close polls.",
+        );
+        return;
+      }
       Alert.alert("Close poll?", "Members will no longer be able to vote.", [
         { text: "Cancel", style: "cancel" },
         {
@@ -223,7 +301,7 @@ export default function RoomPollsScreen() {
         },
       ]);
     },
-    [load],
+    [canViewRoom, isAdmin, load],
   );
 
   return (
@@ -257,6 +335,8 @@ export default function RoomPollsScreen() {
         <View style={styles.center}>
           <ActivityIndicator color={colors.primary} />
         </View>
+      ) : !canViewRoom ? (
+        <Empty text="Join this room to view its polls." colors={colors} />
       ) : !allowPolls ? (
         <Empty text="Polls are disabled in this room." colors={colors} />
       ) : polls.length ? (

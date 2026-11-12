@@ -10,7 +10,6 @@ import {
   StyleSheet,
   Text,
   TextInput,
-  useColorScheme,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -22,14 +21,13 @@ import { router } from "expo-router";
 import { decode } from "base64-arraybuffer";
 
 import { supabase } from "@/lib/supabase";
-import { themes, type ThemeColors } from "@/theme/colors";
+import { useAppTheme } from "@/features/auth/AuthProvider";
 import RoomCreationSettingsFields, {
   DEFAULT_ROOM_CREATION_SETTINGS,
   buildRoomCreationSettingsInsert,
   type RoomCreationSettings,
 } from "@/components/rooms/RoomCreationSettingsFields";
 
-const electricAzure = themes.electricAzure;
 type Option = { id: string; label: string };
 
 function labelFromRecord(record: Record<string, unknown>, fallback: string) {
@@ -59,10 +57,8 @@ function getImageExtension(mimeType: string | null | undefined) {
 }
 
 export default function CreateRoomScreen() {
-  const colorScheme = useColorScheme();
+  const { colors } = useAppTheme();
   const { width } = useWindowDimensions();
-  const colors: ThemeColors =
-    colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
   const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
 
   const [name, setName] = useState("");

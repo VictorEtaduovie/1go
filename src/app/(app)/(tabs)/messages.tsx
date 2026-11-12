@@ -35,8 +35,6 @@ import { useAuth } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
 import RoomThumbnail from "@/components/rooms/RoomThumbnail";
 
-const electricAzure = themes.electricAzure;
-
 const STORAGE_BUCKET = "room-media";
 const MESSAGE_META_MARKER = "\u20631GO_META:";
 const MESSAGE_META_SEPARATOR = "\u2063";
@@ -852,7 +850,9 @@ export default function MessagesScreen() {
   const colorScheme = useColorScheme();
   const { width } = useWindowDimensions();
   const colors: ThemeColors =
-    colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
+    colorScheme === "dark"
+      ? themes.electricAzure.dark
+      : themes.electricAzure.light;
   const isDark = colorScheme === "dark";
   const { session } = useAuth();
   const params = useLocalSearchParams<{
@@ -1271,6 +1271,46 @@ export default function MessagesScreen() {
         p_limit: 10,
       });
 
+      // Discover uses get_discover_rooms for the authoritative participant
+      // count. Reuse those counts here because get_recommended_rooms may omit
+      // current_participants from its recommendation rows. This lookup is
+      // deliberately isolated so a count lookup failure cannot block rooms.
+      const discoverParticipantCounts = new Map<string, number>();
+      try {
+        const { data: discoverRoomRows, error: discoverRoomsError } = await (
+          supabase as any
+        ).rpc("get_discover_rooms", {
+          p_limit: 30,
+        });
+
+        if (discoverRoomsError) {
+          console.warn(
+            "[1Go Messages] Discover room-count lookup failed:",
+            discoverRoomsError,
+          );
+        } else if (Array.isArray(discoverRoomRows)) {
+          for (const raw of discoverRoomRows) {
+            if (!isRecord(raw)) continue;
+
+            const roomId = getString(raw, ["id", "room_id"]);
+            const participantCount = getNumber(
+              raw,
+              ["current_participants", "participants"],
+              Number.NaN,
+            );
+
+            if (roomId && Number.isFinite(participantCount)) {
+              discoverParticipantCounts.set(roomId, participantCount);
+            }
+          }
+        }
+      } catch (discoverRoomsError) {
+        console.warn(
+          "[1Go Messages] Discover room-count lookup failed:",
+          discoverRoomsError,
+        );
+      }
+
       let rows: DynamicRecord[];
 
       if (error) {
@@ -1302,6 +1342,7 @@ export default function MessagesScreen() {
       // shape, so its image field alone is not a reliable source.
       const suggestedRoomIds = normalizedRows.map((room) => room.id);
       const canonicalRoomImageMap = new Map<string, string>();
+      const canonicalRoomParticipantCounts = new Map<string, number>();
       let canonicalRoomRowsLoaded = false;
 
       if (suggestedRoomIds.length > 0) {
@@ -1322,6 +1363,15 @@ export default function MessagesScreen() {
                 const roomId = getString(raw, ["id"]);
                 if (!roomId) return;
 
+                const participantCount = getNumber(
+                  raw,
+                  ["current_participants", "participants"],
+                  Number.NaN,
+                );
+                if (Number.isFinite(participantCount)) {
+                  canonicalRoomParticipantCounts.set(roomId, participantCount);
+                }
+
                 // This is the same field lookup and storage resolution used
                 // by the regular All rooms list above.
                 const roomImage = await resolveStorageImage(
@@ -1339,12 +1389,22 @@ export default function MessagesScreen() {
       }
 
       const baseNormalized: SuggestedRoom[] = await Promise.all(
-        normalizedRows.map(async (room) => ({
-          ...room,
-          imageUrl: canonicalRoomRowsLoaded
-            ? (canonicalRoomImageMap.get(room.id) ?? null)
-            : await resolveStorageImage(room.imageUrl, STORAGE_BUCKET),
-        })),
+        normalizedRows.map(async (room) => {
+          const participantCount =
+            discoverParticipantCounts.get(room.id) ??
+            canonicalRoomParticipantCounts.get(room.id);
+
+          return {
+            ...room,
+            people:
+              participantCount === undefined
+                ? room.people
+                : formatSuggestedPeopleCount(participantCount),
+            imageUrl: canonicalRoomRowsLoaded
+              ? (canonicalRoomImageMap.get(room.id) ?? null)
+              : await resolveStorageImage(room.imageUrl, STORAGE_BUCKET),
+          };
+        }),
       );
 
       const liveMetrics = await loadRoomLiveMetrics(
@@ -2864,12 +2924,13 @@ export default function MessagesScreen() {
           )}
         </View>
 
-        <View style={styles.swipeArea} {...tabSwipeResponder.panHandlers}>
+        <View style={styles.swipeArea}>
           <View
             style={[
               styles.tabsContainer,
               { borderBottomColor: colors.divider },
             ]}
+            {...tabSwipeResponder.panHandlers}
           >
             <MessageTabButton
               label="All"
@@ -4165,6 +4226,18 @@ function SuggestedRoomsSection({
 /* ============================================================
    NORMALIZE SUGGESTED ROOM
 ============================================================ */
+
+function formatSuggestedPeopleCount(value: number): string {
+  const count = Number(value || 0);
+  const formattedCount =
+    count >= 1_000_000
+      ? `${(count / 1_000_000).toFixed(count % 1_000_000 === 0 ? 0 : 1)}M`
+      : count >= 1_000
+        ? `${(count / 1_000).toFixed(count % 1_000 === 0 ? 0 : 1)}K`
+        : String(count);
+
+  return `${formattedCount} ${count === 1 ? "person" : "people"}`;
+}
 
 function normalizeSuggestedRoom(raw: DynamicRecord): SuggestedRoom {
   const startTime = getDateValue(raw, ["start_time"]);

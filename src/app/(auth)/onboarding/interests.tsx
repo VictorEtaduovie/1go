@@ -430,7 +430,7 @@ export default function InterestsScreen() {
       // Goals remain optional UI preferences; interest IDs are persisted as
       // the canonical recommendation data source shared across Discover/rooms.
       await completeOnboarding();
-      router.replace("/rooms");
+      router.replace("/profile");
     } catch (error: any) {
       console.error(
         "[1Go Interests] Could not save selected interests:",

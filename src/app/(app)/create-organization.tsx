@@ -10,7 +10,6 @@ import {
   StyleSheet,
   Text,
   TextInput,
-  useColorScheme,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -21,9 +20,7 @@ import { File } from "expo-file-system";
 import { router } from "expo-router";
 
 import { supabase } from "@/lib/supabase";
-import { themes, type ThemeColors } from "@/theme/colors";
-
-const electricAzure = themes.electricAzure;
+import { useAppTheme } from "@/features/auth/AuthProvider";
 const STORAGE_BUCKET = "profile-media";
 
 function extensionForMime(mimeType: string) {
@@ -44,10 +41,8 @@ function slugify(value: string) {
 }
 
 export default function CreateOrganizationScreen() {
-  const colorScheme = useColorScheme();
+  const { colors } = useAppTheme();
   const { width } = useWindowDimensions();
-  const colors: ThemeColors =
-    colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
 
   const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
 

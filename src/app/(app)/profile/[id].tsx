@@ -239,6 +239,105 @@ function roomStatus(room: ProfileRecord): RoomItem["status"] {
   return "Active";
 }
 
+function isEligibleForDiscoverLive(room: ProfileRecord) {
+  if (room.status !== "active" || room.visibility !== "public") return false;
+  if (
+    !room.start_time ||
+    new Date(String(room.start_time)).getTime() > Date.now()
+  ) {
+    return false;
+  }
+  if (room.room_type === "permanent") return true;
+  if (!room.expires_at) return true;
+  return new Date(String(room.expires_at)).getTime() > Date.now();
+}
+
+/**
+ * Use Discover's server-side activity check. A room is Live Now only when it
+ * has >=8 non-deleted messages in 5 minutes, >=3 distinct senders in that
+ * window, and >=2 messages in the last minute.
+ */
+async function getStrictLiveRoomIds(roomIds: string[]): Promise<Set<string>> {
+  if (!roomIds.length) return new Set();
+
+  const { data, error } = await (supabase as any).rpc(
+    "get_discover_live_rooms",
+    {
+      p_room_ids: roomIds,
+    },
+  );
+
+  if (error) {
+    console.warn(
+      "[1Go Other Profile] Strict live-room activity unavailable:",
+      error,
+    );
+    return new Set();
+  }
+
+  return new Set(
+    ((data ?? []) as Array<Record<string, unknown>>)
+      .map((row) => String(row.room_id ?? row.id ?? ""))
+      .filter(Boolean),
+  );
+}
+
+async function getDiscoverRoomParticipantCounts(): Promise<
+  Map<string, number>
+> {
+  const participantCounts = new Map<string, number>();
+
+  try {
+    const { data, error } = await (supabase as any).rpc("get_discover_rooms", {
+      p_limit: 30,
+    });
+
+    if (error) {
+      console.warn(
+        "[1Go Other Profile] Discover room-count lookup failed:",
+        error,
+      );
+      return participantCounts;
+    }
+
+    for (const row of (data ?? []) as Array<Record<string, unknown>>) {
+      const roomId = String(row.id ?? row.room_id ?? "");
+      const rawCount = row.current_participants ?? row.participants;
+      const count = Number(rawCount);
+
+      if (
+        roomId &&
+        rawCount !== null &&
+        rawCount !== undefined &&
+        Number.isFinite(count)
+      ) {
+        participantCounts.set(roomId, count);
+      }
+    }
+  } catch (error) {
+    console.warn(
+      "[1Go Other Profile] Discover room-count lookup failed:",
+      error,
+    );
+  }
+
+  return participantCounts;
+}
+
+function discoverRoomStatus(
+  room: ProfileRecord,
+  strictLiveRoomIds: Set<string>,
+): RoomItem["status"] {
+  const start = parseDate(String(room.start_time ?? ""));
+
+  if (start && start > Date.now()) return "Upcoming";
+
+  return isEligibleForDiscoverLive(room) &&
+    strictLiveRoomIds.has(String(room.id))
+    ? "Live now"
+    : "Active";
+}
+
 function storagePathFromValue(value: string, bucket = PROFILE_BUCKET) {
   if (!value) return "";
 
@@ -824,7 +923,7 @@ export default function OtherUserProfileScreen() {
             supabase
               .from("rooms")
               .select(
-                "id, name, description, image_url, status, current_participants, start_time, expires_at, updated_at, created_at",
+                "id, name, description, image_url, status, visibility, room_type, current_participants, start_time, expires_at, updated_at, created_at",
               )
               .in("id", targetRoomIds)
               .order("updated_at", { ascending: false }),
@@ -847,30 +946,49 @@ export default function OtherUserProfileScreen() {
               .map((membership: any) => String(membership.room_id)),
           );
 
+          const roomRows = (roomResult.data ?? []) as ProfileRecord[];
+          const eligibleRoomIds = roomRows
+            .filter(isEligibleForDiscoverLive)
+            .map((room) => String(room.id ?? ""))
+            .filter(Boolean);
+
+          // Keep the other profile's existing joined-room list and ordering.
+          // Only enrich its participant counts and strict Live Now status using
+          // the same RPCs and eligibility rules as Discover.
+          const [discoverParticipantCounts, strictLiveRoomIds] =
+            await Promise.all([
+              getDiscoverRoomParticipantCounts(),
+              getStrictLiveRoomIds(eligibleRoomIds),
+            ]);
+
           const roomItems = await Promise.all(
-            (roomResult.data ?? []).map(
-              async (room: ProfileRecord) =>
-                ({
-                  id: String(room.id),
-                  name: firstString(
-                    room,
-                    ["name", "title", "room_name"],
-                    "Room",
-                  ),
-                  description:
-                    firstString(room, ["description", "summary"]) || null,
-                  // Room images must come from the room record / room-media bucket only.
-                  imageUrl: await resolveRoomImage(
-                    firstString(room, ["image_url"]) || null,
-                  ),
-                  people:
-                    typeof room.current_participants === "number"
-                      ? room.current_participants
-                      : Number(room.current_participants || 0),
-                  status: roomStatus(room),
-                  isMember: viewerMemberRoomIds.has(String(room.id)),
-                }) satisfies RoomItem,
-            ),
+            roomRows.map(async (room: ProfileRecord) => {
+              const roomId = String(room.id);
+              const rawCanonicalCount =
+                room.current_participants ?? room.participants;
+              const canonicalCount = Number(rawCanonicalCount);
+              const participantCount = discoverParticipantCounts.has(roomId)
+                ? discoverParticipantCounts.get(roomId)!
+                : rawCanonicalCount !== null &&
+                    rawCanonicalCount !== undefined &&
+                    Number.isFinite(canonicalCount)
+                  ? canonicalCount
+                  : 0;
+
+              return {
+                id: roomId,
+                name: firstString(room, ["name", "title", "room_name"], "Room"),
+                description:
+                  firstString(room, ["description", "summary"]) || null,
+                // Room images must come from the room record / room-media bucket only.
+                imageUrl: await resolveRoomImage(
+                  firstString(room, ["image_url"]) || null,
+                ),
+                people: participantCount,
+                status: discoverRoomStatus(room, strictLiveRoomIds),
+                isMember: viewerMemberRoomIds.has(roomId),
+              } satisfies RoomItem;
+            }),
           );
 
           setRooms(roomItems);
@@ -2608,12 +2726,21 @@ export default function OtherUserProfileScreen() {
                     },
                   ]}
                 >
-                  <Image
-                    source={
-                      room.imageUrl ? { uri: room.imageUrl } : FALLBACK_AVATAR
-                    }
-                    style={styles.roomIconLarge}
-                  />
+                  <View
+                    style={[
+                      styles.roomIconLarge,
+                      { backgroundColor: colors.disabledBackground },
+                    ]}
+                  >
+                    <Image
+                      source={
+                        room.imageUrl ? { uri: room.imageUrl } : FALLBACK_AVATAR
+                      }
+                      style={styles.roomIconLarge}
+                      resizeMode="cover"
+                      fadeDuration={0}
+                    />
+                  </View>
 
                   <View style={styles.roomCardText}>
                     <Text
@@ -2660,7 +2787,6 @@ export default function OtherUserProfileScreen() {
                     }
                     style={[
                       styles.joinButton,
-                      styles.roomCardAction,
                       {
                         backgroundColor: room.isMember
                           ? colors.surface
@@ -2848,42 +2974,169 @@ export default function OtherUserProfileScreen() {
               { paddingHorizontal: horizontalPadding },
             ]}
           >
-            <AboutRow
-              icon="location-outline"
-              title="Location"
-              value={[city, country].filter(Boolean).join(", ") || "Not set"}
-              colors={colors}
-            />
-            <AboutRow
-              icon="language-outline"
-              title="Language"
-              value={language || "Not set"}
-              colors={colors}
-            />
-            <AboutRow
-              icon="sparkles-outline"
-              title="Interests"
-              value={
-                interests.length
-                  ? interests.join(", ")
-                  : "No interests added yet"
-              }
-              colors={colors}
-            />
-            <AboutRow
-              icon="calendar-outline"
-              title="Joined 1Go"
-              value={
-                joinedAt
-                  ? new Date(joinedAt).toLocaleDateString([], {
-                      day: "numeric",
-                      month: "long",
-                      year: "numeric",
-                    })
-                  : "Not available"
-              }
-              colors={colors}
-            />
+            {/* ABOUT ME CARD */}
+            <View
+              style={[
+                styles.aboutCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <View style={styles.aboutCardHeader}>
+                <View style={styles.aboutCardHeaderLeft}>
+                  <Ionicons name="person" size={22} color={colors.primary} />
+                  <Text
+                    style={[
+                      styles.aboutCardTitle,
+                      { color: colors.textPrimary },
+                    ]}
+                  >
+                    About Me
+                  </Text>
+                </View>
+              </View>
+
+              <Text
+                style={[
+                  styles.aboutCardDescription,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                {bio || "No introduction added yet."}
+              </Text>
+
+              {quote ? (
+                <Text
+                  style={[
+                    styles.aboutCardQuote,
+                    {
+                      color: colors.textSecondary,
+                      borderLeftColor: colors.primary,
+                    },
+                  ]}
+                >
+                  “{quote}”
+                </Text>
+              ) : null}
+            </View>
+
+            {/* DETAILS CARD */}
+            <View
+              style={[
+                styles.aboutCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <View style={styles.aboutCardHeader}>
+                <View style={styles.aboutCardHeaderLeft}>
+                  <Ionicons
+                    name="information-circle"
+                    size={22}
+                    color={colors.primary}
+                  />
+                  <Text
+                    style={[
+                      styles.aboutCardTitle,
+                      { color: colors.textPrimary },
+                    ]}
+                  >
+                    Details
+                  </Text>
+                </View>
+              </View>
+
+              <AboutRow
+                icon="location"
+                title="Location"
+                value={[city, country].filter(Boolean).join(", ") || "Not set"}
+                colors={colors}
+              />
+              <AboutRow
+                icon="language"
+                title="Language"
+                value={language || "Not set"}
+                colors={colors}
+              />
+              <AboutRow
+                icon="calendar"
+                title="Joined 1Go"
+                value={
+                  joinedAt
+                    ? new Date(joinedAt).toLocaleDateString([], {
+                        day: "numeric",
+                        month: "long",
+                        year: "numeric",
+                      })
+                    : "Not available"
+                }
+                colors={colors}
+              />
+            </View>
+
+            {/* INTERESTS CARD */}
+            <View
+              style={[
+                styles.aboutCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <View style={styles.aboutCardHeader}>
+                <View style={styles.aboutCardHeaderLeft}>
+                  <Ionicons name="pricetag" size={22} color={colors.primary} />
+                  <Text
+                    style={[
+                      styles.aboutCardTitle,
+                      { color: colors.textPrimary },
+                    ]}
+                  >
+                    Interests
+                  </Text>
+                </View>
+              </View>
+
+              {interests.length ? (
+                <View style={styles.aboutInterestsRow}>
+                  {interests.map((interest, index) => (
+                    <View
+                      key={`${interest}-${index}`}
+                      style={[
+                        styles.aboutInterestPill,
+                        {
+                          backgroundColor: colors.disabledBackground,
+                          borderColor: colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.aboutInterestText,
+                          { color: colors.textPrimary },
+                        ]}
+                      >
+                        {interest}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : (
+                <Text
+                  style={[
+                    styles.aboutCardDescription,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  No interests added yet.
+                </Text>
+              )}
+            </View>
           </View>
         ) : null}
       </ScrollView>
@@ -4571,15 +4824,15 @@ function AboutRow({
 }) {
   return (
     <View style={[styles.aboutRow, { borderBottomColor: colors.divider }]}>
-      <Ionicons name={icon} size={21} color={colors.textSecondary} />
+      <Ionicons name={icon} size={20} color={colors.textSecondary} />
       <View style={styles.aboutText}>
         <Text style={[styles.aboutTitle, { color: colors.textSecondary }]}>
           {title}
         </Text>
-        <Text style={[styles.aboutValue, { color: colors.textPrimary }]}>
-          {value}
-        </Text>
       </View>
+      <Text style={[styles.aboutValue, { color: colors.textPrimary }]}>
+        {value}
+      </Text>
     </View>
   );
 }
@@ -4950,7 +5203,7 @@ const styles = StyleSheet.create({
   roomIconLarge: {
     width: 55,
     height: 55,
-    borderRadius: 16,
+    borderRadius: 14,
     alignItems: "center",
     justifyContent: "center",
     overflow: "hidden",
@@ -5369,9 +5622,47 @@ const styles = StyleSheet.create({
 
   aboutSection: {
     paddingTop: 5,
+    paddingBottom: 10,
+  },
+  aboutCard: {
+    width: "100%",
+    marginTop: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 15,
+    borderWidth: 1,
+    borderRadius: 16,
+  },
+  aboutCardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  aboutCardHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  aboutCardTitle: {
+    marginLeft: 11,
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: "800",
+  },
+  aboutCardDescription: {
+    marginTop: 13,
+    fontSize: 14,
+    lineHeight: 21,
+    fontWeight: "500",
+  },
+  aboutCardQuote: {
+    marginTop: 12,
+    paddingLeft: 11,
+    borderLeftWidth: 3,
+    fontSize: 13,
+    lineHeight: 20,
+    fontStyle: "italic",
   },
   aboutRow: {
-    minHeight: 74,
+    minHeight: 48,
     borderBottomWidth: 1,
     flexDirection: "row",
     alignItems: "center",
@@ -5386,8 +5677,29 @@ const styles = StyleSheet.create({
   },
   aboutValue: {
     marginTop: 3,
-    fontSize: 14.5,
+    fontSize: 14,
     lineHeight: 20,
+    fontWeight: "700",
+    textAlign: "right",
+  },
+  aboutInterestsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    marginTop: 15,
+  },
+  aboutInterestPill: {
+    minHeight: 32,
+    marginRight: 7,
+    marginBottom: 7,
+    paddingHorizontal: 13,
+    borderWidth: 1,
+    borderRadius: 17,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  aboutInterestText: {
+    fontSize: 12.5,
+    lineHeight: 17,
     fontWeight: "700",
   },
 

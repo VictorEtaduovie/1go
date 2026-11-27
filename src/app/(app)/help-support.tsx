@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -10,7 +10,6 @@ import {
   StyleSheet,
   Text,
   TextInput,
-  useColorScheme,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -18,9 +17,8 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { router } from "expo-router";
 
-import { useAuth } from "@/features/auth/AuthProvider";
+import { useAuth, useAppTheme } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
-import { themes, type ThemeColors } from "@/theme/colors";
 
 type HelpArticleId =
   | "getting-started"
@@ -31,6 +29,19 @@ type HelpArticleId =
   | "notifications"
   | "safety"
   | "guidelines";
+
+type TicketCategory =
+  | "account_onboarding"
+  | "messages"
+  | "rooms"
+  | "posts"
+  | "notifications"
+  | "safety"
+  | "bug"
+  | "other";
+
+type TicketStatus = "open" | "in_progress" | "resolved" | "closed";
+type TicketPriority = "low" | "normal" | "high" | "urgent";
 
 type HelpArticle = {
   id: HelpArticleId;
@@ -44,64 +55,52 @@ type HelpArticle = {
   }[];
 };
 
-type TicketCategory =
-  | "account_onboarding"
-  | "messages"
-  | "rooms"
-  | "posts"
-  | "notifications"
-  | "safety"
-  | "bug"
-  | "other";
-
 type TicketSummary = {
   id: string;
   ticket_number: number;
   category: TicketCategory;
   subject: string;
   description: string;
-  status: "open" | "in_progress" | "resolved" | "closed";
-  priority: "low" | "normal" | "high" | "urgent";
+  status: TicketStatus;
+  priority: TicketPriority;
   admin_response: string | null;
   created_at: string;
 };
+
+type FaqItem = { question: string; answer: string };
 
 const HELP_ARTICLES: HelpArticle[] = [
   {
     id: "getting-started",
     title: "Getting started",
     description:
-      "Create your account, complete your profile, choose your interests and begin discovering people and conversations on 1Go.",
+      "Set up your identity, choose your interests and start joining conversations on 1Go.",
     icon: "rocket-outline",
     sections: [
       {
-        heading: "1. Continue with Google",
-        body: "Start by continuing with your Google account using the Gmail address you want associated with your 1Go account. This establishes your 1Go account and lets you continue into the onboarding process.",
+        heading: "1. Create your account",
+        body: "Choose your sign-in method and follow the account verification steps shown in the app.",
       },
       {
-        heading: "2. Complete your profile",
-        body: "Next, provide the profile information required to establish your identity on 1Go. Your profile is the identity other people see when you participate, publish posts, join Rooms, follow people or continue a conversation privately.",
+        heading: "2. Complete your identity",
+        body: "Add your display name, username and profile photo. Your profile helps other people recognise you in Rooms, posts and private conversations.",
       },
       {
         heading: "3. Choose your interests",
-        body: "Select the interests that best describe the conversations and subjects you care about. These interests help 1Go understand what kinds of people, Rooms, topics and activity may be relevant to you.",
+        body: "Select the topics you enjoy. Your interests help 1Go suggest relevant Rooms, people and conversations.",
       },
       {
-        heading: "4. Build your starting network",
-        body: "During onboarding, 1Go can introduce you to people you may want to follow. Following an identity tells 1Go that you want to keep seeing what that person or organization publishes.",
-      },
-      {
-        heading: "5. Enter 1Go",
-        body: "Once onboarding is complete, you enter the main application. For You helps you see what is happening, Discover helps you find Rooms, people, organizations and topics, Messages handles private relationships, and Profile manages your identity.",
+        heading: "4. Start with Rooms",
+        body: "Rooms are the central live-conversation experience on 1Go. Open Messages to see your private conversations and suggested Rooms, or use Discovery to explore more Rooms, people and topics.",
       },
       {
         heading: "What to do first",
         bullets: [
-          "Browse For You and look at the current activity.",
-          "Open Discover to find live Rooms and people.",
-          "Join a conversation that interests you.",
-          "Follow people you want to continue seeing.",
-          "Use Messages when you want a private conversation.",
+          "Browse the suggested Rooms on Messages.",
+          "Join a live conversation that interests you.",
+          "Meet people and visit their profiles.",
+          "Follow people whose updates you want to see.",
+          "Use private Messages to continue a conversation one-to-one.",
         ],
       },
     ],
@@ -115,15 +114,19 @@ const HELP_ARTICLES: HelpArticle[] = [
     sections: [
       {
         heading: "Private conversations",
-        body: "Messages are the private relationship layer of 1Go. Open Messages to continue an existing one-to-one conversation or start a new private conversation when permitted.",
+        body: "Messages is where you continue one-to-one conversations. Your private chats appear here when you have started or received a conversation.",
+      },
+      {
+        heading: "Suggested Rooms",
+        body: "When you have no private conversations yet, Messages can still help you get started by showing suggested Rooms to join. Rooms are public or private live conversations; they are separate from private chats.",
       },
       {
         heading: "Message requests",
-        body: "When someone is outside an established relationship, a conversation can begin through a message request. Requests keep unfamiliar private conversations separate from established chats.",
+        body: "When someone is outside an established relationship, a conversation may begin as a message request. Requests help separate unfamiliar conversations from your established chats.",
       },
       {
         heading: "From a Room or profile",
-        body: "A person you discover in a Room can become a longer-term connection. You can view their profile and, where appropriate, follow or message them. Joining a Room and following someone are different actions: Join is participation; Follow is an ongoing relationship with their published content; Message is private communication.",
+        body: "You can meet someone in a Room, open their profile and, where permitted, follow or message them. Joining is participation; following is an ongoing relationship; messaging is private communication.",
       },
       {
         heading: "Safety",
@@ -148,10 +151,10 @@ const HELP_ARTICLES: HelpArticle[] = [
       },
       {
         heading: "Finding a Room",
-        body: "Discover is the primary place to find Rooms. You can browse live Rooms, search by topic and explore recommended conversations.",
+        body: "Suggested Rooms may appear on Messages. Discovery is the place to browse and search more broadly for live Rooms, people, organisations and topics.",
       },
       {
-        heading: "Joining",
+        heading: "Joining a Room",
         bullets: [
           "Open a Room you want to explore.",
           "Review its title, topic, status and participant activity.",
@@ -160,11 +163,7 @@ const HELP_ARTICLES: HelpArticle[] = [
       },
       {
         heading: "Room types",
-        body: "The MVP supports public and private visibility, as well as temporary Rooms. Temporary Rooms have a defined lifetime and expire when their duration ends. The creator acts as the Room host/moderator for the Room they create.",
-      },
-      {
-        heading: "From posts to Rooms",
-        body: "A post can connect directly to a relevant live Room. When a post points to an active Room, the purpose is to move the conversation from the feed into live participation.",
+        body: "Rooms can have public or private visibility. Temporary Rooms have a defined lifetime and expire when that duration ends. The creator acts as the Room host and moderator for the Room they create.",
       },
     ],
   },
@@ -177,27 +176,19 @@ const HELP_ARTICLES: HelpArticle[] = [
     sections: [
       {
         heading: "Your profile",
-        body: "Your profile is your identity on 1Go. It can contain your display name, username, profile photo, bio and conversation interests, along with your published posts and Rooms.",
+        body: "Your profile is your identity on 1Go. It can contain your display name, username, profile photo, bio and interests, along with your published posts and Rooms.",
       },
       {
         heading: "Follow",
-        body: "Follow means: show me what this person or organization publishes. Following creates an ongoing relationship and informs the Following side of the feed.",
+        body: "Follow means: show me what this person or organisation publishes. Following creates an ongoing relationship.",
       },
       {
         heading: "Join",
-        body: "Join means: let me participate in this live conversation. Joining a Room does not automatically mean you are following every participant.",
+        body: "Join means: let me participate in this live conversation. Joining a Room does not automatically mean you follow every participant.",
       },
       {
         heading: "Message",
         body: "Message means: I want a private conversation. Private messaging is separate from Room participation and public posts.",
-      },
-      {
-        heading: "Your profile information",
-        bullets: [
-          "Keep your username accurate and recognizable.",
-          "Use your bio and interests to help people understand what you care about.",
-          "Your public profile should not expose private account credentials or other sensitive information.",
-        ],
       },
     ],
   },
@@ -205,32 +196,28 @@ const HELP_ARTICLES: HelpArticle[] = [
     id: "posts",
     title: "Posts & interactions",
     description:
-      "Learn how posts, reactions, comments, replies, shares and Room connections work.",
+      "Learn how posts, reactions, comments, replies and shares work.",
     icon: "document-text-outline",
     sections: [
       {
         heading: "Creating a post",
-        body: "Create Post is one of the main creation actions in 1Go. A post can contain text and supported media. Posts are designed to start or surface useful conversation rather than replace the live Room experience.",
+        body: "Create Post lets you publish text and supported media. Posts can introduce a topic and help people find conversations, but they do not replace the live Room experience.",
       },
       {
-        heading: "Like, comment and share",
+        heading: "Likes, comments and shares",
         bullets: [
-          "Like a post to show lightweight appreciation.",
-          "Comment to join the discussion around the post.",
-          "Share a post when you want to pass it on through the device sharing flow.",
+          "Like a post to show appreciation.",
+          "Comment to join the discussion.",
+          "Share a post to pass it on through the available sharing options.",
         ],
       },
       {
-        heading: "Replies to comments",
-        body: "Comments support threaded discussion. You can reply to a comment, and another person can reply to that reply. This allows a conversation to continue through multiple levels rather than being limited to one flat comment layer.",
+        heading: "Replies",
+        body: "Comments can support threaded replies so people can continue a discussion around a specific comment.",
       },
       {
-        heading: "Post-to-Room conversations",
-        body: "Where a relevant live Room exists, a post can provide a direct path into that Room. This is an important part of the 1Go experience: the feed introduces the topic and the Room gives people a place to talk about it live.",
-      },
-      {
-        heading: "If something is wrong",
-        body: "Use the reporting controls when a post or interaction violates the platform's safety expectations. You can also use blocking to control who can interact with you.",
+        heading: "Safety",
+        body: "Use reporting controls when a post or interaction violates the platform's community expectations. You can also block users to control who can interact with you.",
       },
     ],
   },
@@ -249,12 +236,11 @@ const HELP_ARTICLES: HelpArticle[] = [
           "Mentions.",
           "Private-message activity.",
           "Room invitations and relevant Room activity.",
-          "Meaningful live/start alerts where applicable.",
         ],
       },
       {
         heading: "Why notifications matter",
-        body: "Notifications are intended to bring you back to meaningful activity: conversations, relationships and Rooms that are relevant to you. They should support the 1Go loop rather than encourage unnecessary engagement.",
+        body: "Notifications are intended to bring you back to meaningful activity: conversations, relationships and Rooms that are relevant to you.",
       },
     ],
   },
@@ -267,24 +253,15 @@ const HELP_ARTICLES: HelpArticle[] = [
     sections: [
       {
         heading: "Block",
-        body: "Blocking is available when you want to stop another user from interacting with you. It is a personal safety control and should be used when necessary.",
+        body: "Blocking is available when you want to stop another user from interacting with you. It is a personal safety control.",
       },
       {
         heading: "Report",
-        body: "Reports are used to bring potentially harmful or inappropriate activity to moderation. The MVP supports reporting users and Room/message-related activity through the platform's moderation system.",
-      },
-      {
-        heading: "Public Room protections",
-        bullets: [
-          "Public-room messaging is subject to moderation and anti-spam controls.",
-          "Links and phone numbers are restricted in public-room messages.",
-          "Repeated or abusive messaging can be restricted.",
-          "Public-room media rules are more restrictive than private communication.",
-        ],
+        body: "Reports bring potentially harmful or inappropriate activity to moderation. Include enough detail for the support team to understand what happened.",
       },
       {
         heading: "Need help with a product problem?",
-        body: "Use Contact Support to create a support ticket. Use Report a Problem when you believe something is malfunctioning or behaving incorrectly.",
+        body: "Use Contact Support to create a support ticket. Use Report a Problem when something is malfunctioning or behaving incorrectly.",
       },
     ],
   },
@@ -297,13 +274,13 @@ const HELP_ARTICLES: HelpArticle[] = [
     sections: [
       {
         heading: "Conversation first",
-        body: "1Go is designed around people participating in conversation. Treat Rooms, posts and private conversations as places for real people, not as spaces for abuse or manipulation.",
+        body: "1Go is designed around people participating in conversation. Treat Rooms, posts and private conversations as places for real people, not spaces for abuse or manipulation.",
       },
       {
         heading: "Respect other people",
         bullets: [
           "Do not harass, threaten or deliberately intimidate other users.",
-          "Do not use spam or repetitive behavior to disrupt conversations.",
+          "Do not use spam or repetitive behaviour to disrupt conversations.",
           "Do not misuse Rooms to create harmful or abusive environments.",
         ],
       },
@@ -311,13 +288,13 @@ const HELP_ARTICLES: HelpArticle[] = [
         heading: "Protect private information",
         bullets: [
           "Do not publish another person's private information.",
-          "Do not post phone numbers or prohibited links in public Rooms.",
+          "Do not post prohibited personal information in public Rooms.",
           "Remember that profiles, posts and Rooms are different from private conversations.",
         ],
       },
       {
         heading: "Use reporting and blocking",
-        body: "When something violates the rules or makes you feel unsafe, use the available block and report controls rather than escalating the situation yourself.",
+        body: "When something violates the rules or makes you feel unsafe, use the available block and report controls.",
       },
     ],
   },
@@ -345,11 +322,68 @@ const TICKET_CATEGORIES: { key: TicketCategory; label: string }[] = [
   { key: "other", label: "Other" },
 ];
 
-function ticketCategoryLabel(value: TicketCategory) {
+const FAQS: FaqItem[] = [
+  {
+    question: "How do I create my 1Go account?",
+    answer:
+      "Choose an available sign-in method, complete the verification steps shown in the app, then finish your profile and interests.",
+  },
+  {
+    question: "How do I join a Room?",
+    answer:
+      "Open Messages to see suggested Rooms, or use Discovery to browse and search. Open a Room, review its details and select Join when you are ready.",
+  },
+  {
+    question: "How do I create a Room?",
+    answer:
+      "Open the creation hub and choose Create Room. Follow the prompts to set its name, topic and visibility.",
+  },
+  {
+    question: "How do I send a private message?",
+    answer:
+      "Open Messages and select an existing conversation, or open a person's profile and choose Message when that action is available.",
+  },
+  {
+    question: "How do I change my username?",
+    answer:
+      "Open your Profile, choose the profile editing controls and update your username if the new username is available.",
+  },
+  {
+    question: "How do I report or block someone?",
+    answer:
+      "Use the safety or moderation controls on the relevant profile, Room or conversation. Blocking controls your own interactions; reporting sends an issue to moderation.",
+  },
+];
+
+function getSupportErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+
+  if (error && typeof error === "object") {
+    const value = error as {
+      message?: unknown;
+      code?: unknown;
+      details?: unknown;
+      hint?: unknown;
+    };
+
+    const parts = [
+      typeof value.message === "string" ? value.message : "",
+      typeof value.code === "string" ? `Code: ${value.code}` : "",
+      typeof value.details === "string" ? value.details : "",
+      typeof value.hint === "string" ? value.hint : "",
+    ].filter(Boolean);
+
+    if (parts.length) return parts.join("\n");
+  }
+
+  return "Please try again.";
+}
+
+function ticketCategoryLabel(value: TicketCategory): string {
   return TICKET_CATEGORIES.find((item) => item.key === value)?.label ?? "Other";
 }
 
-function formatTicketDate(value: string) {
+function formatTicketDate(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
 
@@ -360,22 +394,21 @@ function formatTicketDate(value: string) {
   });
 }
 
-function statusLabel(value: TicketSummary["status"]) {
+function statusLabel(value: TicketStatus): string {
   if (value === "in_progress") return "In progress";
   if (value === "resolved") return "Resolved";
   if (value === "closed") return "Closed";
   return "Open";
 }
 
+function priorityLabel(value: TicketPriority): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
 export default function HelpSupportScreen() {
-  const colorScheme = useColorScheme();
   const { width } = useWindowDimensions();
   const { session } = useAuth();
-
-  const colors: ThemeColors =
-    colorScheme === "dark"
-      ? themes.electricAzure.dark
-      : themes.electricAzure.light;
+  const { colors } = useAppTheme();
 
   const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
   const currentUserId = session?.userId ?? null;
@@ -390,6 +423,7 @@ export default function HelpSupportScreen() {
   const [ticketDescription, setTicketDescription] = useState("");
   const [ticketSubmitting, setTicketSubmitting] = useState(false);
   const [ticketsLoading, setTicketsLoading] = useState(false);
+  const [ticketsError, setTicketsError] = useState<string | null>(null);
   const [tickets, setTickets] = useState<TicketSummary[]>([]);
   const [expandedFaq, setExpandedFaq] = useState<string | null>(null);
 
@@ -401,7 +435,6 @@ export default function HelpSupportScreen() {
 
   const filteredTopics = useMemo(() => {
     const query = searchText.trim().toLowerCase();
-
     if (!query) return TOPIC_ORDER;
 
     return TOPIC_ORDER.filter(
@@ -412,53 +445,27 @@ export default function HelpSupportScreen() {
   }, [searchText]);
 
   const filteredFaqs = useMemo(() => {
-    const faqs = [
-      {
-        question: "How do I create my 1Go account?",
-        answer:
-          "Start by continuing with Google using the Gmail account you want to use for 1Go, then complete your profile, interests and initial follow choices before entering the main app.",
-      },
-      {
-        question: "How do I send a private message?",
-        answer:
-          "Open Messages and select the conversation you want to continue. When a conversation has not yet been established, it may begin as a message request.",
-      },
-      {
-        question: "How do I join a Room?",
-        answer:
-          "Open Discover, browse or search for a Room, review the Room details and choose Join Room when you are ready to participate.",
-      },
-      {
-        question: "How do I create a Room?",
-        answer:
-          "Use the + creation hub and choose Create Room. The MVP uses Rooms as the primary live/community conversation object and supports public, private and temporary visibility options.",
-      },
-      {
-        question: "How do I change my username?",
-        answer:
-          "Open your Profile, choose the profile editing controls and update your username when the new username is available and valid.",
-      },
-      {
-        question: "How do I report or block someone?",
-        answer:
-          "Use the available safety or moderation controls on the relevant profile, Room or conversation. Blocking is for controlling your own interaction; reporting sends the issue into moderation.",
-      },
-    ];
-
     const query = searchText.trim().toLowerCase();
-    if (!query) return faqs;
+    if (!query) return FAQS;
 
-    return faqs.filter(
+    return FAQS.filter(
       (item) =>
         item.question.toLowerCase().includes(query) ||
         item.answer.toLowerCase().includes(query),
     );
   }, [searchText]);
 
-  const loadTickets = async () => {
-    if (!currentUserId) return;
+  const loadTickets = useCallback(async () => {
+    if (!currentUserId) {
+      setTickets([]);
+      setTicketsError(
+        "Your account session is not available. Please sign in again.",
+      );
+      return;
+    }
 
     setTicketsLoading(true);
+    setTicketsError(null);
 
     try {
       const { data, error } = await supabase
@@ -468,26 +475,22 @@ export default function HelpSupportScreen() {
         )
         .eq("user_id", currentUserId)
         .order("created_at", { ascending: false })
-        .limit(10);
+        .limit(20);
 
       if (error) throw error;
       setTickets((data ?? []) as TicketSummary[]);
     } catch (error) {
+      const message = getSupportErrorMessage(error);
       console.error("[1Go Help Support] Ticket load failed:", error);
-      Alert.alert(
-        "Could not load support requests",
-        error instanceof Error ? error.message : "Please try again.",
-      );
+      setTicketsError(message);
     } finally {
       setTicketsLoading(false);
     }
-  };
+  }, [currentUserId]);
 
   useEffect(() => {
-    if (currentUserId) {
-      void loadTickets();
-    }
-  }, [currentUserId]);
+    void loadTickets();
+  }, [loadTickets]);
 
   const openTicketForm = (preset: TicketCategory = "other") => {
     setTicketCategory(preset);
@@ -496,8 +499,21 @@ export default function HelpSupportScreen() {
     setTicketVisible(true);
   };
 
+  const closeTicketForm = () => {
+    if (ticketSubmitting) return;
+    setTicketVisible(false);
+  };
+
   const submitTicket = async () => {
-    if (!currentUserId || ticketSubmitting) return;
+    if (!currentUserId || ticketSubmitting) {
+      if (!currentUserId) {
+        Alert.alert(
+          "Sign-in required",
+          "Please sign in again before contacting support.",
+        );
+      }
+      return;
+    }
 
     const subject = ticketSubject.trim();
     const description = ticketDescription.trim();
@@ -510,10 +526,26 @@ export default function HelpSupportScreen() {
       return;
     }
 
+    if (subject.length > 120) {
+      Alert.alert(
+        "Subject too long",
+        "Please keep the subject within 120 characters.",
+      );
+      return;
+    }
+
     if (description.length < 10) {
       Alert.alert(
         "More detail needed",
-        "Please describe the issue in a little more detail so the support team can investigate it.",
+        "Please describe the issue in at least 10 characters so the support team can investigate it.",
+      );
+      return;
+    }
+
+    if (description.length > 4000) {
+      Alert.alert(
+        "Description too long",
+        "Please keep the description within 4,000 characters.",
       );
       return;
     }
@@ -532,29 +564,35 @@ export default function HelpSupportScreen() {
           metadata: {
             source: "help_and_support",
             app_version: "1.0.0",
+            platform: Platform.OS,
           },
         })
         .select("ticket_number")
         .single();
 
       if (error) throw error;
+      if (!data || data.ticket_number == null) {
+        throw new Error(
+          "The support request was saved, but no ticket number was returned.",
+        );
+      }
 
+      const createdTicketNumber = data.ticket_number;
       setTicketVisible(false);
       setTicketSubject("");
       setTicketDescription("");
 
-      await loadTickets();
+      // Refresh is non-blocking for the success confirmation. If the refresh
+      // fails, the user still receives the ticket number of the saved request.
+      void loadTickets();
 
       Alert.alert(
         "Support request submitted",
-        `Your request has been received. Ticket #${data.ticket_number} has been created.`,
+        `Your request has been received. Ticket #${createdTicketNumber} has been created.`,
       );
     } catch (error) {
       console.error("[1Go Help Support] Ticket creation failed:", error);
-      Alert.alert(
-        "Could not submit request",
-        error instanceof Error ? error.message : "Please try again.",
-      );
+      Alert.alert("Could not submit request", getSupportErrorMessage(error));
     } finally {
       setTicketSubmitting(false);
     }
@@ -579,6 +617,8 @@ export default function HelpSupportScreen() {
             ]}
           >
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Back to Help and Support"
               hitSlop={8}
               onPress={() => setActiveArticleId(null)}
               style={styles.headerButton}
@@ -596,7 +636,6 @@ export default function HelpSupportScreen() {
             >
               {activeArticle.title}
             </Text>
-
             <View style={styles.headerSpacer} />
           </View>
 
@@ -629,13 +668,11 @@ export default function HelpSupportScreen() {
                   color={colors.primary}
                 />
               </View>
-
               <Text
                 style={[styles.articleTitle, { color: colors.textPrimary }]}
               >
                 {activeArticle.title}
               </Text>
-
               <Text
                 style={[
                   styles.articleDescription,
@@ -696,6 +733,7 @@ export default function HelpSupportScreen() {
 
             {activeArticle.id === "safety" ? (
               <Pressable
+                accessibilityRole="button"
                 onPress={() => openTicketForm("safety")}
                 style={[
                   styles.articleAction,
@@ -714,9 +752,7 @@ export default function HelpSupportScreen() {
     );
   };
 
-  if (activeArticle) {
-    return renderArticle();
-  }
+  if (activeArticle) return renderArticle();
 
   return (
     <SafeAreaView
@@ -734,17 +770,17 @@ export default function HelpSupportScreen() {
           ]}
         >
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Go back"
             hitSlop={8}
             onPress={() => router.back()}
             style={styles.headerButton}
           >
             <Ionicons name="arrow-back" size={23} color={colors.textPrimary} />
           </Pressable>
-
           <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
             Help & Support
           </Text>
-
           <View style={styles.headerSpacer} />
         </View>
 
@@ -770,15 +806,13 @@ export default function HelpSupportScreen() {
                 color={colors.primary}
               />
             </View>
-
             <Text style={[styles.introTitle, { color: colors.textPrimary }]}>
               How can we help?
             </Text>
-
             <Text
               style={[styles.introDescription, { color: colors.textSecondary }]}
             >
-              Find clear answers about your account, Rooms, posts, messages,
+              Find answers about your account, Rooms, posts, messages,
               notifications and staying safe on 1Go.
             </Text>
           </View>
@@ -797,7 +831,6 @@ export default function HelpSupportScreen() {
               size={20}
               color={colors.textSecondary}
             />
-
             <TextInput
               value={searchText}
               onChangeText={setSearchText}
@@ -807,9 +840,10 @@ export default function HelpSupportScreen() {
               style={[styles.searchInput, { color: colors.textPrimary }]}
               numberOfLines={1}
             />
-
             {searchText.length > 0 ? (
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear search"
                 hitSlop={6}
                 onPress={() => setSearchText("")}
                 style={styles.clearButton}
@@ -829,6 +863,7 @@ export default function HelpSupportScreen() {
 
           <View style={styles.supportGrid}>
             <Pressable
+              accessibilityRole="button"
               onPress={() => openTicketForm("other")}
               style={[
                 styles.supportCard,
@@ -866,6 +901,7 @@ export default function HelpSupportScreen() {
             </Pressable>
 
             <Pressable
+              accessibilityRole="button"
               onPress={() => openTicketForm("bug")}
               style={[
                 styles.supportCard,
@@ -907,6 +943,7 @@ export default function HelpSupportScreen() {
             <View style={styles.topicList}>
               {filteredTopics.map((topic) => (
                 <Pressable
+                  accessibilityRole="button"
                   key={topic.id}
                   onPress={() => setActiveArticleId(topic.id)}
                   style={[
@@ -929,7 +966,6 @@ export default function HelpSupportScreen() {
                       color={colors.textPrimary}
                     />
                   </View>
-
                   <View style={styles.topicTextContainer}>
                     <Text
                       style={[styles.topicTitle, { color: colors.textPrimary }]}
@@ -946,7 +982,6 @@ export default function HelpSupportScreen() {
                       {topic.description}
                     </Text>
                   </View>
-
                   <Ionicons
                     name="chevron-forward"
                     size={18}
@@ -1002,7 +1037,6 @@ export default function HelpSupportScreen() {
               >
                 {filteredFaqs.map((item, index) => {
                   const expanded = expandedFaq === item.question;
-
                   return (
                     <View
                       key={item.question}
@@ -1016,6 +1050,8 @@ export default function HelpSupportScreen() {
                       }
                     >
                       <Pressable
+                        accessibilityRole="button"
+                        accessibilityState={{ expanded }}
                         onPress={() =>
                           setExpandedFaq(expanded ? null : item.question)
                         }
@@ -1035,7 +1071,6 @@ export default function HelpSupportScreen() {
                           color={colors.textSecondary}
                         />
                       </Pressable>
-
                       {expanded ? (
                         <View style={styles.faqAnswerWrap}>
                           <Text
@@ -1065,7 +1100,53 @@ export default function HelpSupportScreen() {
               { backgroundColor: colors.surface, borderColor: colors.divider },
             ]}
           >
-            {tickets.length === 0 && !ticketsLoading ? (
+            {ticketsLoading ? (
+              <View style={styles.ticketsLoading}>
+                <ActivityIndicator color={colors.primary} />
+                <Text
+                  style={[
+                    styles.ticketLoadingText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Loading your requests…
+                </Text>
+              </View>
+            ) : ticketsError ? (
+              <View style={styles.ticketsError}>
+                <Ionicons
+                  name="alert-circle-outline"
+                  size={26}
+                  color={colors.warning}
+                />
+                <Text
+                  style={[
+                    styles.ticketsEmptyTitle,
+                    { color: colors.textPrimary },
+                  ]}
+                >
+                  Could not load support requests
+                </Text>
+                <Text
+                  style={[
+                    styles.ticketsEmptyDescription,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  {ticketsError}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void loadTickets()}
+                  style={[
+                    styles.smallPrimaryButton,
+                    { backgroundColor: colors.primary },
+                  ]}
+                >
+                  <Text style={styles.smallPrimaryButtonText}>Try again</Text>
+                </Pressable>
+              </View>
+            ) : tickets.length === 0 ? (
               <View style={styles.ticketsEmpty}>
                 <Ionicons
                   name="document-text-outline"
@@ -1089,6 +1170,7 @@ export default function HelpSupportScreen() {
                   Your submitted support tickets will appear here.
                 </Text>
                 <Pressable
+                  accessibilityRole="button"
                   onPress={() => openTicketForm("other")}
                   style={[
                     styles.smallPrimaryButton,
@@ -1100,16 +1182,9 @@ export default function HelpSupportScreen() {
                   </Text>
                 </Pressable>
               </View>
-            ) : null}
-
-            {ticketsLoading ? (
-              <View style={styles.ticketsLoading}>
-                <ActivityIndicator color={colors.primary} />
-              </View>
-            ) : null}
-
-            {!ticketsLoading
-              ? tickets.map((ticket, index) => (
+            ) : (
+              <>
+                {tickets.map((ticket, index) => (
                   <View
                     key={ticket.id}
                     style={[
@@ -1144,60 +1219,87 @@ export default function HelpSupportScreen() {
                         {ticketCategoryLabel(ticket.category)} ·{" "}
                         {formatTicketDate(ticket.created_at)}
                       </Text>
-                      {ticket.admin_response ? (
+                      <View style={styles.ticketBadgesRow}>
+                        <View
+                          style={[
+                            styles.ticketStatus,
+                            {
+                              backgroundColor:
+                                ticket.status === "resolved" ||
+                                ticket.status === "closed"
+                                  ? colors.disabledBackground
+                                  : colors.background,
+                              borderColor: colors.divider,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.ticketStatusText,
+                              { color: colors.textSecondary },
+                            ]}
+                          >
+                            {statusLabel(ticket.status)}
+                          </Text>
+                        </View>
                         <Text
                           style={[
-                            styles.ticketResponse,
+                            styles.ticketPriority,
                             { color: colors.textSecondary },
                           ]}
                         >
-                          Support: {ticket.admin_response}
+                          {priorityLabel(ticket.priority)} priority
                         </Text>
+                      </View>
+                      {ticket.admin_response ? (
+                        <View
+                          style={[
+                            styles.adminResponseBox,
+                            { backgroundColor: colors.background },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.adminResponseLabel,
+                              { color: colors.primary },
+                            ]}
+                          >
+                            Support response
+                          </Text>
+                          <Text
+                            style={[
+                              styles.ticketResponse,
+                              { color: colors.textSecondary },
+                            ]}
+                          >
+                            {ticket.admin_response}
+                          </Text>
+                        </View>
                       ) : null}
                     </View>
-                    <View
-                      style={[
-                        styles.ticketStatus,
-                        {
-                          backgroundColor:
-                            ticket.status === "resolved" ||
-                            ticket.status === "closed"
-                              ? colors.disabledBackground
-                              : colors.background,
-                          borderColor: colors.divider,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.ticketStatusText,
-                          { color: colors.textSecondary },
-                        ]}
-                      >
-                        {statusLabel(ticket.status)}
-                      </Text>
-                    </View>
                   </View>
-                ))
-              : null}
-
-            {tickets.length > 0 ? (
-              <Pressable
-                onPress={loadTickets}
-                style={styles.refreshTicketsButton}
-              >
-                <Ionicons
-                  name="refresh-outline"
-                  size={17}
-                  color={colors.primary}
-                />
-                <Text
-                  style={[styles.refreshTicketsText, { color: colors.primary }]}
+                ))}
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void loadTickets()}
+                  style={styles.refreshTicketsButton}
                 >
-                  Refresh requests
-                </Text>
-              </Pressable>
-            ) : null}
+                  <Ionicons
+                    name="refresh-outline"
+                    size={17}
+                    color={colors.primary}
+                  />
+                  <Text
+                    style={[
+                      styles.refreshTicketsText,
+                      { color: colors.primary },
+                    ]}
+                  >
+                    Refresh requests
+                  </Text>
+                </Pressable>
+              </>
+            )}
           </View>
 
           <Text style={[styles.sectionTitle, { color: colors.textSecondary }]}>
@@ -1205,6 +1307,7 @@ export default function HelpSupportScreen() {
           </Text>
 
           <Pressable
+            accessibilityRole="button"
             onPress={() => setActiveArticleId("safety")}
             style={[
               styles.safetyCard,
@@ -1245,6 +1348,7 @@ export default function HelpSupportScreen() {
           </Pressable>
 
           <Pressable
+            accessibilityRole="button"
             onPress={() => setActiveArticleId("guidelines")}
             style={[
               styles.guidelineRow,
@@ -1285,22 +1389,19 @@ export default function HelpSupportScreen() {
           visible={ticketVisible}
           transparent
           animationType="slide"
-          onRequestClose={() => !ticketSubmitting && setTicketVisible(false)}
+          onRequestClose={closeTicketForm}
         >
           <KeyboardAvoidingView
             style={styles.modalRoot}
             behavior={Platform.OS === "ios" ? "padding" : "height"}
           >
-            <Pressable
-              style={styles.modalBackdrop}
-              onPress={() => !ticketSubmitting && setTicketVisible(false)}
-            />
+            <Pressable style={styles.modalBackdrop} onPress={closeTicketForm} />
 
             <View
               style={[styles.ticketSheet, { backgroundColor: colors.surface }]}
             >
               <View style={styles.sheetHeader}>
-                <View>
+                <View style={styles.sheetHeaderText}>
                   <Text
                     style={[styles.sheetTitle, { color: colors.textPrimary }]}
                   >
@@ -1316,9 +1417,11 @@ export default function HelpSupportScreen() {
                   </Text>
                 </View>
                 <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Close support request form"
                   hitSlop={8}
                   disabled={ticketSubmitting}
-                  onPress={() => setTicketVisible(false)}
+                  onPress={closeTicketForm}
                 >
                   <Ionicons
                     name="close"
@@ -1347,7 +1450,10 @@ export default function HelpSupportScreen() {
                     const selected = item.key === ticketCategory;
                     return (
                       <Pressable
+                        accessibilityRole="button"
+                        accessibilityState={{ selected }}
                         key={item.key}
+                        disabled={ticketSubmitting}
                         onPress={() => setTicketCategory(item.key)}
                         style={[
                           styles.categoryChip,
@@ -1389,6 +1495,8 @@ export default function HelpSupportScreen() {
                   placeholder="What do you need help with?"
                   placeholderTextColor={colors.disabledText}
                   maxLength={120}
+                  editable={!ticketSubmitting}
+                  returnKeyType="next"
                   style={[
                     styles.formInput,
                     {
@@ -1398,6 +1506,14 @@ export default function HelpSupportScreen() {
                     },
                   ]}
                 />
+                <Text
+                  style={[
+                    styles.characterCount,
+                    { color: colors.disabledText },
+                  ]}
+                >
+                  {ticketSubject.length}/120
+                </Text>
 
                 <Text
                   style={[styles.formLabel, { color: colors.textSecondary }]}
@@ -1410,6 +1526,7 @@ export default function HelpSupportScreen() {
                   placeholder="Describe what happened, what you expected and any useful details."
                   placeholderTextColor={colors.disabledText}
                   multiline
+                  editable={!ticketSubmitting}
                   textAlignVertical="top"
                   maxLength={4000}
                   style={[
@@ -1421,15 +1538,24 @@ export default function HelpSupportScreen() {
                     },
                   ]}
                 />
+                <Text
+                  style={[
+                    styles.characterCount,
+                    { color: colors.disabledText },
+                  ]}
+                >
+                  {ticketDescription.length}/4000
+                </Text>
 
                 <Pressable
-                  disabled={ticketSubmitting}
+                  accessibilityRole="button"
+                  disabled={ticketSubmitting || !currentUserId}
                   onPress={() => void submitTicket()}
                   style={[
                     styles.submitTicketButton,
                     {
                       backgroundColor: colors.primary,
-                      opacity: ticketSubmitting ? 0.7 : 1,
+                      opacity: ticketSubmitting || !currentUserId ? 0.65 : 1,
                     },
                   ]}
                 >
@@ -1445,15 +1571,26 @@ export default function HelpSupportScreen() {
                   )}
                 </Pressable>
 
-                <Text
-                  style={[
-                    styles.ticketPrivacyText,
-                    { color: colors.textSecondary },
-                  ]}
-                >
-                  Your request is associated with your 1Go account so support
-                  can follow up on it.
-                </Text>
+                {!currentUserId ? (
+                  <Text
+                    style={[
+                      styles.ticketPrivacyText,
+                      { color: colors.warning },
+                    ]}
+                  >
+                    Your account session is unavailable. Please sign in again.
+                  </Text>
+                ) : (
+                  <Text
+                    style={[
+                      styles.ticketPrivacyText,
+                      { color: colors.textSecondary },
+                    ]}
+                  >
+                    Your request is associated with your 1Go account so support
+                    can follow up on it.
+                  </Text>
+                )}
               </ScrollView>
             </View>
           </KeyboardAvoidingView>
@@ -1599,14 +1736,25 @@ const styles = StyleSheet.create({
     paddingHorizontal: 24,
     paddingVertical: 22,
   },
-  ticketsEmptyTitle: { marginTop: 9, fontSize: 14, fontWeight: "700" },
+  ticketsError: {
+    alignItems: "center",
+    paddingHorizontal: 20,
+    paddingVertical: 24,
+  },
+  ticketsEmptyTitle: {
+    marginTop: 9,
+    fontSize: 14,
+    fontWeight: "700",
+    textAlign: "center",
+  },
   ticketsEmptyDescription: {
     marginTop: 4,
     textAlign: "center",
     fontSize: 11,
-    lineHeight: 16,
+    lineHeight: 17,
   },
-  ticketsLoading: { paddingVertical: 20, alignItems: "center" },
+  ticketsLoading: { paddingVertical: 24, alignItems: "center", gap: 9 },
+  ticketLoadingText: { fontSize: 11 },
   smallPrimaryButton: {
     marginTop: 14,
     borderRadius: 11,
@@ -1630,7 +1778,12 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   ticketMeta: { marginTop: 4, fontSize: 10, lineHeight: 14 },
-  ticketResponse: { marginTop: 6, fontSize: 11, lineHeight: 16 },
+  ticketBadgesRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+    marginTop: 8,
+  },
   ticketStatus: {
     borderRadius: 10,
     borderWidth: 1,
@@ -1638,6 +1791,10 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   ticketStatusText: { fontSize: 10, fontWeight: "700" },
+  ticketPriority: { fontSize: 10 },
+  adminResponseBox: { marginTop: 10, padding: 10, borderRadius: 10 },
+  adminResponseLabel: { fontSize: 10, fontWeight: "800" },
+  ticketResponse: { marginTop: 4, fontSize: 11, lineHeight: 16 },
   refreshTicketsButton: {
     minHeight: 46,
     borderTopWidth: 1,
@@ -1728,6 +1885,7 @@ const styles = StyleSheet.create({
     alignItems: "flex-start",
     justifyContent: "space-between",
   },
+  sheetHeaderText: { flex: 1, paddingRight: 12 },
   sheetTitle: { fontSize: 18, fontWeight: "700" },
   sheetSubtitle: { marginTop: 4, fontSize: 12, lineHeight: 17 },
   ticketForm: { paddingTop: 20, paddingBottom: 16 },
@@ -1753,6 +1911,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 13,
     fontSize: 13,
   },
+  characterCount: { marginTop: 4, textAlign: "right", fontSize: 10 },
   formTextArea: {
     minHeight: 130,
     borderRadius: 13,

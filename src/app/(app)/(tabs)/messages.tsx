@@ -28,12 +28,16 @@ import { SafeAreaView } from "react-native-safe-area-context";
 
 import { Ionicons } from "@expo/vector-icons";
 
-import { router, useLocalSearchParams } from "expo-router";
+import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 
 import { themes, type ThemeColors } from "@/theme/colors";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
 import RoomThumbnail from "@/components/rooms/RoomThumbnail";
+
+type TimeFormatPreference = "12h" | "24h";
+
+let activeConversationTimeFormat: TimeFormatPreference = "12h";
 
 const STORAGE_BUCKET = "room-media";
 const MESSAGE_META_MARKER = "\u20631GO_META:";
@@ -47,6 +51,18 @@ const LIVE_RECENT_WINDOW_MS = 60 * 1000;
 const LIVE_MIN_MESSAGES_5M = 8;
 const LIVE_MIN_UNIQUE_USERS_5M = 3;
 const LIVE_MIN_MESSAGES_1M = 2;
+
+const SUGGESTED_ROOM_LIMIT = 10;
+const SUGGESTED_ROOM_CANDIDATE_LIMIT = 100;
+const MAX_ROOM_BEHAVIOUR_HISTORY = 300;
+const SUGGESTED_ROOM_REPEAT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Remember rooms shown in this app session so a pull-to-refresh can rotate
+ * through a larger recommendation pool instead of returning the same first
+ * ten rooms every time. This is a presentation cache, not a source of truth.
+ */
+const suggestedRoomSeenCache = new Map<string, Map<string, number>>();
 
 type ConversationPreference = {
   isArchived: boolean;
@@ -130,6 +146,7 @@ type SuggestedRoom = {
   people: string;
   status: "Live now" | "Starting soon" | "Active";
   category: string;
+  categoryId: string | null;
 };
 
 type PrivateConversation = {
@@ -204,14 +221,15 @@ function RoomThumbnailWithFallback({
         borderRadius: size / 2,
         overflow: "hidden",
         position: "relative",
-        backgroundColor: colors.surface,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: colors.disabledBackground,
       }}
     >
-      <Image
-        source={require("@/assets/images/icon.png")}
-        style={{ width: "100%", height: "100%" }}
-        resizeMode="cover"
-        fadeDuration={0}
+      <Ionicons
+        name="people-outline"
+        size={Math.max(22, Math.round(size * 0.46))}
+        color={colors.textSecondary}
       />
       {showLiveDot ? (
         <View
@@ -607,8 +625,9 @@ function formatConversationTimestamp(timestamp: number): string {
 
   if (sameDay) {
     return date.toLocaleTimeString(undefined, {
-      hour: "numeric",
+      hour: activeConversationTimeFormat === "24h" ? "2-digit" : "numeric",
       minute: "2-digit",
+      hour12: activeConversationTimeFormat === "12h",
     });
   }
 
@@ -855,6 +874,7 @@ export default function MessagesScreen() {
       : themes.electricAzure.light;
   const isDark = colorScheme === "dark";
   const { session } = useAuth();
+  const [, setTimeFormatPreference] = useState<TimeFormatPreference>("12h");
   const params = useLocalSearchParams<{
     tab?: string | string[];
     filter?: string | string[];
@@ -884,6 +904,9 @@ export default function MessagesScreen() {
 
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isRefreshingSuggestedRooms, setIsRefreshingSuggestedRooms] =
+    useState(false);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
 
   const [forwardPayload, setForwardPayload] = useState<ForwardPayload | null>(
     null,
@@ -896,6 +919,7 @@ export default function MessagesScreen() {
 
   const currentUserId = session?.userId ?? null;
   const userIdRef = useRef<string | null>(currentUserId);
+  const suggestedRoomRequestVersionRef = useRef(0);
   const joinedRoomIdsRef = useRef<Set<string>>(new Set());
   const privateChatIdsRef = useRef<Set<string>>(new Set());
   const realtimeChannelRef = useRef<any>(null);
@@ -958,6 +982,100 @@ export default function MessagesScreen() {
   useEffect(() => {
     userIdRef.current = currentUserId;
   }, [currentUserId]);
+
+  // Keep the Messages notification badge in sync with the same unread
+  // notifications query and realtime updates used by the For You header.
+  const loadUnreadNotificationCount = useCallback(async () => {
+    if (!currentUserId) {
+      setUnreadNotificationCount(0);
+      return;
+    }
+
+    const { count, error } = await (supabase as any)
+      .from("notifications")
+      .select("id", { count: "exact", head: true })
+      .eq("user_id", currentUserId)
+      .is("read_at", null);
+
+    if (error) {
+      console.warn(
+        "[1Go Messages] Unread notification count unavailable:",
+        error.message,
+      );
+      return;
+    }
+
+    setUnreadNotificationCount(count ?? 0);
+  }, [currentUserId]);
+
+  useEffect(() => {
+    if (!currentUserId) {
+      setUnreadNotificationCount(0);
+      return;
+    }
+
+    void loadUnreadNotificationCount();
+
+    const channel = supabase
+      .channel(`messages-notifications-${currentUserId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "notifications",
+          filter: `user_id=eq.${currentUserId}`,
+        },
+        () => void loadUnreadNotificationCount(),
+      )
+      .subscribe();
+
+    const fallbackPoll = setInterval(() => {
+      void loadUnreadNotificationCount();
+    }, 45000);
+
+    return () => {
+      clearInterval(fallbackPoll);
+      void supabase.removeChannel(channel);
+    };
+  }, [currentUserId, loadUnreadNotificationCount]);
+
+  // Recheck immediately whenever Messages becomes the active screen. The
+  // realtime subscription and fallback poll keep it updated while mounted,
+  // while this focus refresh prevents a stale badge after returning from
+  // Notifications or switching back to the Messages tab.
+  useFocusEffect(
+    useCallback(() => {
+      void loadUnreadNotificationCount();
+      return undefined;
+    }, [loadUnreadNotificationCount]),
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      void (async () => {
+        try {
+          const { data, error } = await supabase.auth.getUser();
+          if (error) throw error;
+          const savedFormat: TimeFormatPreference =
+            data.user?.user_metadata?.time_format === "24h" ? "24h" : "12h";
+          if (active) {
+            activeConversationTimeFormat = savedFormat;
+            setTimeFormatPreference(savedFormat);
+          }
+        } catch (error) {
+          console.warn(
+            "[1Go Messages] Time format preference unavailable:",
+            error,
+          );
+        }
+      })();
+      return () => {
+        active = false;
+      };
+    }, []),
+  );
 
   useEffect(() => {
     joinedRoomIdsRef.current = new Set(joinedRooms.map((room) => room.id));
@@ -1262,170 +1380,505 @@ export default function MessagesScreen() {
   );
 
   /* ==========================================================
-     LOAD SUGGESTED ROOMS
+     LOAD PERSONALIZED / ROTATING SUGGESTED ROOMS
   ========================================================== */
 
   const loadSuggestedRooms = useCallback(
-    async (joinedRoomIds: Set<string>) => {
-      const { data, error } = await supabase.rpc("get_recommended_rooms", {
-        p_limit: 10,
-      });
+    async (joinedRoomIds: Set<string>, rotate = false) => {
+      const requestVersion = ++suggestedRoomRequestVersionRef.current;
+      const behaviouralDb = supabase as any;
+      const userId = currentUserId;
 
-      // Discover uses get_discover_rooms for the authoritative participant
-      // count. Reuse those counts here because get_recommended_rooms may omit
-      // current_participants from its recommendation rows. This lookup is
-      // deliberately isolated so a count lookup failure cannot block rooms.
-      const discoverParticipantCounts = new Map<string, number>();
-      try {
-        const { data: discoverRoomRows, error: discoverRoomsError } = await (
-          supabase as any
-        ).rpc("get_discover_rooms", {
-          p_limit: 30,
-        });
+      // Fetch a broad candidate pool. The discovery RPC supplies authoritative
+      // participant counts, while the recommended RPC may include extra room
+      // metadata. The client combines both before applying personal ranking.
+      const [
+        recommendedResult,
+        discoverResult,
+        interestsResult,
+        membershipResult,
+        roomMessageResult,
+      ] = await Promise.all([
+        behaviouralDb.rpc("get_recommended_rooms", {
+          p_limit: SUGGESTED_ROOM_CANDIDATE_LIMIT,
+        }),
+        behaviouralDb.rpc("get_discover_rooms", {
+          p_limit: SUGGESTED_ROOM_CANDIDATE_LIMIT,
+        }),
+        userId
+          ? behaviouralDb
+              .from("user_interests")
+              .select("interest_id")
+              .eq("user_id", userId)
+              .limit(100)
+          : Promise.resolve({ data: [], error: null }),
+        userId
+          ? behaviouralDb
+              .from("room_members")
+              .select("*")
+              .eq("user_id", userId)
+              .limit(MAX_ROOM_BEHAVIOUR_HISTORY)
+          : Promise.resolve({ data: [], error: null }),
+        userId
+          ? behaviouralDb
+              .from("room_messages")
+              .select("room_id, created_at")
+              .eq("sender_id", userId)
+              .is("deleted_at", null)
+              .order("created_at", { ascending: false })
+              .limit(MAX_ROOM_BEHAVIOUR_HISTORY)
+          : Promise.resolve({ data: [], error: null }),
+      ]);
 
-        if (discoverRoomsError) {
-          console.warn(
-            "[1Go Messages] Discover room-count lookup failed:",
-            discoverRoomsError,
-          );
-        } else if (Array.isArray(discoverRoomRows)) {
-          for (const raw of discoverRoomRows) {
-            if (!isRecord(raw)) continue;
-
-            const roomId = getString(raw, ["id", "room_id"]);
-            const participantCount = getNumber(
-              raw,
-              ["current_participants", "participants"],
-              Number.NaN,
-            );
-
-            if (roomId && Number.isFinite(participantCount)) {
-              discoverParticipantCounts.set(roomId, participantCount);
-            }
-          }
-        }
-      } catch (discoverRoomsError) {
+      if (interestsResult.error) {
         console.warn(
-          "[1Go Messages] Discover room-count lookup failed:",
-          discoverRoomsError,
+          "[1Go Messages] User interest history unavailable:",
+          interestsResult.error.message,
+        );
+      }
+      if (membershipResult.error) {
+        console.warn(
+          "[1Go Messages] Room membership history unavailable:",
+          membershipResult.error.message,
+        );
+      }
+      if (roomMessageResult.error) {
+        console.warn(
+          "[1Go Messages] Room participation history unavailable:",
+          roomMessageResult.error.message,
+        );
+      }
+      if (recommendedResult.error) {
+        console.warn(
+          "[1Go Messages] Recommended rooms RPC failed:",
+          recommendedResult.error.message,
+        );
+      }
+      if (discoverResult.error) {
+        console.warn(
+          "[1Go Messages] Discover rooms RPC failed:",
+          discoverResult.error.message,
         );
       }
 
-      let rows: DynamicRecord[];
+      const interestIds = new Set<string>(
+        (interestsResult.data ?? [])
+          .map((row: DynamicRecord) => getString(row, ["interest_id"]))
+          .filter((value: string | null): value is string => Boolean(value)),
+      );
 
-      if (error) {
-        console.warn("[1Go Messages] Recommended rooms RPC failed:", error);
+      const membershipRows: DynamicRecord[] = (
+        membershipResult.data ?? []
+      ).filter(isRecord);
+      const roomMessageRows: DynamicRecord[] = (
+        roomMessageResult.data ?? []
+      ).filter(isRecord);
 
+      const membershipByRoom = new Map<
+        string,
+        { active: boolean; count: number; latestActivity: number }
+      >();
+      for (const row of membershipRows) {
+        const roomId = getString(row, ["room_id"]);
+        if (!roomId) continue;
+        const existing = membershipByRoom.get(roomId) ?? {
+          active: false,
+          count: 0,
+          latestActivity: 0,
+        };
+        const status = (getString(row, ["status"]) ?? "").toLowerCase();
+        existing.active = existing.active || status === "active";
+        existing.count += 1;
+        existing.latestActivity = Math.max(
+          existing.latestActivity,
+          getDateValue(row, ["joined_at", "created_at", "updated_at"]),
+        );
+        membershipByRoom.set(roomId, existing);
+      }
+
+      const authoredMessagesByRoom = new Map<string, number>();
+      for (const row of roomMessageRows) {
+        const roomId = getString(row, ["room_id"]);
+        if (!roomId) continue;
+        authoredMessagesByRoom.set(
+          roomId,
+          (authoredMessagesByRoom.get(roomId) ?? 0) + 1,
+        );
+      }
+
+      const recommendedRows: DynamicRecord[] = Array.isArray(
+        recommendedResult.data,
+      )
+        ? recommendedResult.data.filter(isRecord)
+        : [];
+      const discoverRows: DynamicRecord[] = Array.isArray(discoverResult.data)
+        ? discoverResult.data.filter(isRecord)
+        : [];
+
+      // Merge by room ID without allowing nullable fields from one RPC to erase
+      // useful values returned by the other RPC.
+      const candidateById = new Map<string, DynamicRecord>();
+      const addCandidate = (row: DynamicRecord) => {
+        const roomId = getString(row, ["id", "room_id"]);
+        if (!roomId) return;
+        const merged = { ...(candidateById.get(roomId) ?? {}) };
+        for (const [key, value] of Object.entries(row)) {
+          if (value !== null && value !== undefined && value !== "") {
+            merged[key] = value;
+          }
+        }
+        merged.id = roomId;
+        candidateById.set(roomId, merged);
+      };
+      // Reserve part of the pool for discovery results so a popular-room
+      // recommendation list cannot crowd out new rooms before rotation.
+      recommendedRows.slice(0, 50).forEach(addCandidate);
+      discoverRows.forEach(addCandidate);
+      recommendedRows.slice(50).forEach(addCandidate);
+
+      // Older installations or restricted RPC permissions may not return a
+      // useful candidate list. Fall back to the public active rooms table.
+      if (candidateById.size < 20) {
         const { data: fallbackRooms, error: fallbackError } = await supabase
           .from("rooms")
           .select("*")
           .eq("status", "active")
           .eq("visibility", "public")
           .order("current_participants", { ascending: false })
-          .limit(10);
+          .limit(SUGGESTED_ROOM_CANDIDATE_LIMIT);
 
         if (fallbackError) {
-          throw fallbackError;
-        }
-
-        rows = (fallbackRooms ?? []) as unknown as DynamicRecord[];
-      } else {
-        rows = (data ?? []) as unknown as DynamicRecord[];
-      }
-
-      const normalizedRows = rows
-        .map(normalizeSuggestedRoom)
-        .filter((room) => room.id.length > 0 && !joinedRoomIds.has(room.id));
-
-      // Use the canonical rooms table for images, exactly like the All
-      // conversations list. The recommendations RPC can return a different
-      // shape, so its image field alone is not a reliable source.
-      const suggestedRoomIds = normalizedRows.map((room) => room.id);
-      const canonicalRoomImageMap = new Map<string, string>();
-      const canonicalRoomParticipantCounts = new Map<string, number>();
-      let canonicalRoomRowsLoaded = false;
-
-      if (suggestedRoomIds.length > 0) {
-        const { data: canonicalRooms, error: canonicalRoomsError } =
-          await supabase.from("rooms").select("*").in("id", suggestedRoomIds);
-
-        if (canonicalRoomsError) {
           console.warn(
-            "[1Go Messages] Suggested room image lookup failed:",
-            canonicalRoomsError,
+            "[1Go Messages] Public room fallback failed:",
+            fallbackError.message,
           );
         } else {
-          canonicalRoomRowsLoaded = true;
-
-          await Promise.all(
-            ((canonicalRooms ?? []) as unknown as DynamicRecord[]).map(
-              async (raw) => {
-                const roomId = getString(raw, ["id"]);
-                if (!roomId) return;
-
-                const participantCount = getNumber(
-                  raw,
-                  ["current_participants", "participants"],
-                  Number.NaN,
-                );
-                if (Number.isFinite(participantCount)) {
-                  canonicalRoomParticipantCounts.set(roomId, participantCount);
-                }
-
-                // This is the same field lookup and storage resolution used
-                // by the regular All rooms list above.
-                const roomImage = await resolveStorageImage(
-                  getOptionalImageUrl(raw),
-                  STORAGE_BUCKET,
-                );
-
-                if (roomImage) {
-                  canonicalRoomImageMap.set(roomId, roomImage);
-                }
-              },
-            ),
-          );
+          (fallbackRooms ?? []).filter(isRecord).forEach(addCandidate);
         }
       }
 
-      const baseNormalized: SuggestedRoom[] = await Promise.all(
-        normalizedRows.map(async (room) => {
+      const candidateIds = Array.from(candidateById.keys())
+        .filter((roomId) => !joinedRoomIds.has(roomId))
+        .slice(0, SUGGESTED_ROOM_CANDIDATE_LIMIT);
+
+      if (candidateIds.length === 0) {
+        if (requestVersion !== suggestedRoomRequestVersionRef.current) return;
+        setSuggestedRooms([]);
+        if (userId) {
+          const cached = messagesCenterCache.get(userId);
+          if (cached) {
+            messagesCenterCache.set(userId, {
+              ...cached,
+              suggestedRooms: [],
+              cachedAt: Date.now(),
+            });
+          }
+        }
+        return;
+      }
+
+      // Load canonical room records for category IDs, visibility, images and
+      // participant counts. Only the final ten rooms have image URLs resolved.
+      const [canonicalResult, interestNamesResult] = await Promise.all([
+        supabase.from("rooms").select("*").in("id", candidateIds),
+        interestIds.size
+          ? behaviouralDb
+              .from("interests")
+              .select("id, name")
+              .in("id", Array.from(interestIds))
+          : Promise.resolve({ data: [], error: null }),
+      ]);
+
+      const canonicalById = new Map<string, DynamicRecord>();
+      if (canonicalResult.error) {
+        console.warn(
+          "[1Go Messages] Canonical suggested room lookup failed:",
+          canonicalResult.error.message,
+        );
+      } else {
+        (canonicalResult.data ?? []).filter(isRecord).forEach((row) => {
+          const roomId = getString(row, ["id"]);
+          if (roomId) canonicalById.set(roomId, row);
+        });
+      }
+
+      const discoverParticipantCounts = new Map<string, number>();
+      for (const row of discoverRows) {
+        const roomId = getString(row, ["id", "room_id"]);
+        const count = getNumber(
+          row,
+          ["current_participants", "participants"],
+          Number.NaN,
+        );
+        if (roomId && Number.isFinite(count)) {
+          discoverParticipantCounts.set(roomId, count);
+        }
+      }
+
+      const interestNameKeys = new Set<string>();
+      if (interestNamesResult.error) {
+        console.warn(
+          "[1Go Messages] Interest names unavailable for room matching:",
+          interestNamesResult.error.message,
+        );
+      } else {
+        for (const row of interestNamesResult.data ?? []) {
+          if (!isRecord(row)) continue;
+          const key = normalizeRecommendationCategory(getString(row, ["name"]));
+          if (key) interestNameKeys.add(key);
+        }
+      }
+
+      const historyRoomIds = Array.from(
+        new Set([...membershipByRoom.keys(), ...authoredMessagesByRoom.keys()]),
+      ).slice(0, MAX_ROOM_BEHAVIOUR_HISTORY);
+
+      const historyRoomsResult = historyRoomIds.length
+        ? await supabase.from("rooms").select("*").in("id", historyRoomIds)
+        : { data: [], error: null };
+      if (historyRoomsResult.error) {
+        console.warn(
+          "[1Go Messages] Past room categories unavailable:",
+          historyRoomsResult.error.message,
+        );
+      }
+
+      const categoryPreferenceWeights = new Map<string, number>();
+      const addCategoryPreference = (room: DynamicRecord, weight: number) => {
+        const categoryId = getString(room, [
+          "category_id",
+          "interest_id",
+          "topic_id",
+        ]);
+        const categoryName = getString(room, [
+          "category_name",
+          "category",
+          "topic_name",
+        ]);
+        if (categoryId) {
+          const key = `id:${categoryId}`;
+          categoryPreferenceWeights.set(
+            key,
+            (categoryPreferenceWeights.get(key) ?? 0) + weight,
+          );
+        }
+        const normalizedName = normalizeRecommendationCategory(categoryName);
+        if (normalizedName) {
+          const key = `name:${normalizedName}`;
+          categoryPreferenceWeights.set(
+            key,
+            (categoryPreferenceWeights.get(key) ?? 0) + weight,
+          );
+        }
+      };
+
+      for (const raw of (historyRoomsResult.data ?? []).filter(isRecord)) {
+        const roomId = getString(raw, ["id"]);
+        if (!roomId) continue;
+        const membership = membershipByRoom.get(roomId);
+        const messageCount = authoredMessagesByRoom.get(roomId) ?? 0;
+        const membershipWeight = membership ? (membership.active ? 5 : 2) : 0;
+        const participationWeight = Math.min(10, messageCount * 0.7);
+        const totalWeight = membershipWeight + participationWeight;
+        if (totalWeight > 0) addCategoryPreference(raw, totalWeight);
+      }
+
+      const now = Date.now();
+      const rankedCandidates = candidateIds
+        .map((roomId) => {
+          const candidate = candidateById.get(roomId) ?? {};
+          const canonical = canonicalById.get(roomId) ?? {};
+          const raw: DynamicRecord = { ...candidate };
+          for (const [key, value] of Object.entries(canonical)) {
+            if (value !== null && value !== undefined && value !== "") {
+              raw[key] = value;
+            }
+          }
+
+          const visibility = (
+            getString(raw, ["visibility"]) ?? "public"
+          ).toLowerCase();
+          const rawStatus = (
+            getString(raw, ["status"]) ?? "active"
+          ).toLowerCase();
+          if (
+            visibility !== "public" ||
+            [
+              "deleted",
+              "archived",
+              "cancelled",
+              "canceled",
+              "ended",
+              "inactive",
+              "private",
+            ].includes(rawStatus)
+          ) {
+            return null;
+          }
+
+          const normalizedRoom = normalizeSuggestedRoom(raw);
+          if (!normalizedRoom.id) return null;
+
+          const categoryId = normalizedRoom.categoryId;
+          const categoryKey = normalizeRecommendationCategory(
+            normalizedRoom.category,
+          );
+          const matchingInterestName =
+            categoryKey &&
+            Array.from(interestNameKeys).some(
+              (interestKey) =>
+                interestKey === categoryKey ||
+                (interestKey.length >= 4 &&
+                  categoryKey.includes(interestKey)) ||
+                (categoryKey.length >= 4 && interestKey.includes(categoryKey)),
+            );
+          const explicitInterestScore =
+            (categoryId && interestIds.has(categoryId) ? 18 : 0) +
+            (matchingInterestName ? 14 : 0);
+          const idPreferenceWeight = categoryId
+            ? (categoryPreferenceWeights.get(`id:${categoryId}`) ?? 0)
+            : 0;
+          const namePreferenceWeight = categoryKey
+            ? (categoryPreferenceWeights.get(`name:${categoryKey}`) ?? 0)
+            : 0;
+          const learnedCategoryScore = Math.min(
+            20,
+            Math.log2(1 + idPreferenceWeight + namePreferenceWeight) * 5,
+          );
+
+          const previousMembership = membershipByRoom.get(roomId);
+          const previousRoomMessages = authoredMessagesByRoom.get(roomId) ?? 0;
+          const previousRoomActivityScore = Math.min(
+            7,
+            (previousMembership ? 1.5 : 0) + previousRoomMessages * 0.2,
+          );
           const participantCount =
-            discoverParticipantCounts.get(room.id) ??
-            canonicalRoomParticipantCounts.get(room.id);
+            discoverParticipantCounts.get(roomId) ??
+            getNumber(raw, ["current_participants", "participants"]);
+          const popularityScore = Math.min(
+            5,
+            Math.log2(1 + Math.max(0, participantCount)),
+          );
+          const createdAt = getDateValue(raw, ["created_at", "updated_at"]);
+          const ageDays = createdAt
+            ? Math.max(0, (now - createdAt) / (24 * 60 * 60 * 1000))
+            : 30;
+          const freshnessScore = Math.max(0, 4 - ageDays / 7);
+          const liveOrUpcomingScore =
+            normalizeSuggestedRoom(raw).status === "Live now"
+              ? 2.5
+              : normalizeSuggestedRoom(raw).status === "Starting soon"
+                ? 1.5
+                : 0;
+          const refreshVariation = rotate ? Math.random() * 2.25 : 0;
+          const score =
+            explicitInterestScore +
+            learnedCategoryScore +
+            previousRoomActivityScore +
+            popularityScore +
+            freshnessScore +
+            liveOrUpcomingScore +
+            refreshVariation;
 
           return {
-            ...room,
-            people:
-              participantCount === undefined
-                ? room.people
-                : formatSuggestedPeopleCount(participantCount),
-            imageUrl: canonicalRoomRowsLoaded
-              ? (canonicalRoomImageMap.get(room.id) ?? null)
-              : await resolveStorageImage(room.imageUrl, STORAGE_BUCKET),
+            room: normalizedRoom,
+            raw,
+            score,
+            participantCount,
           };
+        })
+        .filter(
+          (
+            item,
+          ): item is {
+            room: SuggestedRoom;
+            raw: DynamicRecord;
+            score: number;
+            participantCount: number;
+          } => Boolean(item),
+        )
+        .sort((a, b) => b.score - a.score);
+
+      const seenAtByRoom = userId
+        ? (suggestedRoomSeenCache.get(userId) ?? new Map<string, number>())
+        : new Map<string, number>();
+      if (userId && !suggestedRoomSeenCache.has(userId)) {
+        suggestedRoomSeenCache.set(userId, seenAtByRoom);
+      }
+
+      let selectedCandidates = rankedCandidates;
+      if (rotate && userId) {
+        const unseen = rankedCandidates.filter((item) => {
+          const seenAt = seenAtByRoom.get(item.room.id) ?? 0;
+          return !seenAt || now - seenAt > SUGGESTED_ROOM_REPEAT_WINDOW_MS;
+        });
+        const previouslyShown = rankedCandidates
+          .filter((item) => !unseen.includes(item))
+          .sort(
+            (a, b) =>
+              (seenAtByRoom.get(a.room.id) ?? 0) -
+                (seenAtByRoom.get(b.room.id) ?? 0) || b.score - a.score,
+          );
+        selectedCandidates = [...unseen, ...previouslyShown];
+      }
+
+      const selected = selectedCandidates.slice(0, SUGGESTED_ROOM_LIMIT);
+      const selectedIds = selected.map((item) => item.room.id);
+      const imageMap = new Map<string, string>();
+      await Promise.all(
+        selected.map(async (item) => {
+          const imageUrl = await resolveStorageImage(
+            getOptionalImageUrl(item.raw),
+            STORAGE_BUCKET,
+          );
+          if (imageUrl) imageMap.set(item.room.id, imageUrl);
         }),
       );
 
-      const liveMetrics = await loadRoomLiveMetrics(
-        baseNormalized.map((room) => room.id),
-      );
-      const normalized: SuggestedRoom[] = baseNormalized.map((room) => ({
-        ...room,
-        status: (liveMetrics.get(room.id)
+      const liveMetrics = await loadRoomLiveMetrics(selectedIds);
+      const normalized: SuggestedRoom[] = selected.map((item) => ({
+        ...item.room,
+        imageUrl: imageMap.get(item.room.id) ?? null,
+        people: formatSuggestedPeopleCount(
+          item.participantCount ||
+            getNumber(item.raw, ["current_participants", "participants"]),
+        ),
+        status: (liveMetrics.get(item.room.id)
           ? "Live now"
-          : room.status === "Starting soon"
+          : item.room.status === "Starting soon"
             ? "Starting soon"
             : "Active") as SuggestedRoom["status"],
       }));
 
+      // Ignore older background requests if a newer refresh completed first.
+      if (requestVersion !== suggestedRoomRequestVersionRef.current) return;
+
+      // Mark this page of suggestions as shown. On the next explicit refresh,
+      // unseen rooms are preferred until the candidate pool has been explored.
+      if (userId) {
+        for (const room of normalized) {
+          seenAtByRoom.set(room.id, now);
+        }
+        for (const [roomId, seenAt] of seenAtByRoom) {
+          if (now - seenAt > 7 * SUGGESTED_ROOM_REPEAT_WINDOW_MS) {
+            seenAtByRoom.delete(roomId);
+          }
+        }
+        while (seenAtByRoom.size > 300) {
+          const oldest = Array.from(seenAtByRoom.entries()).sort(
+            (a, b) => a[1] - b[1],
+          )[0];
+          if (!oldest) break;
+          seenAtByRoom.delete(oldest[0]);
+        }
+      }
+
       setSuggestedRooms(normalized);
 
-      if (currentUserId) {
-        const cached = messagesCenterCache.get(currentUserId);
-
+      if (userId) {
+        const cached = messagesCenterCache.get(userId);
         if (cached) {
-          messagesCenterCache.set(currentUserId, {
+          messagesCenterCache.set(userId, {
             ...cached,
             suggestedRooms: normalized,
             cachedAt: Date.now(),
@@ -1634,12 +2087,7 @@ export default function MessagesScreen() {
           getString(chatRecord ?? {}, ["name"]) ??
           "1Go User";
 
-        const senderLabel =
-          latestSenderId === userId
-            ? "You"
-            : latestSenderId && latestSenderId === otherUserId
-              ? resolvedName
-              : null;
+        const senderLabel = latestSenderId === userId ? "You" : null;
 
         const privateSearchText = [
           resolvedName,
@@ -1740,11 +2188,20 @@ export default function MessagesScreen() {
 
         setIsLoading(false);
 
-        // Suggested rooms are secondary content. They should never delay the
-        // conversation list from becoming usable.
-        void loadSuggestedRooms(joinedRoomIds).catch((error) => {
-          console.warn("[1Go Messages] Suggested room load failed:", error);
-        });
+        // Keep initial/background loading progressive, but complete the room
+        // recommendation rotation before ending a pull-to-refresh gesture.
+        if (mode === "refresh") {
+          await loadSuggestedRooms(joinedRoomIds, true).catch((error) => {
+            console.warn(
+              "[1Go Messages] Suggested room refresh failed:",
+              error,
+            );
+          });
+        } else {
+          void loadSuggestedRooms(joinedRoomIds, false).catch((error) => {
+            console.warn("[1Go Messages] Suggested room load failed:", error);
+          });
+        }
       } catch (error) {
         console.error("[1Go Messages] Failed to load message center:", error);
 
@@ -1761,6 +2218,26 @@ export default function MessagesScreen() {
     },
     [session?.userId, loadJoinedRooms, loadPrivateMessages, loadSuggestedRooms],
   );
+
+  const refreshSuggestedRooms = useCallback(async () => {
+    if (!currentUserId || isRefreshingSuggestedRooms) return;
+    setIsRefreshingSuggestedRooms(true);
+    try {
+      await loadSuggestedRooms(
+        new Set(joinedRooms.map((room) => room.id)),
+        true,
+      );
+    } catch (error) {
+      console.warn("[1Go Messages] Could not refresh suggested rooms:", error);
+    } finally {
+      setIsRefreshingSuggestedRooms(false);
+    }
+  }, [
+    currentUserId,
+    isRefreshingSuggestedRooms,
+    joinedRooms,
+    loadSuggestedRooms,
+  ]);
 
   useEffect(() => {
     const userId = session?.userId;
@@ -2844,7 +3321,7 @@ export default function MessagesScreen() {
                 ]}
               >
                 <Text style={styles.headerUnreadText}>
-                  {totalUnread > 99 ? "99+" : totalUnread}
+                  {totalUnread > 999 ? "999+" : totalUnread}
                 </Text>
               </View>
             ) : null}
@@ -2852,9 +3329,9 @@ export default function MessagesScreen() {
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Open notifications"
+            accessibilityLabel={`${unreadNotificationCount} unread notifications`}
             hitSlop={8}
-            onPress={() => router.push("/(app)/notifications" as any)}
+            onPress={() => router.push("/(app)/notification" as any)}
             style={[
               styles.notificationButton,
               {
@@ -2865,9 +3342,18 @@ export default function MessagesScreen() {
           >
             <Ionicons
               name="notifications-outline"
-              size={22}
+              size={25}
               color={colors.textPrimary}
             />
+            {unreadNotificationCount > 0 ? (
+              <View style={styles.notificationBadge}>
+                <Text style={styles.notificationBadgeText}>
+                  {unreadNotificationCount > 99
+                    ? "99+"
+                    : unreadNotificationCount}
+                </Text>
+              </View>
+            ) : null}
           </Pressable>
         </View>
 
@@ -2994,7 +3480,7 @@ export default function MessagesScreen() {
               <FilterButton
                 label={
                   totalUnread > 0
-                    ? `Unread ${totalUnread > 99 ? "99+" : totalUnread}`
+                    ? `Unread ${totalUnread > 999 ? "999+" : totalUnread}`
                     : "Unread"
                 }
                 active={conversationFilter === "unread"}
@@ -3264,12 +3750,16 @@ export default function MessagesScreen() {
                 colors={colors}
                 suggestedRooms={suggestedRooms}
                 onRoomPress={handleRoomPress}
+                onRefreshSuggestedRooms={refreshSuggestedRooms}
+                refreshingSuggestions={
+                  isRefreshingSuggestedRooms || isRefreshing
+                }
               />
             ) : !query ? (
               <EmptyFilteredState colors={colors} filter={conversationFilter} />
             ) : null}
 
-            {activeTab === "all" &&
+            {(activeTab === "all" || activeTab === "rooms") &&
             conversationFilter === "all" &&
             combinedConversations.length > 0 &&
             suggestedRooms.length > 0 &&
@@ -3279,6 +3769,8 @@ export default function MessagesScreen() {
                 rooms={suggestedRooms}
                 colors={colors}
                 onRoomPress={handleRoomPress}
+                onRefresh={refreshSuggestedRooms}
+                refreshing={isRefreshingSuggestedRooms || isRefreshing}
               />
             ) : null}
           </ScrollView>
@@ -3393,7 +3885,7 @@ function MessageStatus({
     <Ionicons
       name={double ? "checkmark-done-outline" : "checkmark-outline"}
       size={15}
-      color={read ? colors.primary : colors.textSecondary}
+      color={read ? colors.recipient : colors.textSecondary}
       style={styles.messageStatusIcon}
     />
   );
@@ -3621,7 +4113,7 @@ function RoomConversationRow({
             style={[styles.unreadBadge, { backgroundColor: colors.primary }]}
           >
             <Text style={styles.unreadText}>
-              {room.unread > 99 ? "99+" : room.unread}
+              {room.unread > 999 ? "999+" : room.unread}
             </Text>
           </View>
         ) : null}
@@ -3686,18 +4178,20 @@ function PrivateMessageRow({
           },
         ]}
       >
-        <Image
-          source={
-            message.profilePhotoUrl
-              ? {
-                  uri: message.profilePhotoUrl,
-                }
-              : require("@/assets/images/icon.png")
-          }
-          style={styles.privateAvatarImage}
-          resizeMode="cover"
-          fadeDuration={0}
-        />
+        {message.profilePhotoUrl ? (
+          <Image
+            source={{ uri: message.profilePhotoUrl }}
+            style={styles.privateAvatarImage}
+            resizeMode="cover"
+            fadeDuration={0}
+          />
+        ) : (
+          <Ionicons
+            name="person-outline"
+            size={25}
+            color={colors.textSecondary}
+          />
+        )}
       </View>
 
       <View
@@ -3791,7 +4285,7 @@ function PrivateMessageRow({
             style={[styles.unreadBadge, { backgroundColor: colors.primary }]}
           >
             <Text style={styles.unreadText}>
-              {message.unread > 99 ? "99+" : message.unread}
+              {message.unread > 999 ? "999+" : message.unread}
             </Text>
           </View>
         ) : null}
@@ -3808,10 +4302,14 @@ function EmptyMessageHub({
   colors,
   suggestedRooms,
   onRoomPress,
+  onRefreshSuggestedRooms,
+  refreshingSuggestions,
 }: {
   colors: ThemeColors;
   suggestedRooms: SuggestedRoom[];
   onRoomPress: (roomId: string) => void;
+  onRefreshSuggestedRooms: () => void;
+  refreshingSuggestions: boolean;
 }) {
   return (
     <View>
@@ -3860,6 +4358,8 @@ function EmptyMessageHub({
           rooms={suggestedRooms}
           colors={colors}
           onRoomPress={onRoomPress}
+          onRefresh={onRefreshSuggestedRooms}
+          refreshing={refreshingSuggestions}
         />
       )}
     </View>
@@ -4081,10 +4581,14 @@ function SuggestedRoomsSection({
   rooms,
   colors,
   onRoomPress,
+  onRefresh,
+  refreshing,
 }: {
   rooms: SuggestedRoom[];
   colors: ThemeColors;
   onRoomPress: (roomId: string) => void;
+  onRefresh: () => void;
+  refreshing: boolean;
 }) {
   return (
     <View style={styles.suggestedSection}>
@@ -4109,11 +4613,32 @@ function SuggestedRoomsSection({
               },
             ]}
           >
-            Conversations you may want to join.
+            Based on your interests and the rooms you spend time in.
           </Text>
         </View>
 
-        <Ionicons name="sparkles-outline" size={19} color={colors.primary} />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Show different room recommendations"
+          disabled={refreshing}
+          onPress={onRefresh}
+          hitSlop={8}
+          style={({ pressed }) => [
+            styles.suggestedRefreshAction,
+            { opacity: refreshing ? 0.5 : pressed ? 0.65 : 1 },
+          ]}
+        >
+          <Ionicons
+            name={refreshing ? "sync" : "refresh-outline"}
+            size={16}
+            color={colors.primary}
+          />
+          <Text
+            style={[styles.suggestedRefreshText, { color: colors.primary }]}
+          >
+            {refreshing ? "Loading" : "Refresh"}
+          </Text>
+        </Pressable>
       </View>
 
       {rooms.map((room) => {
@@ -4239,6 +4764,17 @@ function formatSuggestedPeopleCount(value: number): string {
   return `${formattedCount} ${count === 1 ? "person" : "people"}`;
 }
 
+function normalizeRecommendationCategory(value: unknown): string {
+  return typeof value === "string"
+    ? value
+        .trim()
+        .toLowerCase()
+        .replace(/&/g, "and")
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim()
+    : "";
+}
+
 function normalizeSuggestedRoom(raw: DynamicRecord): SuggestedRoom {
   const startTime = getDateValue(raw, ["start_time"]);
   const expiresAt = getDateValue(raw, ["expires_at"]);
@@ -4255,13 +4791,16 @@ function normalizeSuggestedRoom(raw: DynamicRecord): SuggestedRoom {
   const people = getNumber(raw, ["current_participants", "participants"]);
 
   return {
-    id: getString(raw, ["id"]) ?? "",
+    id: getString(raw, ["id", "room_id"]) ?? "",
     name: getString(raw, ["name", "title"]) ?? "1Go Room",
     description: getString(raw, ["description"]) ?? "",
     imageUrl: getOptionalImageUrl(raw),
     people: `${people} ${people === 1 ? "person" : "people"}`,
     status,
-    category: getString(raw, ["category_name", "category"]) ?? "Community",
+    category:
+      getString(raw, ["category_name", "category", "topic_name"]) ??
+      "Community",
+    categoryId: getString(raw, ["category_id", "interest_id", "topic_id"]),
   };
 }
 
@@ -4292,6 +4831,29 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+    position: "relative",
+  },
+
+  notificationBadge: {
+    position: "absolute",
+    top: 1,
+    right: 0,
+    minWidth: 17,
+    height: 17,
+    paddingHorizontal: 4,
+    borderRadius: 9,
+    backgroundColor: "#E53935",
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1.5,
+    borderColor: "#FFFFFF",
+  },
+
+  notificationBadgeText: {
+    color: "#FFFFFF",
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: "900",
   },
 
   headerTitleRow: {
@@ -4841,6 +5403,20 @@ const styles = StyleSheet.create({
   suggestedHeaderText: {
     flex: 1,
     paddingRight: 10,
+  },
+
+  suggestedRefreshAction: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 5,
+    paddingVertical: 5,
+    gap: 4,
+  },
+
+  suggestedRefreshText: {
+    fontSize: 11,
+    fontWeight: "800",
   },
 
   suggestedTitle: {

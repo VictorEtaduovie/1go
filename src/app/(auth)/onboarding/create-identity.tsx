@@ -18,6 +18,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
+import * as ImageManipulator from "expo-image-manipulator";
 import { File } from "expo-file-system";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { router } from "expo-router";
@@ -122,6 +123,65 @@ function toStorageExtension(mimeType?: string | null) {
   if (mimeType.includes("png")) return "png";
   if (mimeType.includes("webp")) return "webp";
   return "jpg";
+}
+
+/**
+ * Optimizes the selected profile photo before it is uploaded.
+ * The longest edge is capped at 1024px; PNG stays lossless, while ordinary
+ * photos are exported as high-quality JPEG. Animated GIFs are left untouched.
+ * If processing a device-specific format fails, the original photo is retained.
+ */
+async function optimizeProfilePhoto(
+  uri: string,
+  mimeType: string,
+  width: number,
+  height: number,
+): Promise<{ uri: string; mimeType: string }> {
+  const normalizedMime = mimeType.toLowerCase();
+
+  if (normalizedMime.includes("gif")) {
+    return { uri, mimeType };
+  }
+
+  const actions: ImageManipulator.Action[] = [];
+  const longestEdge = Math.max(width || 0, height || 0);
+  const maxDimension = 1024;
+
+  if (longestEdge > maxDimension) {
+    if (width >= height) {
+      actions.push({ resize: { width: maxDimension } });
+    } else {
+      actions.push({ resize: { height: maxDimension } });
+    }
+  }
+
+  const format = normalizedMime.includes("png")
+    ? ImageManipulator.SaveFormat.PNG
+    : normalizedMime.includes("webp")
+      ? ImageManipulator.SaveFormat.WEBP
+      : ImageManipulator.SaveFormat.JPEG;
+
+  try {
+    const optimized = await ImageManipulator.manipulateAsync(uri, actions, {
+      format,
+      compress: format === ImageManipulator.SaveFormat.PNG ? 1 : 0.9,
+    });
+
+    const optimizedMimeType =
+      format === ImageManipulator.SaveFormat.PNG
+        ? "image/png"
+        : format === ImageManipulator.SaveFormat.WEBP
+          ? "image/webp"
+          : "image/jpeg";
+
+    return { uri: optimized.uri, mimeType: optimizedMimeType };
+  } catch (error) {
+    console.warn(
+      "[1Go Create Identity] Photo optimization skipped; using original:",
+      error,
+    );
+    return { uri, mimeType };
+  }
 }
 
 export default function CreateIdentityScreen() {
@@ -308,13 +368,20 @@ export default function CreateIdentityScreen() {
         mediaTypes: ["images"],
         allowsEditing: true,
         aspect: [1, 1],
-        quality: 0.88,
+        // Keep the picker output intact; optimize it once below before upload.
+        quality: 1,
       });
 
       if (result.canceled || !result.assets?.[0]) return;
       const asset = result.assets[0];
-      setPhotoUri(asset.uri);
-      setPhotoMimeType(asset.mimeType || "image/jpeg");
+      const optimized = await optimizeProfilePhoto(
+        asset.uri,
+        asset.mimeType || "image/jpeg",
+        asset.width,
+        asset.height,
+      );
+      setPhotoUri(optimized.uri);
+      setPhotoMimeType(optimized.mimeType);
     } catch (error) {
       console.error("[1Go Create Identity] Photo picker failed:", error);
       Alert.alert("Photo unavailable", "We couldn't select that image.");

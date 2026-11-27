@@ -1,14 +1,16 @@
 import { Ionicons } from "@expo/vector-icons";
-import { router, useFocusEffect } from "expo-router";
+import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Image,
+  ImageStyle,
   Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
+  StyleProp,
   Text,
   TextInput,
   useColorScheme,
@@ -21,7 +23,6 @@ import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
 import { useAuth } from "@/features/auth/AuthProvider";
 
-const FALLBACK_AVATAR = require("@/assets/images/icon.png");
 const ROOM_BUCKET = "room-media";
 const PROFILE_BUCKET = "profile-media";
 const SIGNED_URL_SECONDS = 60 * 60;
@@ -96,6 +97,18 @@ type SearchResults = {
   people: Person[];
   organizations: Organization[];
   topics: Topic[];
+};
+
+type HashtagPost = {
+  post_id: string;
+  body: string | null;
+  created_at: string;
+  author_type: "person" | "organization";
+  author_id: string;
+  author_name: string;
+  author_username: string | null;
+  avatar_url: string | null;
+  resolvedAvatarUrl?: string | null;
 };
 
 type SearchRoomRow = {
@@ -250,6 +263,21 @@ function uniqueById<T extends { id: string }>(items: T[]) {
   return [...map.values()];
 }
 
+/** A stable 0..1 value for an item during one recommendation refresh. */
+function recommendationVariation(id: string, seed: number) {
+  const value = `${id}:${seed}`;
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) / 4294967295;
+}
+
+function nextRecommendationSeed() {
+  return Date.now() + Math.floor(Math.random() * 1_000_000);
+}
+
 function SkeletonBar({
   colors,
   width = "100%" as const,
@@ -318,6 +346,16 @@ export default function DiscoverScreen() {
   const colorScheme = useColorScheme();
   const { height, width } = useWindowDimensions();
   useAuth();
+  const routeParams = useLocalSearchParams<{ hashtag?: string | string[] }>();
+  const rawHashtag = Array.isArray(routeParams.hashtag)
+    ? routeParams.hashtag[0]
+    : routeParams.hashtag;
+  const requestedHashtag = String(rawHashtag ?? "")
+    .trim()
+    .replace(/^#+/, "")
+    .replace(/[^a-zA-Z0-9_]/g, "")
+    .slice(0, 50)
+    .toLowerCase();
   const colors: ThemeColors =
     colorScheme === "dark"
       ? themes.electricAzure.dark
@@ -338,8 +376,19 @@ export default function DiscoverScreen() {
   const [categoryViewportWidth, setCategoryViewportWidth] = useState(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshingRooms, setRefreshingRooms] = useState(false);
+  const [refreshingPeople, setRefreshingPeople] = useState(false);
+  const [roomRecommendationSeed, setRoomRecommendationSeed] = useState(1);
+  const [peopleRecommendationSeed, setPeopleRecommendationSeed] = useState(1);
+  const [roomCategoryAffinity, setRoomCategoryAffinity] = useState<
+    Map<string, number>
+  >(new Map());
   const [errorMessage, setErrorMessage] = useState("");
   const [searchLoading, setSearchLoading] = useState(false);
+  const [activeHashtag, setActiveHashtag] = useState("");
+  const [hashtagPosts, setHashtagPosts] = useState<HashtagPost[]>([]);
+  const [hashtagLoading, setHashtagLoading] = useState(false);
+  const [hashtagError, setHashtagError] = useState("");
   const [searchResults, setSearchResults] = useState<SearchResults>({
     rooms: [],
     people: [],
@@ -357,6 +406,9 @@ export default function DiscoverScreen() {
   const scrollRef = useRef<ScrollView>(null);
   const categoryScrollRef = useRef<ScrollView>(null);
   const searchRequestRef = useRef(0);
+  const hashtagRequestRef = useRef(0);
+  const recentlyShownRoomIdsRef = useRef<string[]>([]);
+  const recentlyShownPeopleIdsRef = useRef<string[]>([]);
 
   const isSmallScreen = height < 700;
   const isVerySmallScreen = height < 640;
@@ -378,8 +430,73 @@ export default function DiscoverScreen() {
     const liveIds = new Set(liveRooms.map((room) => room.id));
     const availableRooms = rooms.filter((room) => !joinedRoomIds.has(room.id));
     const nonLiveRooms = availableRooms.filter((room) => !liveIds.has(room.id));
-    return (nonLiveRooms.length ? nonLiveRooms : availableRooms).slice(0, 8);
-  }, [rooms, liveRooms, joinedRoomIds, joinedRoomsCheckFailed]);
+    const candidates = nonLiveRooms.length ? nonLiveRooms : availableRooms;
+    const recentlyShown = new Set(recentlyShownRoomIdsRef.current);
+
+    return candidates
+      .map((room, index) => {
+        const categoryAffinity = room.category_id
+          ? (roomCategoryAffinity.get(room.category_id) ?? 0)
+          : 0;
+        const interestMatch = Number(room.matched_interests ?? 0);
+        const trending = Math.max(0, Number(room.trending_score ?? 0));
+        const recencyPenalty = recentlyShown.has(room.id) ? 34 : 0;
+        const serverOrderBoost = Math.max(0, candidates.length - index) * 0.18;
+        const refreshVariation =
+          recommendationVariation(room.id, roomRecommendationSeed) * 8;
+
+        const score =
+          interestMatch * 15 +
+          categoryAffinity * 11 +
+          Math.log1p(trending) * 2 +
+          serverOrderBoost +
+          refreshVariation -
+          recencyPenalty;
+
+        return { room, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8)
+      .map(({ room }) => room);
+  }, [
+    rooms,
+    liveRooms,
+    joinedRoomIds,
+    joinedRoomsCheckFailed,
+    roomCategoryAffinity,
+    roomRecommendationSeed,
+  ]);
+
+  const peopleToMeet = useMemo(() => {
+    const recentlyShown = new Set(recentlyShownPeopleIdsRef.current);
+
+    return people
+      .filter((person) => person.id && !followedPeople.has(person.id))
+      .map((person, index) => {
+        const sharedInterests = Number(person.shared_interests ?? 0);
+        const sharedRooms = Number(person.shared_rooms ?? 0);
+        const recommendationScore = Math.max(
+          0,
+          Number(person.recommendation_score ?? 0),
+        );
+        const recencyPenalty = recentlyShown.has(person.id) ? 38 : 0;
+        const serverOrderBoost = Math.max(0, people.length - index) * 0.15;
+        const refreshVariation =
+          recommendationVariation(person.id, peopleRecommendationSeed) * 9;
+
+        const score =
+          sharedInterests * 15 +
+          sharedRooms * 17 +
+          Math.log1p(recommendationScore) * 2 +
+          serverOrderBoost +
+          refreshVariation -
+          recencyPenalty;
+
+        return { person, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .map(({ person }) => person);
+  }, [people, followedPeople, peopleRecommendationSeed]);
 
   const runRpc = useCallback(
     async <T,>(fn: string, args: Record<string, unknown>) => {
@@ -432,14 +549,88 @@ export default function DiscoverScreen() {
     [],
   );
 
+  const loadHashtagPosts = useCallback(async (tag: string) => {
+    const normalized = tag
+      .trim()
+      .replace(/^#+/, "")
+      .replace(/[^a-zA-Z0-9_]/g, "")
+      .toLowerCase()
+      .slice(0, 50);
+    const requestId = ++hashtagRequestRef.current;
+    if (!normalized) {
+      setHashtagPosts([]);
+      setHashtagLoading(false);
+      setHashtagError("");
+      return;
+    }
+
+    setHashtagLoading(true);
+    setHashtagError("");
+    try {
+      const { data, error } = await (supabase as any).rpc(
+        "get_discover_hashtag_posts",
+        { p_hashtag: normalized, p_limit: 50 },
+      );
+      if (error) throw error;
+      if (requestId !== hashtagRequestRef.current) return;
+
+      const rows = (data ?? []) as HashtagPost[];
+      const prepared = await Promise.all(
+        rows.map(async (post) => ({
+          ...post,
+          resolvedAvatarUrl: await resolveStorageUrl(
+            PROFILE_BUCKET,
+            post.avatar_url,
+            avatarImageCache,
+          ),
+        })),
+      );
+      if (requestId === hashtagRequestRef.current) setHashtagPosts(prepared);
+    } catch (error) {
+      if (requestId !== hashtagRequestRef.current) return;
+      console.error("[1Go Discover] Hashtag search failed:", error);
+      setHashtagPosts([]);
+      setHashtagError(
+        error instanceof Error
+          ? error.message
+          : "Hashtag posts could not be loaded.",
+      );
+    } finally {
+      if (requestId === hashtagRequestRef.current) setHashtagLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!requestedHashtag) return;
+    setActiveHashtag(requestedHashtag);
+    setSearch(`#${requestedHashtag}`);
+    setActiveCategory("topics");
+    requestAnimationFrame(() =>
+      scrollRef.current?.scrollTo({ y: 0, animated: false }),
+    );
+  }, [requestedHashtag]);
+
+  useEffect(() => {
+    if (activeHashtag) {
+      searchRequestRef.current += 1;
+      setSearchLoading(false);
+      void loadHashtagPosts(activeHashtag);
+      return;
+    }
+    hashtagRequestRef.current += 1;
+    setHashtagPosts([]);
+    setHashtagLoading(false);
+    setHashtagError("");
+  }, [activeHashtag, loadHashtagPosts]);
+
   const loadDiscovery = useCallback(async () => {
     setErrorMessage("");
 
     // Each section loads independently so a single unavailable recommendation
     // RPC does not blank the rest of Discover.
     const results = await Promise.allSettled([
-      runRpc<DiscoverRoom>("get_discover_rooms", { p_limit: 30 }),
-      runRpc<Person>("get_people_to_meet", { p_limit: 30 }),
+      runRpc<DiscoverRoom>("get_discover_rooms", { p_limit: 100 }),
+      runRpc<Person>("get_people_to_meet", { p_limit: 80 }),
       runRpc<Organization>("get_discover_organizations", { p_limit: 12 }),
       runRpc<Topic>("get_trending_discovery_topics", { p_limit: 8 }),
     ]);
@@ -476,12 +667,14 @@ export default function DiscoverScreen() {
     const strictLiveIds = await getStrictLiveRoomIds(eligibleRoomIds);
 
     let joinedIds = new Set<string>();
+    let membershipHistoryIds = new Set<string>();
     let membershipCheckFailed = false;
+    let currentUserId: string | null = null;
     try {
       const { data: authData, error: authError } =
         await supabase.auth.getUser();
       if (authError) throw authError;
-      const currentUserId = authData.user?.id;
+      currentUserId = authData.user?.id ?? null;
 
       if (currentUserId) {
         const membershipRpc = await (supabase as any).rpc(
@@ -525,6 +718,70 @@ export default function DiscoverScreen() {
       );
     }
 
+    // Learn the categories the user has joined before, not only their currently
+    // active memberships. This query is deliberately best-effort: it must not
+    // prevent Discover from loading if historical rows are unavailable.
+    const nextCategoryAffinity = new Map<string, number>();
+    if (currentUserId) {
+      try {
+        const historyResult = await supabase
+          .from("room_members")
+          .select("room_id, status")
+          .eq("user_id", currentUserId)
+          .limit(500);
+
+        if (!historyResult.error) {
+          membershipHistoryIds = new Set(
+            (historyResult.data ?? [])
+              .filter((row: any) => {
+                const status = String(row.status ?? "").toLowerCase();
+                return !["removed", "banned", "rejected"].includes(status);
+              })
+              .map((row: any) => String(row.room_id ?? ""))
+              .filter(Boolean),
+          );
+        } else {
+          console.warn(
+            "[1Go Discover] Room history unavailable for recommendations:",
+            historyResult.error,
+          );
+        }
+
+        const historyRoomIds = [
+          ...new Set([...joinedIds, ...membershipHistoryIds]),
+        ].slice(0, 500);
+        if (historyRoomIds.length) {
+          const categoryResult = await supabase
+            .from("rooms")
+            .select("id, category_id")
+            .in("id", historyRoomIds);
+
+          if (!categoryResult.error) {
+            (categoryResult.data ?? []).forEach((row: any) => {
+              const categoryId = String(row.category_id ?? "");
+              if (categoryId) {
+                nextCategoryAffinity.set(
+                  categoryId,
+                  (nextCategoryAffinity.get(categoryId) ?? 0) + 1,
+                );
+              }
+            });
+          } else {
+            console.warn(
+              "[1Go Discover] Room-category history unavailable:",
+              categoryResult.error,
+            );
+          }
+        }
+      } catch (historyError) {
+        console.warn(
+          "[1Go Discover] Could not calculate room-category preferences:",
+          historyError,
+        );
+      }
+    }
+
+    setRoomCategoryAffinity(nextCategoryAffinity);
     setJoinedRoomIds(joinedIds);
     setJoinedRoomsCheckFailed(membershipCheckFailed);
     setRooms(resolvedRooms);
@@ -645,9 +902,87 @@ export default function DiscoverScreen() {
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
-    await loadEverything(false);
-    setRefreshing(false);
+    setRoomRecommendationSeed(nextRecommendationSeed());
+    setPeopleRecommendationSeed(nextRecommendationSeed());
+    try {
+      await loadEverything(false);
+    } finally {
+      setRefreshing(false);
+    }
   }, [loadEverything]);
+
+  const refreshRoomSuggestions = useCallback(async () => {
+    if (refreshingRooms) return;
+    setRefreshingRooms(true);
+    setRoomRecommendationSeed(nextRecommendationSeed());
+    try {
+      const rows = await runRpc<DiscoverRoom>("get_discover_rooms", {
+        p_limit: 100,
+      });
+      const resolved = await resolveRoomImages(rows);
+      const refreshedLiveIds = await getStrictLiveRoomIds(
+        resolved.filter(isEligibleForLive).map((room) => room.id),
+      );
+      setLiveRoomIds((current) => new Set([...current, ...refreshedLiveIds]));
+      setRooms(resolved);
+    } catch (error: any) {
+      console.error("[1Go Discover] Room suggestions refresh failed:", error);
+      Alert.alert(
+        "Couldn't refresh rooms",
+        error?.message || "Please try again.",
+      );
+    } finally {
+      setRefreshingRooms(false);
+    }
+  }, [refreshingRooms, resolveRoomImages, runRpc]);
+
+  const refreshPeopleSuggestions = useCallback(async () => {
+    if (refreshingPeople) return;
+    setRefreshingPeople(true);
+    setPeopleRecommendationSeed(nextRecommendationSeed());
+    try {
+      const rows = await runRpc<Person>("get_people_to_meet", {
+        p_limit: 80,
+      });
+      const resolved = await resolvePeopleImages(
+        rows.filter((person) => person.id),
+      );
+      setPeople(resolved);
+
+      // Refresh follow state for the newly returned people without touching
+      // organization follow state or any other Discover section.
+      const userId = (await supabase.auth.getUser()).data.user?.id;
+      const personIds = resolved.map((person) => person.id);
+      if (userId && personIds.length) {
+        const followResult = await supabase
+          .from("user_follows")
+          .select("followed_user_id")
+          .eq("follower_id", userId)
+          .in("followed_user_id", personIds);
+        if (!followResult.error) {
+          const refreshedFollowedIds = new Set(
+            (followResult.data ?? [])
+              .map((row: any) => String(row.followed_user_id ?? ""))
+              .filter(Boolean),
+          );
+          setFollowedPeople((current) => {
+            const next = new Set(current);
+            personIds.forEach((id) => next.delete(id));
+            refreshedFollowedIds.forEach((id) => next.add(id));
+            return next;
+          });
+        }
+      }
+    } catch (error: any) {
+      console.error("[1Go Discover] People suggestions refresh failed:", error);
+      Alert.alert(
+        "Couldn't refresh people",
+        error?.message || "Please try again.",
+      );
+    } finally {
+      setRefreshingPeople(false);
+    }
+  }, [refreshingPeople, resolvePeopleImages, runRpc]);
 
   const runSearch = useCallback(
     async (value: string) => {
@@ -849,13 +1184,18 @@ export default function DiscoverScreen() {
   );
 
   useEffect(() => {
+    if (activeHashtag) {
+      searchRequestRef.current += 1;
+      setSearchLoading(false);
+      return;
+    }
     const timer = setTimeout(() => {
       void runSearch(search);
     }, 280);
     return () => clearTimeout(timer);
-  }, [runSearch, search]);
+  }, [activeHashtag, runSearch, search]);
 
-  const isSearching = search.trim().length >= 2;
+  const isSearching = !activeHashtag && search.trim().length >= 2;
 
   const scopedSearchResults = useMemo<SearchResults>(() => {
     const roomsForCategory =
@@ -1006,6 +1346,30 @@ export default function DiscoverScreen() {
     [followedOrganizations, pendingFollowIds],
   );
 
+  useEffect(() => {
+    const visibleLimit = activeCategory === "rooms" ? 8 : 5;
+    const visibleIds = roomsForYou
+      .slice(0, visibleLimit)
+      .map((room) => room.id);
+    if (visibleIds.length) {
+      recentlyShownRoomIdsRef.current = [
+        ...new Set([...recentlyShownRoomIdsRef.current, ...visibleIds]),
+      ].slice(-40);
+    }
+  }, [roomsForYou, activeCategory]);
+
+  useEffect(() => {
+    const visibleLimit = activeCategory === "people" ? 10 : 4;
+    const visibleIds = peopleToMeet
+      .slice(0, visibleLimit)
+      .map((person) => person.id);
+    if (visibleIds.length) {
+      recentlyShownPeopleIdsRef.current = [
+        ...new Set([...recentlyShownPeopleIdsRef.current, ...visibleIds]),
+      ].slice(-40);
+    }
+  }, [peopleToMeet, activeCategory]);
+
   const handleRoomPress = useCallback((roomId: string) => {
     router.push({
       pathname: "/(app)/room-chat/[id]",
@@ -1121,7 +1485,21 @@ export default function DiscoverScreen() {
           />
           <TextInput
             value={search}
-            onChangeText={setSearch}
+            onChangeText={(value) => {
+              const trimmed = value.trim();
+              const typedHashtag = trimmed.startsWith("#")
+                ? trimmed.slice(1).replace(/^#+/, "")
+                : "";
+              if (/^[a-zA-Z0-9_]{1,50}$/.test(typedHashtag)) {
+                const normalized = typedHashtag.toLowerCase();
+                setActiveHashtag(normalized);
+                router.setParams({ hashtag: normalized } as any);
+              } else if (activeHashtag) {
+                setActiveHashtag("");
+                router.setParams({ hashtag: undefined } as any);
+              }
+              setSearch(value);
+            }}
             placeholder="Search people, rooms, organizations..."
             placeholderTextColor={colors.disabledText}
             autoCapitalize="none"
@@ -1136,7 +1514,11 @@ export default function DiscoverScreen() {
               accessibilityRole="button"
               accessibilityLabel="Clear search"
               hitSlop={8}
-              onPress={() => setSearch("")}
+              onPress={() => {
+                setActiveHashtag("");
+                setSearch("");
+                router.setParams({ hashtag: undefined } as any);
+              }}
               style={styles.clearButton}
             >
               <Ionicons
@@ -1248,7 +1630,97 @@ export default function DiscoverScreen() {
           ) : null}
         </View>
 
-        {isSearching ? (
+        {activeHashtag ? (
+          <View style={styles.section}>
+            <View style={styles.sectionHeader}>
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[styles.sectionTitle, { color: colors.textPrimary }]}
+                >
+                  #{activeHashtag}
+                </Text>
+                <Text
+                  style={[
+                    styles.resultCount,
+                    { color: colors.textSecondary, marginTop: 3 },
+                  ]}
+                >
+                  {hashtagLoading
+                    ? "Finding posts…"
+                    : `${hashtagPosts.length} post${hashtagPosts.length === 1 ? "" : "s"}`}
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear hashtag filter"
+                onPress={() => {
+                  setActiveHashtag("");
+                  setSearch("");
+                  router.setParams({ hashtag: undefined } as any);
+                }}
+                hitSlop={8}
+              >
+                <Ionicons
+                  name="close-circle-outline"
+                  size={22}
+                  color={colors.textSecondary}
+                />
+              </Pressable>
+            </View>
+            {hashtagLoading ? (
+              <View style={styles.hashtagLoading}>
+                <ActivityIndicator size="large" color={colors.primary} />
+                <Text style={{ color: colors.textSecondary }}>
+                  Loading hashtag posts…
+                </Text>
+              </View>
+            ) : hashtagError ? (
+              <View style={styles.errorWrap}>
+                <SectionEmpty
+                  colors={colors}
+                  icon="cloud-offline-outline"
+                  title="Hashtag posts are unavailable"
+                  description={hashtagError}
+                />
+                <Pressable
+                  onPress={() => void loadHashtagPosts(activeHashtag)}
+                  style={[
+                    styles.retryButton,
+                    { backgroundColor: colors.primary },
+                  ]}
+                >
+                  <Text style={styles.retryButtonText}>Try again</Text>
+                </Pressable>
+              </View>
+            ) : hashtagPosts.length ? (
+              hashtagPosts.map((post) => (
+                <HashtagPostCard
+                  key={post.post_id}
+                  colors={colors}
+                  post={post}
+                  onAuthorPress={() =>
+                    post.author_type === "organization"
+                      ? handleOrganizationPress(post.author_id)
+                      : handlePersonPress(post.author_id)
+                  }
+                  onOpenPost={() =>
+                    router.push({
+                      pathname: "/(app)/for-you",
+                      params: { postId: post.post_id },
+                    } as any)
+                  }
+                />
+              ))
+            ) : (
+              <SectionEmpty
+                colors={colors}
+                icon="pricetags-outline"
+                title={`No posts found for #${activeHashtag}`}
+                description="Public posts using this hashtag will appear here."
+              />
+            )}
+          </View>
+        ) : isSearching ? (
           <View style={styles.section}>
             <View style={styles.sectionHeader}>
               <Text
@@ -1386,6 +1858,8 @@ export default function DiscoverScreen() {
                   title="ROOMS FOR YOU"
                   colors={colors}
                   onPress={() => setActiveCategory("rooms")}
+                  onRefresh={() => void refreshRoomSuggestions()}
+                  refreshing={refreshingRooms}
                 />
                 {roomsForYou.length ? (
                   <View style={styles.roomsList}>
@@ -1451,10 +1925,12 @@ export default function DiscoverScreen() {
                   title="PEOPLE TO MEET"
                   colors={colors}
                   onPress={() => setActiveCategory("people")}
+                  onRefresh={() => void refreshPeopleSuggestions()}
+                  refreshing={refreshingPeople}
                 />
-                {people.length ? (
+                {peopleToMeet.length ? (
                   <View style={styles.peopleList}>
-                    {people
+                    {peopleToMeet
                       .slice(0, activeCategory === "people" ? 10 : 4)
                       .map((person) => (
                         <PersonRow
@@ -1534,11 +2010,15 @@ function SectionHeader({
   colors,
   title,
   onPress,
+  onRefresh,
+  refreshing = false,
   live = false,
 }: {
   colors: ThemeColors;
   title: string;
   onPress?: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
   live?: boolean;
 }) {
   return (
@@ -1551,17 +2031,91 @@ function SectionHeader({
           {title}
         </Text>
       </View>
-      {onPress ? (
-        <Pressable
-          onPress={onPress}
-          hitSlop={8}
-          style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
-        >
-          <Text style={[styles.viewAll, { color: colors.primary }]}>
-            View all
-          </Text>
-        </Pressable>
-      ) : null}
+      <View style={styles.sectionHeaderActions}>
+        {onRefresh ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Refresh ${title.toLowerCase()}`}
+            accessibilityState={{ disabled: refreshing }}
+            disabled={refreshing}
+            onPress={onRefresh}
+            hitSlop={9}
+            style={({ pressed }) => [
+              styles.sectionRefreshButton,
+              { opacity: pressed || refreshing ? 0.65 : 1 },
+            ]}
+          >
+            {refreshing ? (
+              <ActivityIndicator size="small" color={colors.primary} />
+            ) : (
+              <Ionicons
+                name="refresh-outline"
+                size={17}
+                color={colors.primary}
+              />
+            )}
+          </Pressable>
+        ) : null}
+        {onPress ? (
+          <Pressable
+            onPress={onPress}
+            hitSlop={8}
+            style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+          >
+            <Text style={[styles.viewAll, { color: colors.primary }]}>
+              View all
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+function RoomImage({
+  uri,
+  colors,
+  style,
+  iconSize = 23,
+}: {
+  uri?: string | null;
+  colors: ThemeColors;
+  style: StyleProp<ImageStyle>;
+  iconSize?: number;
+}) {
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [uri]);
+
+  if (uri && !imageFailed) {
+    return (
+      <Image
+        source={{ uri }}
+        style={style}
+        resizeMode="cover"
+        onError={() => setImageFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <View
+      style={[
+        style,
+        {
+          backgroundColor: colors.disabledBackground,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+      ]}
+    >
+      <Ionicons
+        name="people-outline"
+        size={iconSize}
+        color={colors.textSecondary}
+      />
     </View>
   );
 }
@@ -1589,14 +2143,11 @@ function LiveRoomCard({
         },
       ]}
     >
-      <Image
-        source={
-          room.resolvedImageUrl
-            ? { uri: room.resolvedImageUrl }
-            : FALLBACK_AVATAR
-        }
+      <RoomImage
+        uri={room.resolvedImageUrl}
+        colors={colors}
         style={styles.liveRoomImage}
-        resizeMode="cover"
+        iconSize={28}
       />
       <View style={styles.liveRoomInfo}>
         <Text
@@ -1652,14 +2203,11 @@ function RoomRow({
       onPress={() => onPress(room.id)}
       style={({ pressed }) => [styles.roomRow, { opacity: pressed ? 0.82 : 1 }]}
     >
-      <Image
-        source={
-          room.resolvedImageUrl
-            ? { uri: room.resolvedImageUrl }
-            : FALLBACK_AVATAR
-        }
+      <RoomImage
+        uri={room.resolvedImageUrl}
+        colors={colors}
         style={styles.roomThumbnail}
-        resizeMode="cover"
+        iconSize={23}
       />
       <View style={styles.roomRowInfo}>
         <View style={styles.roomNameLine}>
@@ -1751,15 +2299,27 @@ function PersonRow({
   return (
     <View style={styles.personRow}>
       <Pressable onPress={onPress} style={styles.identityPressable}>
-        <Image
-          source={
-            person.resolvedImageUrl
-              ? { uri: person.resolvedImageUrl }
-              : FALLBACK_AVATAR
-          }
-          style={styles.personAvatar}
-          resizeMode="cover"
-        />
+        {person.resolvedImageUrl ? (
+          <Image
+            source={{ uri: person.resolvedImageUrl }}
+            style={styles.personAvatar}
+            resizeMode="cover"
+          />
+        ) : (
+          <View
+            style={[
+              styles.personAvatar,
+              styles.personAvatarFallback,
+              { backgroundColor: colors.disabledBackground },
+            ]}
+          >
+            <Ionicons
+              name="person-outline"
+              size={22}
+              color={colors.textSecondary}
+            />
+          </View>
+        )}
         <View style={styles.personInfo}>
           <Text
             numberOfLines={1}
@@ -1857,15 +2417,19 @@ function OrganizationRow({
             { backgroundColor: colors.surface, borderColor: colors.border },
           ]}
         >
-          <Image
-            source={
-              organization.resolvedImageUrl
-                ? { uri: organization.resolvedImageUrl }
-                : FALLBACK_AVATAR
-            }
-            style={styles.organizationImage}
-            resizeMode="contain"
-          />
+          {organization.resolvedImageUrl ? (
+            <Image
+              source={{ uri: organization.resolvedImageUrl }}
+              style={styles.organizationImage}
+              resizeMode="contain"
+            />
+          ) : (
+            <Ionicons
+              name="business-outline"
+              size={23}
+              color={colors.textSecondary}
+            />
+          )}
         </View>
         <View style={styles.personInfo}>
           <View style={styles.orgNameRow}>
@@ -1931,6 +2495,111 @@ function OrganizationRow({
             {followed ? "Following" : "Follow"}
           </Text>
         )}
+      </Pressable>
+    </View>
+  );
+}
+
+function HashtagPostCard({
+  colors,
+  post,
+  onAuthorPress,
+  onOpenPost,
+}: {
+  colors: ThemeColors;
+  post: HashtagPost;
+  onAuthorPress: () => void;
+  onOpenPost: () => void;
+}) {
+  const createdAt = new Date(post.created_at);
+  const timeLabel = Number.isFinite(createdAt.getTime())
+    ? createdAt.toLocaleDateString(undefined, {
+        day: "numeric",
+        month: "short",
+        year:
+          createdAt.getFullYear() !== new Date().getFullYear()
+            ? "numeric"
+            : undefined,
+      })
+    : "";
+  return (
+    <View
+      style={[
+        styles.hashtagPostCard,
+        { backgroundColor: colors.surface, borderColor: colors.border },
+      ]}
+    >
+      <View style={styles.hashtagPostHeader}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${post.author_name}'s profile`}
+          onPress={onAuthorPress}
+          style={styles.hashtagAuthorPressable}
+        >
+          {post.resolvedAvatarUrl ? (
+            <Image
+              source={{ uri: post.resolvedAvatarUrl }}
+              style={styles.hashtagAvatar}
+            />
+          ) : (
+            <View
+              style={[
+                styles.hashtagAvatar,
+                styles.hashtagAvatarFallback,
+                { backgroundColor: colors.disabledBackground },
+              ]}
+            >
+              <Ionicons
+                name={
+                  post.author_type === "organization"
+                    ? "business-outline"
+                    : "person-outline"
+                }
+                size={19}
+                color={colors.textSecondary}
+              />
+            </View>
+          )}
+          <View style={styles.hashtagAuthorCopy}>
+            <Text
+              numberOfLines={1}
+              style={[styles.hashtagAuthorName, { color: colors.textPrimary }]}
+            >
+              {post.author_name || "1Go member"}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.hashtagAuthorMeta,
+                { color: colors.textSecondary },
+              ]}
+            >
+              {post.author_username
+                ? `@${post.author_username.replace(/^@+/, "")}`
+                : post.author_type === "organization"
+                  ? "Organization"
+                  : "1Go member"}
+              {timeLabel ? ` · ${timeLabel}` : ""}
+            </Text>
+          </View>
+        </Pressable>
+        <Ionicons name="pricetag-outline" size={17} color={colors.primary} />
+      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Open post in For You"
+        onPress={onOpenPost}
+        style={styles.hashtagPostBodyPressable}
+      >
+        <Text
+          numberOfLines={7}
+          style={[styles.hashtagPostBody, { color: colors.textPrimary }]}
+        >
+          {post.body?.trim() || "Open this post to view its media."}
+        </Text>
+        <Text style={[styles.hashtagOpenPost, { color: colors.primary }]}>
+          View post
+        </Text>
       </Pressable>
     </View>
   );
@@ -2172,6 +2841,17 @@ const styles = StyleSheet.create({
     marginBottom: 9,
   },
   sectionTitleGroup: { flexDirection: "row", alignItems: "center" },
+  sectionHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 13,
+  },
+  sectionRefreshButton: {
+    width: 27,
+    height: 27,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   sectionTitle: {
     fontSize: 14,
     lineHeight: 19,
@@ -2375,6 +3055,49 @@ const styles = StyleSheet.create({
     marginBottom: 9,
   },
   searchGroup: { marginTop: 12, paddingTop: 2 },
+  personAvatarFallback: { alignItems: "center", justifyContent: "center" },
+  hashtagPostCard: {
+    borderWidth: 1,
+    borderRadius: 16,
+    padding: 13,
+    marginBottom: 10,
+  },
+  hashtagPostHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  hashtagAuthorPressable: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  hashtagAvatar: { width: 42, height: 42, borderRadius: 21 },
+  hashtagAvatarFallback: { alignItems: "center", justifyContent: "center" },
+  hashtagAuthorCopy: { flex: 1, minWidth: 0, marginLeft: 10 },
+  hashtagAuthorName: { fontSize: 13, lineHeight: 17, fontWeight: "800" },
+  hashtagAuthorMeta: {
+    marginTop: 2,
+    fontSize: 10.5,
+    lineHeight: 14,
+    fontWeight: "500",
+  },
+  hashtagPostBodyPressable: { marginTop: 12 },
+  hashtagPostBody: { fontSize: 13, lineHeight: 19 },
+  hashtagOpenPost: {
+    marginTop: 9,
+    fontSize: 11.5,
+    lineHeight: 16,
+    fontWeight: "800",
+  },
+  hashtagLoading: {
+    minHeight: 180,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 10,
+  },
   searchGroupTitle: {
     fontSize: 10.5,
     lineHeight: 14,

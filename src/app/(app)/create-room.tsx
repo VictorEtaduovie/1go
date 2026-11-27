@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -14,10 +15,11 @@ import {
   View,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
+import * as ImageManipulator from "expo-image-manipulator";
 import * as FileSystem from "expo-file-system/legacy";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { router } from "expo-router";
+import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { decode } from "base64-arraybuffer";
 
 import { supabase } from "@/lib/supabase";
@@ -27,6 +29,67 @@ import RoomCreationSettingsFields, {
   buildRoomCreationSettingsInsert,
   type RoomCreationSettings,
 } from "@/components/rooms/RoomCreationSettingsFields";
+
+/**
+ * Optimizes a picked image once before it is uploaded. Photos are resized only
+ * when their longest edge exceeds maxDimension. PNGs and GIFs retain their
+ * original lossless/animated format; ordinary photos use high-quality JPEG.
+ * If a device cannot process a particular image format, the original is kept.
+ */
+async function optimizeImageForUpload(
+  uri: string,
+  mimeType: string,
+  width: number,
+  height: number,
+  maxDimension: number,
+  quality: number,
+): Promise<{ uri: string; mimeType: string }> {
+  const normalizedMime = mimeType.toLowerCase();
+
+  // Do not flatten animated GIFs into a still image.
+  if (normalizedMime.includes("gif")) {
+    return { uri, mimeType };
+  }
+
+  const actions: ImageManipulator.Action[] = [];
+  const longestEdge = Math.max(width || 0, height || 0);
+  if (longestEdge > maxDimension) {
+    if (width >= height) {
+      actions.push({ resize: { width: maxDimension } });
+    } else {
+      actions.push({ resize: { height: maxDimension } });
+    }
+  }
+
+  const format = normalizedMime.includes("png")
+    ? ImageManipulator.SaveFormat.PNG
+    : normalizedMime.includes("webp")
+      ? ImageManipulator.SaveFormat.WEBP
+      : ImageManipulator.SaveFormat.JPEG;
+
+  try {
+    const optimized = await ImageManipulator.manipulateAsync(uri, actions, {
+      format,
+      // PNG remains lossless; JPEG/WebP use high-quality compression.
+      compress: format === ImageManipulator.SaveFormat.PNG ? 1 : quality,
+    });
+
+    const optimizedMimeType =
+      format === ImageManipulator.SaveFormat.PNG
+        ? "image/png"
+        : format === ImageManipulator.SaveFormat.WEBP
+          ? "image/webp"
+          : "image/jpeg";
+
+    return { uri: optimized.uri, mimeType: optimizedMimeType };
+  } catch (error) {
+    console.warn(
+      "[1Go Media] Image optimization skipped; using original:",
+      error,
+    );
+    return { uri, mimeType };
+  }
+}
 
 type Option = { id: string; label: string };
 
@@ -56,13 +119,79 @@ function getImageExtension(mimeType: string | null | undefined) {
   }
 }
 
+const MAX_HASHTAGS = 10;
+
+function normalizeHashtagInput(value: string): string[] {
+  const matches = value.match(/#?[A-Za-z0-9_]{1,50}/g) ?? [];
+  const seen = new Set<string>();
+  const tags: string[] = [];
+
+  for (const match of matches) {
+    const tag = match.replace(/^#+/, "").trim();
+    const key = tag.toLowerCase();
+    if (!tag || seen.has(key)) continue;
+    seen.add(key);
+    tags.push(tag);
+    if (tags.length >= MAX_HASHTAGS) break;
+  }
+
+  return tags;
+}
+
+function appendHashtagsToText(text: string, hashtagInput: string): string {
+  const baseText = text.trim();
+  const existing = new Set(
+    Array.from(baseText.matchAll(/(?:^|\s)#([A-Za-z0-9_]{1,50})/g), (match) =>
+      match[1].toLowerCase(),
+    ),
+  );
+  const additionalTags = normalizeHashtagInput(hashtagInput).filter(
+    (tag) => !existing.has(tag.toLowerCase()),
+  );
+  const hashtagLine = additionalTags.map((tag) => `#${tag}`).join(" ");
+  return [baseText, hashtagLine].filter(Boolean).join("\n\n");
+}
+
 export default function CreateRoomScreen() {
   const { colors } = useAppTheme();
   const { width } = useWindowDimensions();
+  const routeParams = useLocalSearchParams();
+  const returnToParam = Array.isArray(routeParams.returnTo)
+    ? routeParams.returnTo[0]
+    : routeParams.returnTo;
+
+  const handleBack = useCallback(() => {
+    if (router.canGoBack()) {
+      router.back();
+      return;
+    }
+
+    const safeReturnTo =
+      typeof returnToParam === "string" &&
+      returnToParam.startsWith("/(app)/") &&
+      !returnToParam.includes("..")
+        ? returnToParam
+        : "/(app)/(tabs)";
+    router.replace(safeReturnTo as never);
+  }, [returnToParam]);
+
+  useFocusEffect(
+    useCallback(() => {
+      const subscription = BackHandler.addEventListener(
+        "hardwareBackPress",
+        () => {
+          handleBack();
+          return true;
+        },
+      );
+      return () => subscription.remove();
+    }, [handleBack]),
+  );
   const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [hashtagInput, setHashtagInput] = useState("");
   const [category, setCategory] = useState<Option | null>(null);
   const [categories, setCategories] = useState<Option[]>([]);
   const [availableInterests, setAvailableInterests] = useState<Option[]>([]);
@@ -201,14 +330,23 @@ export default function CreateRoomScreen() {
         mediaTypes: ["images"],
         allowsEditing: true,
         aspect: [16, 9],
-        quality: 0.8,
+        // Let the image optimizer perform the single controlled compression pass.
+        quality: 1,
       });
 
       if (result.canceled || !result.assets?.[0]) return;
 
       const asset = result.assets[0];
-      setRoomImageUri(asset.uri);
-      setRoomImageMimeType(asset.mimeType ?? "image/jpeg");
+      const optimized = await optimizeImageForUpload(
+        asset.uri,
+        asset.mimeType ?? "image/jpeg",
+        asset.width,
+        asset.height,
+        2048,
+        0.9,
+      );
+      setRoomImageUri(optimized.uri);
+      setRoomImageMimeType(optimized.mimeType);
     } catch (error: any) {
       Alert.alert(
         "Could not choose image",
@@ -308,7 +446,7 @@ export default function CreateRoomScreen() {
     if (loading) return;
 
     const trimmedName = name.trim();
-    const trimmedDescription = description.trim();
+    const trimmedDescription = appendHashtagsToText(description, hashtagInput);
     const participantLimit = Number.parseInt(maxParticipants, 10);
 
     if (!trimmedName) {
@@ -462,7 +600,7 @@ export default function CreateRoomScreen() {
             },
           ]}
         >
-          <Pressable onPress={() => router.back()} style={styles.headerButton}>
+          <Pressable onPress={handleBack} style={styles.headerButton}>
             <Ionicons
               name="chevron-back"
               size={28}
@@ -540,6 +678,58 @@ export default function CreateRoomScreen() {
                 },
               ]}
             />
+          </View>
+
+          <View style={styles.section}>
+            <Text style={[styles.label, { color: colors.textPrimary }]}>
+              Hashtags
+            </Text>
+            <TextInput
+              value={hashtagInput}
+              onChangeText={setHashtagInput}
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="#Technology #Music #Community"
+              placeholderTextColor={colors.textSecondary}
+              style={[
+                styles.input,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.inputBorder,
+                  color: colors.textPrimary,
+                },
+              ]}
+            />
+            <Text
+              style={[styles.interestHint, { color: colors.textSecondary }]}
+            >
+              Add up to 10 searchable hashtags so people can discover your room.
+            </Text>
+            {normalizeHashtagInput(hashtagInput).length > 0 && (
+              <View style={styles.hashtagPreview}>
+                {normalizeHashtagInput(hashtagInput).map((tag) => (
+                  <View
+                    key={tag.toLowerCase()}
+                    style={[
+                      styles.hashtagChip,
+                      {
+                        backgroundColor: colors.surface,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.hashtagChipText,
+                        { color: colors.primary },
+                      ]}
+                    >
+                      #{tag}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            )}
           </View>
 
           <View style={styles.section}>
@@ -1189,6 +1379,20 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
   },
+  hashtagPreview: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    marginTop: 10,
+  },
+  hashtagChip: {
+    minHeight: 34,
+    paddingHorizontal: 12,
+    borderRadius: 17,
+    borderWidth: 1,
+    justifyContent: "center",
+  },
+  hashtagChipText: { fontSize: 12.5, fontWeight: "700" },
   selectedInterestChips: {
     flexDirection: "row",
     flexWrap: "wrap",

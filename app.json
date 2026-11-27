@@ -44,13 +44,22 @@
           "imageWidth": 76
         }
       ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Allow 1Go to access your microphone to record voice notes.",
+          "recordAudioAndroid": true,
+          "enableBackgroundRecording": false
+        }
+      ],
       "expo-secure-store",
       "@react-native-google-signin/google-signin",
       "expo-image",
       "expo-audio",
       "expo-video",
       "@react-native-community/datetimepicker",
-      "expo-sharing"
+      "expo-sharing",
+      "expo-web-browser"
     ],
     "experiments": {
       "typedRoutes": true,

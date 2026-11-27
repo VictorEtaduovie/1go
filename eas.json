@@ -12,6 +12,9 @@
     "preview": {
       "distribution": "internal",
       "channel": "preview",
+      "env": {
+        "EXPO_PUBLIC_DEV_AUTH_OTP": "true"
+      },
       "android": {
         "buildType": "apk"
       }

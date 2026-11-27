@@ -1,10 +1,6 @@
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { Ionicons } from "@expo/vector-icons";
+import { useLocalSearchParams, useRouter } from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -19,12 +15,10 @@ import {
   useColorScheme,
   View,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
 import {
   SafeAreaView,
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
-import { useLocalSearchParams, useRouter } from "expo-router";
 
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
@@ -815,7 +809,7 @@ export default function RoomParticipantsScreen() {
           styles.searchContainer,
           {
             backgroundColor: colors.surface,
-            borderColor: colors.inputBorder || colors.border,
+            borderColor: colors.inputBorder,
           },
         ]}
       >
@@ -876,10 +870,7 @@ export default function RoomParticipantsScreen() {
         ]}
         ItemSeparatorComponent={() => (
           <View
-            style={[
-              styles.separator,
-              { backgroundColor: colors.divider || colors.border },
-            ]}
+            style={[styles.separator, { backgroundColor: colors.divider }]}
           />
         )}
         ListEmptyComponent={renderEmptyState}

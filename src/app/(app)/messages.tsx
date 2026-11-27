@@ -1,289 +1,2870 @@
-import React, { useMemo, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+
 import {
+  Alert,
+  Animated,
+  BackHandler,
+  Image,
+  PanResponder,
+  Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
-  TouchableOpacity,
+  ToastAndroid,
   useColorScheme,
   useWindowDimensions,
   View,
 } from "react-native";
+
 import { SafeAreaView } from "react-native-safe-area-context";
+
 import { Ionicons } from "@expo/vector-icons";
-import { router } from "expo-router";
+
+import { router, useLocalSearchParams } from "expo-router";
+
 import { themes, type ThemeColors } from "@/theme/colors";
+import { useAuth } from "@/features/auth/AuthProvider";
+import { supabase } from "@/lib/supabase";
+import RoomThumbnail from "@/components/rooms/RoomThumbnail";
 
-type MessageTab = "Chats" | "Rooms";
+const STORAGE_BUCKET = "room-media";
+const MESSAGE_META_MARKER = "\u20631GO_META:";
+const MESSAGE_META_SEPARATOR = "\u2063";
+const CENTER_CACHE_TTL = 30 * 1000;
 
-type ConversationType = "person" | "organization" | "room";
+const CONVERSATION_PREFERENCES_TABLE = "conversation_preferences";
 
-type Conversation = {
-  id: string;
-  name: string;
-  preview: string;
-  time: string;
-  unread: number;
-  type: ConversationType;
+const LIVE_WINDOW_MS = 5 * 60 * 1000;
+const LIVE_RECENT_WINDOW_MS = 60 * 1000;
+const LIVE_MIN_MESSAGES_5M = 8;
+const LIVE_MIN_UNIQUE_USERS_5M = 3;
+const LIVE_MIN_MESSAGES_1M = 2;
+
+type ConversationPreference = {
+  isArchived: boolean;
+  isFavorite: boolean;
+  isDeleted: boolean;
 };
+
+type SelectionKey = `${ConversationKind}:${string}`;
+
+const DEFAULT_CONVERSATION_PREFERENCE: ConversationPreference = {
+  isArchived: false,
+  isFavorite: false,
+  isDeleted: false,
+};
+
+/**
+ * In-memory cache keeps the Messages screen immediately available when the
+ * user leaves a room and comes back. Supabase remains the source of truth;
+ * the cache only prevents an unnecessary full-screen loading state.
+ */
+const messagesCenterCache = new Map<
+  string,
+  {
+    rooms: RoomConversation[];
+    privateMessages: PrivateConversation[];
+    suggestedRooms: SuggestedRoom[];
+    cachedAt: number;
+  }
+>();
+
+/**
+ * Keep one stable resolved URL for each storage object during this app
+ * session. Recreating a Supabase signed URL on every Messages refresh makes
+ * React Native treat the avatar as a new image source and can visibly blink.
+ */
+const storageImageUrlCache = new Map<
+  string,
+  {
+    url: string;
+    expiresAt: number;
+  }
+>();
+
+/**
+ * These are session-local read markers. They allow the current UI to show
+ * useful unread counts immediately without changing the existing database
+ * schema. Persistent cross-device read receipts still require backend data.
+ */
+const roomReadAtCache = new Map<string, number>();
+const privateReadAtCache = new Map<string, number>();
+
+type ConversationFilter = "all" | "unread" | "favorite" | "archived";
+type ConversationKind = "room" | "message";
+type MessageStatus = "sent" | "delivered" | "read" | null;
 
 type RoomConversation = {
   id: string;
   name: string;
+  description: string | null;
+  imageUrl: string | null;
   preview: string;
   time: string;
+  lastActivity: number;
   unread: number;
+  people: number;
+  messageCount: number;
   status: "Live now" | "Upcoming" | "Active";
+  isLive: boolean;
   isPresenting: boolean;
+  hasMention: boolean;
+  lastMessageIsOwn: boolean;
+  lastMessageStatus: MessageStatus;
+  searchText: string;
 };
 
 type SuggestedRoom = {
   id: string;
   name: string;
   description: string;
+  imageUrl: string | null;
   people: string;
   status: "Live now" | "Starting soon" | "Active";
   category: string;
 };
 
-const conversations: Conversation[] = [
-  {
-    id: "conversation-1",
-    name: "Person",
-    preview: "Your latest message",
-    time: "5m",
-    unread: 1,
-    type: "person",
-  },
-  {
-    id: "conversation-2",
-    name: "Person",
-    preview: "That was an interesting conversation",
-    time: "12m",
-    unread: 1,
-    type: "person",
-  },
-  {
-    id: "conversation-3",
-    name: "Technology Room",
-    preview: "Your room starts in 20 minutes",
-    time: "20m",
-    unread: 0,
-    type: "room",
-  },
-  {
-    id: "conversation-4",
-    name: "Person",
-    preview: "Sounds good. See you there.",
-    time: "2h",
-    unread: 0,
-    type: "person",
-  },
-  {
-    id: "conversation-5",
-    name: "Person",
-    preview: "Replied to your message",
-    time: "3h",
-    unread: 0,
-    type: "person",
-  },
-  {
-    id: "conversation-6",
-    name: "Organization",
-    preview: "New update from the organization",
-    time: "5h",
-    unread: 0,
-    type: "organization",
-  },
-  {
-    id: "conversation-7",
-    name: "Person",
-    preview: "Let's catch up soon",
-    time: "6h",
-    unread: 0,
-    type: "person",
-  },
-  {
-    id: "conversation-8",
-    name: "Person",
-    preview: "Thanks for the follow",
-    time: "8h",
-    unread: 0,
-    type: "person",
-  },
-];
+type PrivateConversation = {
+  id: string;
+  name: string;
+  username: string | null;
+  profilePhotoUrl: string | null;
+  preview: string;
+  time: string;
+  unread: number;
+  lastActivity: number;
+  lastMessageIsOwn: boolean;
+  lastMessageStatus: MessageStatus;
+  searchText: string;
+};
 
-const roomConversations: RoomConversation[] = [
-  {
-    id: "room-conversation-1",
-    name: "Technology Room",
-    preview: "Someone replied to your room discussion",
-    time: "5m",
-    unread: 3,
-    status: "Live now",
-    isPresenting: true,
-  },
-  {
-    id: "room-conversation-2",
-    name: "Evening Conversations",
-    preview: "New message in your room",
-    time: "18m",
-    unread: 1,
-    status: "Live now",
-    isPresenting: true,
-  },
-  {
-    id: "room-conversation-3",
-    name: "Ideas & Discussion",
-    preview: "Your room starts in 20 minutes",
-    time: "20m",
-    unread: 0,
-    status: "Upcoming",
-    isPresenting: true,
-  },
-  {
-    id: "room-conversation-4",
-    name: "General Conversation",
-    preview: "New activity from people in the room",
-    time: "1h",
-    unread: 0,
-    status: "Active",
-    isPresenting: false,
-  },
-];
+type DynamicRecord = Record<string, unknown>;
 
-const suggestedRooms: SuggestedRoom[] = [
-  {
-    id: "suggested-room-1",
-    name: "Tech & AI",
-    description: "Talk about technology, AI and new ideas.",
-    people: "124 people",
-    status: "Live now",
-    category: "Technology",
-  },
-  {
-    id: "suggested-room-2",
-    name: "Late Night Conversations",
-    description: "Open conversations about life and everyday experiences.",
-    people: "58 people",
-    status: "Starting soon",
-    category: "Life",
-  },
-  {
-    id: "suggested-room-3",
-    name: "Creative Minds",
-    description: "Share ideas, creativity and things you're building.",
-    people: "91 people",
-    status: "Active",
-    category: "Creative",
-  },
-];
+type ForwardPayload = {
+  id: string;
+  roomId: string;
+  messageType: string;
+  messageBody: string | null;
+  mediaPath: string | null;
+};
 
-const messageRequestCount = 3;
+type ForwardDestination =
+  | {
+      kind: "room";
+      id: string;
+      label: string;
+    }
+  | {
+      kind: "message";
+      id: string;
+      label: string;
+    };
+
+type RoomThumbnailWithFallbackProps = {
+  imageUrl: string | null;
+  colors: ThemeColors;
+  size: number;
+  showLiveDot?: boolean;
+};
+
+/**
+ * Keep the database-backed room image whenever one exists. Use the app icon
+ * only when the room has no profile image.
+ */
+function RoomThumbnailWithFallback({
+  imageUrl,
+  colors,
+  size,
+  showLiveDot = false,
+}: RoomThumbnailWithFallbackProps) {
+  if (imageUrl?.trim()) {
+    return (
+      <RoomThumbnail
+        imageUrl={imageUrl}
+        colors={colors}
+        size={size}
+        showLiveDot={showLiveDot}
+      />
+    );
+  }
+
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size / 2,
+        overflow: "hidden",
+        position: "relative",
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: colors.disabledBackground,
+      }}
+    >
+      <Ionicons
+        name="people-outline"
+        size={Math.max(22, Math.round(size * 0.46))}
+        color={colors.textSecondary}
+      />
+      {showLiveDot ? (
+        <View
+          style={{
+            position: "absolute",
+            right: 0,
+            bottom: 0,
+            width: 12,
+            height: 12,
+            borderRadius: 6,
+            borderWidth: 2,
+            borderColor: colors.background,
+            backgroundColor: colors.online,
+          }}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+/* ============================================================
+   HELPERS
+============================================================ */
+
+function isRecord(value: unknown): value is DynamicRecord {
+  return typeof value === "object" && value !== null;
+}
+
+function getString(record: DynamicRecord, keys: string[]): string | null {
+  for (const key of keys) {
+    const value = record[key];
+
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+
+  return null;
+}
+
+function getNumber(
+  record: DynamicRecord,
+  keys: string[],
+  fallback = 0,
+): number {
+  for (const key of keys) {
+    const value = record[key];
+
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+
+    if (typeof value === "string" && value.trim() !== "") {
+      const parsed = Number(value);
+
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+  }
+
+  return fallback;
+}
+
+function getBoolean(record: DynamicRecord, keys: string[]): boolean | null {
+  for (const key of keys) {
+    const value = record[key];
+
+    if (typeof value === "boolean") {
+      return value;
+    }
+
+    if (typeof value === "string") {
+      if (value.toLowerCase() === "true") {
+        return true;
+      }
+
+      if (value.toLowerCase() === "false") {
+        return false;
+      }
+    }
+  }
+
+  return null;
+}
+
+function getDateValue(record: DynamicRecord, keys: string[]): number {
+  const value = getString(record, keys);
+
+  if (!value) {
+    return 0;
+  }
+
+  const timestamp = Date.parse(value);
+
+  return Number.isNaN(timestamp) ? 0 : timestamp;
+}
+
+function getOptionalImageUrl(record: DynamicRecord): string | null {
+  return getString(record, [
+    "image_url",
+    "cover_image_url",
+    "thumbnail_url",
+    "photo_url",
+    "room_image_url",
+    "profile_photo_url",
+  ]);
+}
+
+async function resolveStorageImage(
+  value: string | null,
+  bucket: string,
+): Promise<string | null> {
+  if (!value) {
+    return null;
+  }
+
+  if (/^https?:\/\//i.test(value)) {
+    return value;
+  }
+
+  const cacheKey = `${bucket}:${value}`;
+  const cached = storageImageUrlCache.get(cacheKey);
+
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.url;
+  }
+
+  const { data, error } = await supabase.storage
+    .from(bucket)
+    .createSignedUrl(value, 60 * 60);
+
+  if (error || !data?.signedUrl) {
+    // Keep a still-valid previous URL if Supabase temporarily fails to
+    // refresh it. This prevents an avatar from disappearing during a
+    // background refresh.
+    if (cached && cached.url) {
+      return cached.url;
+    }
+    return null;
+  }
+
+  // Refresh slightly before the actual one-hour expiry so the URL stays
+  // usable while avoiding a new URL on every Messages refresh.
+  storageImageUrlCache.set(cacheKey, {
+    url: data.signedUrl,
+    expiresAt: Date.now() + 55 * 60 * 1000,
+  });
+
+  return data.signedUrl;
+}
+
+function getMessageType(record: DynamicRecord): string {
+  return getString(record, ["message_type", "type"]) ?? "text";
+}
+
+function getMessageBody(record: DynamicRecord): string {
+  return (
+    getString(record, [
+      "content",
+      "body",
+      "message",
+      "text",
+      "message_text",
+      "message_body",
+    ]) ?? ""
+  );
+}
+
+function decodeMessageBody(value: string | null): {
+  body: string | null;
+  replyToId: string | null;
+  mentions: {
+    userId: string;
+    username: string;
+    name: string;
+  }[];
+  kind: string | null;
+  payload: DynamicRecord | null;
+} {
+  const emptyDecoded = {
+    body: null,
+    replyToId: null,
+    mentions: [],
+    kind: null,
+    payload: null,
+  };
+
+  if (typeof value !== "string") {
+    return emptyDecoded;
+  }
+
+  // Private chats use 1GO_PRIVATE_META while room messages use 1GO_META.
+  // Support both marker styles (with or without the invisible separator at
+  // the start) so encoded metadata is never shown as regular message text.
+  const markers = [
+    MESSAGE_META_MARKER,
+    `${MESSAGE_META_SEPARATOR}1GO_PRIVATE_META:`,
+    "1GO_PRIVATE_META:",
+    "1GO_META:",
+  ];
+  const marker = markers.find(
+    (candidate) =>
+      value.slice(0, candidate.length).toLowerCase() ===
+      candidate.toLowerCase(),
+  );
+
+  if (!marker) {
+    return {
+      body: value,
+      replyToId: null,
+      mentions: [],
+      kind: null,
+      payload: null,
+    };
+  }
+
+  const isPrivateMeta = marker.toLowerCase().includes("1go_private_meta:");
+  const separatorIndex = value.indexOf(MESSAGE_META_SEPARATOR, marker.length);
+  const encodedSeparator = value
+    .toLowerCase()
+    .indexOf("%e2%81%a3", marker.length);
+  const hasLiteralSeparator = separatorIndex >= 0;
+  const metadataEnd = hasLiteralSeparator
+    ? separatorIndex
+    : encodedSeparator >= 0
+      ? encodedSeparator
+      : value.length;
+  const separatorLength = hasLiteralSeparator
+    ? MESSAGE_META_SEPARATOR.length
+    : encodedSeparator >= 0
+      ? "%E2%81%A3".length
+      : 0;
+
+  try {
+    const encoded = value.slice(marker.length, metadataEnd);
+    const body = separatorLength
+      ? value.slice(metadataEnd + separatorLength)
+      : "";
+    const metadata = JSON.parse(decodeURIComponent(encoded));
+
+    return {
+      body,
+      replyToId:
+        typeof metadata?.replyToId === "string" ? metadata.replyToId : null,
+      mentions: Array.isArray(metadata?.mentions) ? metadata.mentions : [],
+      kind:
+        isPrivateMeta && typeof metadata?.kind === "string"
+          ? metadata.kind
+          : null,
+      payload:
+        isPrivateMeta && isRecord(metadata?.payload) ? metadata.payload : null,
+    };
+  } catch {
+    // If legacy or malformed metadata is encountered, hide the internal
+    // prefix and retain only any readable body after the separator.
+    const fallbackBody = separatorLength
+      ? value.slice(metadataEnd + separatorLength)
+      : "";
+    return {
+      body: fallbackBody,
+      replyToId: null,
+      mentions: [],
+      kind: null,
+      payload: null,
+    };
+  }
+}
+
+function getMessagePreview(
+  record: DynamicRecord | null | undefined,
+  senderLabel?: string | null,
+): string {
+  if (!record) {
+    return "Start the conversation";
+  }
+
+  const messageType = getMessageType(record);
+  const decoded = decodeMessageBody(getMessageBody(record));
+  const body = decoded.body?.trim() ?? "";
+  const metaKind = decoded.kind?.toLowerCase();
+  const payload = decoded.payload ?? {};
+  const payloadLabel = getString(payload, [
+    "name",
+    "fileName",
+    "filename",
+    "label",
+    "title",
+  ]);
+
+  let preview = body;
+
+  if (metaKind === "document") {
+    const documentName =
+      getString(payload, ["name", "fileName", "filename", "title"]) ??
+      (body && !/^document$/i.test(body) ? body : null);
+    preview = documentName ? `📎 ${documentName}` : "📎 Document";
+  } else if (metaKind === "location") {
+    const locationLabel =
+      payloadLabel ?? (body && !/^shared location$/i.test(body) ? body : null);
+    preview = locationLabel ? `📍 ${locationLabel}` : "📍 Location shared";
+  } else if (metaKind === "call") {
+    const callLabel =
+      payloadLabel ?? (body && !/^call$/i.test(body) ? body : null);
+    preview = callLabel ? `📞 ${callLabel}` : "📞 Call";
+  } else if (metaKind === "event") {
+    const eventLabel =
+      payloadLabel ?? (body && !/^event$/i.test(body) ? body : null);
+    preview = eventLabel ? `📅 ${eventLabel}` : "📅 Event";
+  } else if (messageType === "image") {
+    preview = body ? `📷 ${body}` : "📷 Photo";
+  } else if (messageType === "audio") {
+    preview = "🎤 Voice message";
+  } else if (messageType === "video") {
+    preview = body ? `🎥 ${body}` : "🎥 Video";
+  } else if (messageType === "file") {
+    preview = body ? `📎 ${body}` : "📎 File";
+  }
+
+  if (!preview) {
+    preview = "New message";
+  }
+
+  return senderLabel ? `${senderLabel}: ${preview}` : preview;
+}
+
+function getMentionState(
+  record: DynamicRecord | null | undefined,
+  currentUserId: string,
+): boolean {
+  if (!record) {
+    return false;
+  }
+
+  const decoded = decodeMessageBody(getMessageBody(record));
+
+  return decoded.mentions.some((mention) => mention?.userId === currentUserId);
+}
+
+function getMessageStatus(
+  record: DynamicRecord | null | undefined,
+  senderIsCurrentUser: boolean,
+): MessageStatus {
+  if (!record || !senderIsCurrentUser) {
+    return null;
+  }
+
+  const explicitStatus = getString(record, [
+    "delivery_status",
+    "message_status",
+    "status",
+  ]);
+
+  if (explicitStatus) {
+    const normalized = explicitStatus.toLowerCase();
+
+    if (normalized.includes("read") || normalized.includes("seen")) {
+      return "read";
+    }
+
+    if (normalized.includes("deliver")) {
+      return "delivered";
+    }
+  }
+
+  const isRead = getBoolean(record, ["is_read", "read"]);
+
+  if (isRead === true || getString(record, ["read_at", "seen_at"])) {
+    return "read";
+  }
+
+  const isDelivered = getBoolean(record, ["is_delivered", "delivered"]);
+
+  if (isDelivered === true || getString(record, ["delivered_at"])) {
+    return "delivered";
+  }
+
+  return "sent";
+}
+
+function formatConversationTimestamp(timestamp: number): string {
+  if (!timestamp) {
+    return "";
+  }
+
+  const date = new Date(timestamp);
+  const now = new Date();
+
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+
+  if (sameDay) {
+    return date.toLocaleTimeString(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  }
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+
+  const isYesterday =
+    date.getFullYear() === yesterday.getFullYear() &&
+    date.getMonth() === yesterday.getMonth() &&
+    date.getDate() === yesterday.getDate();
+
+  if (isYesterday) {
+    return "Yesterday";
+  }
+
+  const sameYear = date.getFullYear() === now.getFullYear();
+
+  return date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(sameYear ? {} : { year: "numeric" }),
+  });
+}
+
+async function loadRoomLiveMetrics(
+  roomIds: string[],
+): Promise<Map<string, boolean>> {
+  const result = new Map<string, boolean>();
+
+  if (roomIds.length === 0) return result;
+
+  const now = Date.now();
+  const fiveMinuteCutoff = new Date(now - LIVE_WINDOW_MS).toISOString();
+
+  const { data, error } = await supabase
+    .from("room_messages")
+    .select("room_id, sender_id, created_at")
+    .in("room_id", roomIds)
+    .gte("created_at", fiveMinuteCutoff)
+    .is("deleted_at", null)
+    .order("created_at", { ascending: false })
+    .limit(Math.min(Math.max(roomIds.length * 60, 500), 5000));
+
+  if (error) {
+    console.warn("[1Go Messages] Room live metrics unavailable:", error);
+    return result;
+  }
+
+  const byRoom = new Map<
+    string,
+    { timestamps: number[]; senders: Set<string> }
+  >();
+
+  for (const raw of data ?? []) {
+    if (!isRecord(raw)) continue;
+    const roomId = getString(raw, ["room_id"]);
+    const senderId = getString(raw, ["sender_id"]);
+    const createdAt = getDateValue(raw, ["created_at"]);
+    if (!roomId || !createdAt) continue;
+
+    const bucket = byRoom.get(roomId) ?? {
+      timestamps: [],
+      senders: new Set<string>(),
+    };
+    bucket.timestamps.push(createdAt);
+    if (senderId) bucket.senders.add(senderId);
+    byRoom.set(roomId, bucket);
+  }
+
+  for (const roomId of roomIds) {
+    const bucket = byRoom.get(roomId);
+    if (!bucket) {
+      result.set(roomId, false);
+      continue;
+    }
+
+    const recentCutoff = now - LIVE_RECENT_WINDOW_MS;
+    const messagesLastMinute = bucket.timestamps.filter(
+      (time) => time >= recentCutoff,
+    ).length;
+    const messagesLastFive = bucket.timestamps.length;
+    const uniqueUsersLastFive = bucket.senders.size;
+
+    result.set(
+      roomId,
+      messagesLastFive >= LIVE_MIN_MESSAGES_5M &&
+        uniqueUsersLastFive >= LIVE_MIN_UNIQUE_USERS_5M &&
+        messagesLastMinute >= LIVE_MIN_MESSAGES_1M,
+    );
+  }
+
+  return result;
+}
+
+function getRoomStatus(
+  room: DynamicRecord,
+): "Live now" | "Upcoming" | "Active" {
+  const now = Date.now();
+
+  const start = getDateValue(room, ["start_time"]);
+  const expires = getDateValue(room, ["expires_at"]);
+
+  if (start > now) {
+    return "Upcoming";
+  }
+
+  if (!expires || expires > now) {
+    return "Live now";
+  }
+
+  return "Active";
+}
+
+function getRouteParam(
+  value: string | string[] | undefined,
+): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function decodeForwardPayload(
+  value: string | undefined,
+): ForwardPayload | null {
+  if (!value) {
+    return null;
+  }
+
+  try {
+    const decoded = JSON.parse(decodeURIComponent(value));
+
+    if (!decoded?.id) {
+      return null;
+    }
+
+    return {
+      id: String(decoded.id),
+      roomId: String(decoded.roomId || ""),
+      messageType: String(decoded.messageType || "text"),
+      messageBody:
+        typeof decoded.messageBody === "string" ? decoded.messageBody : null,
+      mediaPath:
+        typeof decoded.mediaPath === "string" ? decoded.mediaPath : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function truncatePreview(value: string, maxLength = 52): string {
+  const normalized = value.replace(/\s+/g, " ").trim();
+
+  if (normalized.length <= maxLength) {
+    return normalized;
+  }
+
+  return `${normalized.slice(0, Math.max(1, maxLength - 3)).trim()}...`;
+}
+
+async function loadConversationPreferences(
+  userId: string,
+): Promise<Record<SelectionKey, ConversationPreference>> {
+  const output: Record<SelectionKey, ConversationPreference> = {};
+
+  try {
+    const { data, error } = await (supabase as any)
+      .from(CONVERSATION_PREFERENCES_TABLE)
+      .select(
+        "conversation_type, conversation_id, is_archived, is_favorite, is_deleted",
+      )
+      .eq("user_id", userId);
+
+    if (error) {
+      console.warn(
+        "[1Go Messages] Conversation preferences unavailable:",
+        error,
+      );
+      return output;
+    }
+
+    for (const row of data ?? []) {
+      if (!isRecord(row)) continue;
+      const kind = getString(row, [
+        "conversation_type",
+      ]) as ConversationKind | null;
+      const id = getString(row, ["conversation_id"]);
+      if (!kind || !id || (kind !== "room" && kind !== "message")) continue;
+      output[`${kind}:${id}`] = {
+        isArchived: getBoolean(row, ["is_archived"]) ?? false,
+        isFavorite: getBoolean(row, ["is_favorite"]) ?? false,
+        isDeleted: getBoolean(row, ["is_deleted"]) ?? false,
+      };
+    }
+  } catch (error) {
+    console.warn(
+      "[1Go Messages] Failed to load conversation preferences:",
+      error,
+    );
+  }
+
+  return output;
+}
+
+async function upsertConversationPreference(
+  userId: string,
+  kind: ConversationKind,
+  conversationId: string,
+  patch: Partial<ConversationPreference>,
+): Promise<ConversationPreference> {
+  const payload = {
+    user_id: userId,
+    conversation_type: kind,
+    conversation_id: conversationId,
+    is_archived: patch.isArchived ?? false,
+    is_favorite: patch.isFavorite ?? false,
+    is_deleted: patch.isDeleted ?? false,
+  };
+
+  const { data, error } = await (supabase as any)
+    .from(CONVERSATION_PREFERENCES_TABLE)
+    .upsert(payload, {
+      onConflict: "user_id,conversation_type,conversation_id",
+    })
+    .select("is_archived, is_favorite, is_deleted")
+    .single();
+
+  if (error) throw error;
+
+  return {
+    isArchived: Boolean(data?.is_archived),
+    isFavorite: Boolean(data?.is_favorite),
+    isDeleted: Boolean(data?.is_deleted),
+  };
+}
+
+/* ============================================================
+   SCREEN
+============================================================ */
 
 export default function MessagesScreen() {
   const colorScheme = useColorScheme();
   const { width } = useWindowDimensions();
-
-  const electricAzure = themes.electricAzure;
-
-  const colors =
-    colorScheme === "dark" ? electricAzure.dark : electricAzure.light;
-
+  const colors: ThemeColors =
+    colorScheme === "dark"
+      ? themes.electricAzure.dark
+      : themes.electricAzure.light;
   const isDark = colorScheme === "dark";
+  const { session } = useAuth();
+  const params = useLocalSearchParams<{
+    tab?: string | string[];
+    filter?: string | string[];
+    forward?: string | string[];
+  }>();
 
-  const [activeTab, setActiveTab] = useState<MessageTab>("Chats");
-
+  const [activeTab, setActiveTab] = useState<"all" | "rooms" | "messages">(
+    "all",
+  );
+  const activeTabRef = useRef<"all" | "rooms" | "messages">("all");
+  const [conversationFilter, setConversationFilter] =
+    useState<ConversationFilter>("all");
+  const [conversationPreferences, setConversationPreferences] = useState<
+    Record<SelectionKey, ConversationPreference>
+  >({});
+  const [selectedConversations, setSelectedConversations] = useState<
+    Set<SelectionKey>
+  >(new Set());
+  const [selectionBusy, setSelectionBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
-  const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
+  const [joinedRooms, setJoinedRooms] = useState<RoomConversation[]>([]);
+  const [suggestedRooms, setSuggestedRooms] = useState<SuggestedRoom[]>([]);
+  const [privateMessages, setPrivateMessages] = useState<PrivateConversation[]>(
+    [],
+  );
 
-  const filteredConversations = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
+  const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
 
-    if (!query) {
-      return conversations;
+  const [forwardPayload, setForwardPayload] = useState<ForwardPayload | null>(
+    null,
+  );
+  const [selectedForwardDestination, setSelectedForwardDestination] =
+    useState<ForwardDestination | null>(null);
+  const [forwarding, setForwarding] = useState(false);
+
+  const horizontalPadding = Math.max(18, Math.min(26, width * 0.06));
+
+  const currentUserId = session?.userId ?? null;
+  const userIdRef = useRef<string | null>(currentUserId);
+  const joinedRoomIdsRef = useRef<Set<string>>(new Set());
+  const privateChatIdsRef = useRef<Set<string>>(new Set());
+  const realtimeChannelRef = useRef<any>(null);
+  const suppressNextPressRef = useRef(false);
+  const lastScrollYRef = useRef(0);
+  const lastBackPressAtRef = useRef(0);
+  const filterHiddenRef = useRef(false);
+  const filterBarHeight = useRef(new Animated.Value(44)).current;
+  const selectionEntrance = useRef(new Animated.Value(0)).current;
+
+  const tabSwipeResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_event, gestureState) => {
+        const horizontal = Math.abs(gestureState.dx);
+        const vertical = Math.abs(gestureState.dy);
+        return horizontal > 18 && horizontal > vertical * 1.25;
+      },
+      onPanResponderRelease: (_event, gestureState) => {
+        const horizontal = gestureState.dx;
+
+        if (Math.abs(horizontal) < 45) {
+          return;
+        }
+
+        exitSelection();
+
+        const tabOrder = ["all", "rooms", "messages"] as const;
+        const currentIndex = tabOrder.indexOf(activeTabRef.current);
+        const direction = horizontal < 0 ? 1 : -1;
+        const nextIndex = Math.max(
+          0,
+          Math.min(tabOrder.length - 1, currentIndex + direction),
+        );
+
+        if (nextIndex !== currentIndex) {
+          setActiveTab(tabOrder[nextIndex]);
+        }
+      },
+    }),
+  ).current;
+
+  useEffect(() => {
+    if (selectedConversations.size > 0) {
+      selectionEntrance.setValue(0);
+      Animated.spring(selectionEntrance, {
+        toValue: 1,
+        friction: 7,
+        tension: 85,
+        useNativeDriver: true,
+      }).start();
+    } else {
+      selectionEntrance.setValue(0);
+    }
+  }, [selectedConversations.size, selectionEntrance]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    userIdRef.current = currentUserId;
+  }, [currentUserId]);
+
+  // Keep the Messages notification badge in sync with the same unread
+  // notifications query and realtime updates used by the For You header.
+  const loadUnreadNotificationCount = useCallback(async () => {
+    if (!currentUserId) {
+      setUnreadNotificationCount(0);
+      return;
     }
 
-    return conversations.filter(
-      (conversation) =>
-        conversation.name.toLowerCase().includes(query) ||
-        conversation.preview.toLowerCase().includes(query),
-    );
-  }, [searchQuery]);
+    const { count, error } = await (supabase as any)
+      .from("notifications")
+      .select("id", { count: "exact", head: true })
+      .eq("user_id", currentUserId)
+      .is("read_at", null);
 
-  const filteredRooms = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-
-    if (!query) {
-      return roomConversations;
+    if (error) {
+      console.warn(
+        "[1Go Messages] Unread notification count unavailable:",
+        error.message,
+      );
+      return;
     }
 
-    return roomConversations.filter(
-      (room) =>
-        room.name.toLowerCase().includes(query) ||
-        room.preview.toLowerCase().includes(query),
-    );
-  }, [searchQuery]);
+    setUnreadNotificationCount(count ?? 0);
+  }, [currentUserId]);
 
-  const filteredSuggestedRooms = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-
-    if (!query) {
-      return suggestedRooms;
+  useEffect(() => {
+    if (!currentUserId) {
+      setUnreadNotificationCount(0);
+      return;
     }
 
-    return suggestedRooms.filter(
-      (room) =>
-        room.name.toLowerCase().includes(query) ||
-        room.description.toLowerCase().includes(query) ||
-        room.category.toLowerCase().includes(query),
+    void loadUnreadNotificationCount();
+
+    const channel = supabase
+      .channel(`messages-notifications-${currentUserId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "notifications",
+          filter: `user_id=eq.${currentUserId}`,
+        },
+        () => void loadUnreadNotificationCount(),
+      )
+      .subscribe();
+
+    const fallbackPoll = setInterval(() => {
+      void loadUnreadNotificationCount();
+    }, 45000);
+
+    return () => {
+      clearInterval(fallbackPoll);
+      void supabase.removeChannel(channel);
+    };
+  }, [currentUserId, loadUnreadNotificationCount]);
+
+  useEffect(() => {
+    joinedRoomIdsRef.current = new Set(joinedRooms.map((room) => room.id));
+    privateChatIdsRef.current = new Set(
+      privateMessages.map((message) => message.id),
     );
-  }, [searchQuery]);
+  }, [joinedRooms, privateMessages]);
 
-  /* =========================
-      NAVIGATION
-  ========================= */
+  useEffect(() => {
+    const onBackPress = () => {
+      const now = Date.now();
+      const elapsed = now - lastBackPressAtRef.current;
 
-  const handleConversationPress = (conversation: Conversation) => {
-    console.log("Open conversation:", conversation.id);
-  };
+      if (elapsed < 2000) {
+        BackHandler.exitApp();
+        return true;
+      }
 
-  const handleRoomPress = (room: RoomConversation) => {
-    console.log("Open room conversation:", room.id);
-  };
+      lastBackPressAtRef.current = now;
+      ToastAndroid.show("Press back again to exit", ToastAndroid.SHORT);
+      return true;
+    };
 
-  const handleSuggestedRoomPress = (room: SuggestedRoom) => {
-    console.log("Open suggested room:", room.id);
-  };
+    const subscription = BackHandler.addEventListener(
+      "hardwareBackPress",
+      onBackPress,
+    );
 
-  const handleMessageRequestsPress = () => {
-    router.push("../message-requests");
-  };
+    return () => subscription.remove();
+  }, []);
 
-  const handleForYouPress = () => {
-    router.push("../for-you");
-  };
+  /* ==========================================================
+     LOAD JOINED ROOMS
+  ========================================================== */
 
-  const handleDiscoverPress = () => {
-    router.push("../explore");
-  };
+  const loadJoinedRooms = useCallback(
+    async (userId: string): Promise<RoomConversation[]> => {
+      let memberships: any[] = [];
+      const membershipResult = await supabase
+        .from("room_members")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("status", "active");
 
-  const handlePlusPress = () => {
-    // Connect this to the existing + creation sheet.
-  };
+      if (membershipResult.error?.code === "42703") {
+        const fallbackMembershipResult = await supabase
+          .from("room_members")
+          .select("*")
+          .eq("user_id", userId)
+          .eq("status", "active");
 
-  const handleMessagesPress = () => {
-    // Already on Messages.
-  };
+        if (fallbackMembershipResult.error) {
+          throw fallbackMembershipResult.error;
+        }
 
-  const handleProfilePress = () => {
-    router.push("../profile");
-  };
+        memberships = (fallbackMembershipResult.data ?? []) as any[];
+      } else {
+        if (membershipResult.error) {
+          throw membershipResult.error;
+        }
+
+        memberships = (membershipResult.data ?? []) as any[];
+      }
+
+      const roomIds = (memberships ?? [])
+        .map((membership) => membership.room_id)
+        .filter((id): id is string => typeof id === "string");
+
+      if (roomIds.length === 0) {
+        setJoinedRooms([]);
+        return [];
+      }
+
+      const messageLimit = Math.min(Math.max(roomIds.length * 20, 250), 1000);
+
+      /*
+       * Resolve the exact room metrics before the conversation rows are
+       * rendered. This prevents the UI from ever rendering 0 first and then
+       * replacing it with the real number in a background pass.
+       */
+      const roomMetricPromises = roomIds.map(async (roomId) => {
+        const [messageCountResult, peopleCountResult] = await Promise.all([
+          supabase
+            .from("room_messages")
+            .select("id", { count: "exact", head: true })
+            .eq("room_id", roomId)
+            .is("deleted_at", null),
+          supabase
+            .from("room_members")
+            .select("user_id", { count: "exact", head: true })
+            .eq("room_id", roomId)
+            .eq("status", "active"),
+        ]);
+
+        return {
+          id: roomId,
+          messageCount:
+            typeof messageCountResult.count === "number"
+              ? messageCountResult.count
+              : null,
+          people:
+            typeof peopleCountResult.count === "number"
+              ? peopleCountResult.count
+              : null,
+        };
+      });
+
+      const [roomsResult, messagesResult, roomMetricResults, liveMetrics] =
+        await Promise.all([
+          supabase.from("rooms").select("*").in("id", roomIds),
+          supabase
+            .from("room_messages")
+            .select("*")
+            .in("room_id", roomIds)
+            .is("deleted_at", null)
+            .order("created_at", { ascending: false })
+            .limit(messageLimit),
+          Promise.all(roomMetricPromises),
+          loadRoomLiveMetrics(roomIds),
+        ]);
+
+      const roomMetrics = new Map(
+        roomMetricResults.map((metric) => [metric.id, metric]),
+      );
+
+      if (roomsResult.error) {
+        throw roomsResult.error;
+      }
+
+      if (messagesResult.error) {
+        console.warn(
+          "[1Go Messages] Room message preview unavailable:",
+          messagesResult.error,
+        );
+      }
+
+      const latestByRoom = new Map<string, DynamicRecord>();
+      const roomMessagesByRoom = new Map<string, DynamicRecord[]>();
+
+      for (const raw of messagesResult.data ?? []) {
+        if (!isRecord(raw)) {
+          continue;
+        }
+
+        const roomId = getString(raw, ["room_id"]);
+
+        if (!roomId) {
+          continue;
+        }
+
+        if (!latestByRoom.has(roomId)) {
+          latestByRoom.set(roomId, raw);
+        }
+
+        const existing = roomMessagesByRoom.get(roomId) ?? [];
+        existing.push(raw);
+        roomMessagesByRoom.set(roomId, existing);
+      }
+
+      const latestSenderIds = Array.from(latestByRoom.values())
+        .map((raw) => getString(raw, ["sender_id"]))
+        .filter((value): value is string => Boolean(value));
+
+      const profileMap = new Map<string, DynamicRecord>();
+
+      if (latestSenderIds.length > 0) {
+        const { data: profiles } = await supabase
+          .from("profiles")
+          .select("*")
+          .in("id", Array.from(new Set(latestSenderIds)));
+
+        for (const profile of profiles ?? []) {
+          if (!isRecord(profile)) {
+            continue;
+          }
+
+          const profileId = getString(profile, ["id"]);
+
+          if (profileId) {
+            profileMap.set(profileId, profile);
+          }
+        }
+      }
+
+      const roomImageMap = new Map<string, string>();
+      await Promise.all(
+        ((roomsResult.data ?? []) as unknown as DynamicRecord[]).map(
+          async (raw) => {
+            const roomId = getString(raw, ["id"]);
+            if (!roomId) return;
+
+            const roomImage = await resolveStorageImage(
+              getOptionalImageUrl(raw),
+              STORAGE_BUCKET,
+            );
+
+            if (roomImage) {
+              roomImageMap.set(roomId, roomImage);
+            }
+          },
+        ),
+      );
+
+      const normalized = (
+        (roomsResult.data ?? []) as unknown as DynamicRecord[]
+      )
+        .map((raw): RoomConversation => {
+          const roomId = getString(raw, ["id"]) ?? "";
+          const latest = latestByRoom.get(roomId);
+          const latestSenderId = latest
+            ? getString(latest, ["sender_id"])
+            : null;
+          const senderProfile = latestSenderId
+            ? profileMap.get(latestSenderId)
+            : undefined;
+          const senderName =
+            latestSenderId === userId
+              ? "You"
+              : getString(senderProfile ?? {}, [
+                  "display_name",
+                  "name",
+                  "username",
+                ]);
+          const lastActivity = getDateValue(latest ?? raw, [
+            "created_at",
+            "updated_at",
+            "start_time",
+          ]);
+
+          const roomMessages = roomMessagesByRoom.get(roomId) ?? [];
+          const membership = (memberships ?? []).find(
+            (candidate: any) => candidate?.room_id === roomId,
+          );
+          const persistedReadAt = getDateValue(membership ?? {}, [
+            "last_read_at",
+          ]);
+          const sessionReadAt = roomReadAtCache.get(roomId) ?? 0;
+          const readAt = Math.max(persistedReadAt, sessionReadAt);
+          const unread = readAt
+            ? roomMessages.filter((message) => {
+                const senderId = getString(message, ["sender_id"]);
+                const createdAt = getDateValue(message, ["created_at"]);
+                return senderId !== userId && createdAt > readAt;
+              }).length
+            : roomMessages.filter((message) => {
+                const senderId = getString(message, ["sender_id"]);
+                return senderId !== userId;
+              }).length;
+
+          const isPresenting = (memberships ?? []).some(
+            (membership) =>
+              membership.room_id === raw.id &&
+              ["host", "moderator", "presenter", "creator"].includes(
+                membership.role,
+              ),
+          );
+
+          const roomSearchText = [
+            getString(raw, ["name", "title"]),
+            getString(raw, ["description"]),
+            ...roomMessages.map((message) => getMessagePreview(message)),
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+
+          return {
+            id: roomId,
+            name: getString(raw, ["name", "title"]) ?? "Room",
+            description: getString(raw, ["description"]),
+            imageUrl: roomImageMap.get(roomId) ?? null,
+            preview: latest
+              ? truncatePreview(getMessagePreview(latest, senderName), 58)
+              : "Join the conversation and meet people",
+            time: formatConversationTimestamp(lastActivity),
+            lastActivity,
+            unread,
+            people:
+              roomMetrics.get(roomId)?.people ??
+              getNumber(raw, ["current_participants", "participants"]),
+            messageCount: roomMetrics.get(roomId)?.messageCount ?? 0,
+            status: getRoomStatus(raw),
+            isLive: liveMetrics.get(roomId) === true,
+            isPresenting,
+            hasMention: getMentionState(latest, userId),
+            lastMessageIsOwn: latestSenderId === userId,
+            lastMessageStatus: getMessageStatus(
+              latest,
+              latestSenderId === userId,
+            ),
+            searchText: roomSearchText,
+          };
+        })
+        .filter((room) => room.id.length > 0);
+
+      normalized.sort((a, b) => b.lastActivity - a.lastActivity);
+      setJoinedRooms(normalized);
+
+      return normalized;
+    },
+    [],
+  );
+
+  /* ==========================================================
+     LOAD SUGGESTED ROOMS
+  ========================================================== */
+
+  const loadSuggestedRooms = useCallback(
+    async (joinedRoomIds: Set<string>) => {
+      const { data, error } = await supabase.rpc("get_recommended_rooms", {
+        p_limit: 10,
+      });
+
+      // Discover uses get_discover_rooms for the authoritative participant
+      // count. Reuse those counts here because get_recommended_rooms may omit
+      // current_participants from its recommendation rows. This lookup is
+      // deliberately isolated so a count lookup failure cannot block rooms.
+      const discoverParticipantCounts = new Map<string, number>();
+      try {
+        const { data: discoverRoomRows, error: discoverRoomsError } = await (
+          supabase as any
+        ).rpc("get_discover_rooms", {
+          p_limit: 30,
+        });
+
+        if (discoverRoomsError) {
+          console.warn(
+            "[1Go Messages] Discover room-count lookup failed:",
+            discoverRoomsError,
+          );
+        } else if (Array.isArray(discoverRoomRows)) {
+          for (const raw of discoverRoomRows) {
+            if (!isRecord(raw)) continue;
+
+            const roomId = getString(raw, ["id", "room_id"]);
+            const participantCount = getNumber(
+              raw,
+              ["current_participants", "participants"],
+              Number.NaN,
+            );
+
+            if (roomId && Number.isFinite(participantCount)) {
+              discoverParticipantCounts.set(roomId, participantCount);
+            }
+          }
+        }
+      } catch (discoverRoomsError) {
+        console.warn(
+          "[1Go Messages] Discover room-count lookup failed:",
+          discoverRoomsError,
+        );
+      }
+
+      let rows: DynamicRecord[];
+
+      if (error) {
+        console.warn("[1Go Messages] Recommended rooms RPC failed:", error);
+
+        const { data: fallbackRooms, error: fallbackError } = await supabase
+          .from("rooms")
+          .select("*")
+          .eq("status", "active")
+          .eq("visibility", "public")
+          .order("current_participants", { ascending: false })
+          .limit(10);
+
+        if (fallbackError) {
+          throw fallbackError;
+        }
+
+        rows = (fallbackRooms ?? []) as unknown as DynamicRecord[];
+      } else {
+        rows = (data ?? []) as unknown as DynamicRecord[];
+      }
+
+      const normalizedRows = rows
+        .map(normalizeSuggestedRoom)
+        .filter((room) => room.id.length > 0 && !joinedRoomIds.has(room.id));
+
+      // Use the canonical rooms table for images, exactly like the All
+      // conversations list. The recommendations RPC can return a different
+      // shape, so its image field alone is not a reliable source.
+      const suggestedRoomIds = normalizedRows.map((room) => room.id);
+      const canonicalRoomImageMap = new Map<string, string>();
+      const canonicalRoomParticipantCounts = new Map<string, number>();
+      let canonicalRoomRowsLoaded = false;
+
+      if (suggestedRoomIds.length > 0) {
+        const { data: canonicalRooms, error: canonicalRoomsError } =
+          await supabase.from("rooms").select("*").in("id", suggestedRoomIds);
+
+        if (canonicalRoomsError) {
+          console.warn(
+            "[1Go Messages] Suggested room image lookup failed:",
+            canonicalRoomsError,
+          );
+        } else {
+          canonicalRoomRowsLoaded = true;
+
+          await Promise.all(
+            ((canonicalRooms ?? []) as unknown as DynamicRecord[]).map(
+              async (raw) => {
+                const roomId = getString(raw, ["id"]);
+                if (!roomId) return;
+
+                const participantCount = getNumber(
+                  raw,
+                  ["current_participants", "participants"],
+                  Number.NaN,
+                );
+                if (Number.isFinite(participantCount)) {
+                  canonicalRoomParticipantCounts.set(roomId, participantCount);
+                }
+
+                // This is the same field lookup and storage resolution used
+                // by the regular All rooms list above.
+                const roomImage = await resolveStorageImage(
+                  getOptionalImageUrl(raw),
+                  STORAGE_BUCKET,
+                );
+
+                if (roomImage) {
+                  canonicalRoomImageMap.set(roomId, roomImage);
+                }
+              },
+            ),
+          );
+        }
+      }
+
+      const baseNormalized: SuggestedRoom[] = await Promise.all(
+        normalizedRows.map(async (room) => {
+          const participantCount =
+            discoverParticipantCounts.get(room.id) ??
+            canonicalRoomParticipantCounts.get(room.id);
+
+          return {
+            ...room,
+            people:
+              participantCount === undefined
+                ? room.people
+                : formatSuggestedPeopleCount(participantCount),
+            imageUrl: canonicalRoomRowsLoaded
+              ? (canonicalRoomImageMap.get(room.id) ?? null)
+              : await resolveStorageImage(room.imageUrl, STORAGE_BUCKET),
+          };
+        }),
+      );
+
+      const liveMetrics = await loadRoomLiveMetrics(
+        baseNormalized.map((room) => room.id),
+      );
+      const normalized: SuggestedRoom[] = baseNormalized.map((room) => ({
+        ...room,
+        status: (liveMetrics.get(room.id)
+          ? "Live now"
+          : room.status === "Starting soon"
+            ? "Starting soon"
+            : "Active") as SuggestedRoom["status"],
+      }));
+
+      setSuggestedRooms(normalized);
+
+      if (currentUserId) {
+        const cached = messagesCenterCache.get(currentUserId);
+
+        if (cached) {
+          messagesCenterCache.set(currentUserId, {
+            ...cached,
+            suggestedRooms: normalized,
+            cachedAt: Date.now(),
+          });
+        }
+      }
+    },
+    [currentUserId],
+  );
+
+  /* ==========================================================
+     LOAD PRIVATE MESSAGES
+  ========================================================== */
+
+  const loadPrivateMessages = useCallback(async (userId: string) => {
+    try {
+      const { data: membershipRows, error: membershipError } = await supabase
+        .from("private_chat_members")
+        .select("*")
+        .eq("user_id", userId);
+
+      if (membershipError) {
+        throw membershipError;
+      }
+
+      const memberships = (membershipRows ?? []).filter(isRecord);
+
+      // A bad/duplicated membership response must never render the same
+      // conversation more than once in Messages. The chat ID is the stable
+      // identity of a private conversation.
+      const chatIds = Array.from(
+        new Set(
+          memberships
+            .map((row) =>
+              getString(row, ["chat_id", "private_chat_id", "conversation_id"]),
+            )
+            .filter((value): value is string => Boolean(value)),
+        ),
+      );
+
+      if (chatIds.length === 0) {
+        setPrivateMessages([]);
+        return [];
+      }
+
+      const [chatRowsResult, participantRowsResult, messageRowsResult] =
+        await Promise.all([
+          supabase.from("private_chats").select("*").in("id", chatIds),
+          supabase
+            .from("private_chat_members")
+            .select(
+              "user_id, chat_id, profiles(id, display_name, username, profile_photo_url, bio, city)",
+            )
+            .in("chat_id", chatIds)
+            .neq("user_id", userId),
+          supabase
+            .from("private_messages")
+            .select("*")
+            .in("chat_id", chatIds)
+            .order("created_at", { ascending: false })
+            .limit(Math.min(Math.max(chatIds.length * 20, 200), 1000)),
+        ]);
+
+      const participantRecords = (participantRowsResult.data ?? []).filter(
+        isRecord,
+      );
+
+      const otherUserIds = participantRecords
+        .map((row) => getString(row, ["user_id"]))
+        .filter((value): value is string => Boolean(value));
+
+      const profileMap = new Map<string, DynamicRecord>();
+
+      // First use the actual FK relationship from private_chat_members -> profiles.
+      for (const row of participantRecords) {
+        const profileValue = isRecord(row.profiles) ? row.profiles : null;
+        const profileId = profileValue ? getString(profileValue, ["id"]) : null;
+
+        if (profileId && profileValue) {
+          profileMap.set(profileId, profileValue);
+        }
+      }
+
+      // Fallback: explicitly load the same profile ids when the nested relation
+      // is unavailable in the generated Supabase types/runtime response.
+      const missingProfileIds = otherUserIds.filter(
+        (id) => !profileMap.has(id),
+      );
+
+      if (missingProfileIds.length > 0) {
+        const { data: profiles, error: profileError } = await supabase
+          .from("profiles")
+          .select(
+            "id, display_name, username, profile_photo_url, bio, city, status",
+          )
+          .in("id", Array.from(new Set(missingProfileIds)));
+
+        if (profileError) {
+          console.warn(
+            "[1Go Messages] Could not load private-chat profiles:",
+            profileError,
+          );
+        }
+
+        for (const raw of profiles ?? []) {
+          if (!isRecord(raw)) {
+            continue;
+          }
+
+          const id = getString(raw, ["id"]);
+
+          if (id) {
+            profileMap.set(id, raw);
+          }
+        }
+      }
+
+      const resolvedProfileImageMap = new Map<string, string>();
+      await Promise.all(
+        Array.from(profileMap.entries()).map(async ([profileId, profile]) => {
+          const value = getString(profile, [
+            "profile_photo_url",
+            "avatar_url",
+            "photo_url",
+            "profile_image_url",
+          ]);
+          const resolved = await resolveStorageImage(value, "profile-media");
+          if (resolved) {
+            resolvedProfileImageMap.set(profileId, resolved);
+          }
+        }),
+      );
+
+      if (messageRowsResult.error) {
+        console.warn(
+          "[1Go Messages] Private message preview unavailable:",
+          messageRowsResult.error,
+        );
+      }
+
+      const latestByChat = new Map<string, DynamicRecord>();
+      const messagesByChat = new Map<string, DynamicRecord[]>();
+
+      for (const raw of messageRowsResult.data ?? []) {
+        if (!isRecord(raw)) {
+          continue;
+        }
+
+        const chatId = getString(raw, [
+          "chat_id",
+          "private_chat_id",
+          "conversation_id",
+        ]);
+
+        if (!chatId) {
+          continue;
+        }
+
+        if (!latestByChat.has(chatId)) {
+          latestByChat.set(chatId, raw);
+        }
+
+        const existing = messagesByChat.get(chatId) ?? [];
+        existing.push(raw);
+        messagesByChat.set(chatId, existing);
+      }
+
+      const normalized = chatIds.map((chatId): PrivateConversation => {
+        const member = participantRecords.find(
+          (row) =>
+            getString(row, [
+              "chat_id",
+              "private_chat_id",
+              "conversation_id",
+            ]) === chatId,
+        );
+
+        const otherUserId = member ? getString(member, ["user_id"]) : null;
+        const profile = otherUserId ? profileMap.get(otherUserId) : undefined;
+        const latest = latestByChat.get(chatId);
+        const chatRecord = (chatRowsResult.data ?? []).find(
+          (raw) => isRecord(raw) && raw.id === chatId,
+        );
+
+        const messages = messagesByChat.get(chatId) ?? [];
+        const unread = messages.filter((message) => {
+          const senderId = getString(message, ["sender_id"]);
+          return senderId !== userId && !getString(message, ["read_at"]);
+        }).length;
+
+        const lastActivity = getDateValue(latest ?? chatRecord ?? {}, [
+          "created_at",
+          "updated_at",
+          "last_message_at",
+        ]);
+
+        const latestSenderId = latest ? getString(latest, ["sender_id"]) : null;
+
+        const resolvedName =
+          getString(profile ?? {}, [
+            "display_name",
+            "full_name",
+            "name",
+            "username",
+          ]) ??
+          getString(chatRecord ?? {}, ["name"]) ??
+          "1Go User";
+
+        const senderLabel =
+          latestSenderId === userId
+            ? "You"
+            : latestSenderId && latestSenderId === otherUserId
+              ? resolvedName
+              : null;
+
+        const privateSearchText = [
+          resolvedName,
+          getString(profile ?? {}, ["username"]),
+          ...messages.map((message) => getMessagePreview(message)),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+
+        return {
+          id: chatId,
+          name: resolvedName,
+          username: getString(profile ?? {}, ["username"]),
+          profilePhotoUrl: otherUserId
+            ? (resolvedProfileImageMap.get(otherUserId) ??
+              getString(profile ?? {}, [
+                "profile_photo_url",
+                "avatar_url",
+                "photo_url",
+              ]))
+            : null,
+          preview: latest
+            ? truncatePreview(getMessagePreview(latest, senderLabel), 58)
+            : "Start the conversation",
+          time: formatConversationTimestamp(lastActivity),
+          unread,
+          lastActivity,
+          lastMessageIsOwn: latestSenderId === userId,
+          lastMessageStatus: getMessageStatus(
+            latest,
+            latestSenderId === userId,
+          ),
+          searchText: privateSearchText,
+        };
+      });
+
+      normalized.sort((a, b) => b.lastActivity - a.lastActivity);
+
+      const pendingDeliveryIds = (messageRowsResult.data ?? [])
+        .filter(isRecord)
+        .filter((row) => getString(row, ["sender_id"]) !== userId)
+        .filter((row) => !getString(row, ["delivered_at"]))
+        .map((row) => getString(row, ["id"]))
+        .filter((value): value is string => Boolean(value));
+
+      if (pendingDeliveryIds.length) {
+        await (supabase as any).rpc("mark_private_messages_delivered", {
+          p_message_ids: Array.from(new Set(pendingDeliveryIds)),
+        });
+      }
+
+      setPrivateMessages(normalized);
+      return normalized;
+    } catch (error) {
+      console.warn("[1Go Messages] Failed to load private messages:", error);
+      setPrivateMessages([]);
+      return [];
+    }
+  }, []);
+
+  /* ==========================================================
+     LOAD EVERYTHING — PROGRESSIVE / CACHED
+  ========================================================== */
+
+  const loadData = useCallback(
+    async (mode: "initial" | "refresh" | "background" = "initial") => {
+      const userId = session?.userId;
+
+      if (!userId) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+        return;
+      }
+
+      try {
+        if (mode === "refresh") {
+          setIsRefreshing(true);
+        } else if (mode === "initial") {
+          setIsLoading(true);
+        }
+
+        const [rooms, privateConversations, preferences] = await Promise.all([
+          loadJoinedRooms(userId),
+          loadPrivateMessages(userId),
+          loadConversationPreferences(userId),
+        ]);
+
+        const joinedRoomIds = new Set(rooms.map((room) => room.id));
+
+        setConversationPreferences(preferences);
+        messagesCenterCache.set(userId, {
+          rooms,
+          privateMessages: privateConversations,
+          suggestedRooms,
+          cachedAt: Date.now(),
+        });
+
+        setIsLoading(false);
+
+        // Suggested rooms are secondary content. They should never delay the
+        // conversation list from becoming usable.
+        void loadSuggestedRooms(joinedRoomIds).catch((error) => {
+          console.warn("[1Go Messages] Suggested room load failed:", error);
+        });
+      } catch (error) {
+        console.error("[1Go Messages] Failed to load message center:", error);
+
+        if (mode !== "background") {
+          Alert.alert(
+            "Unable to load messages",
+            "We couldn't load your conversations right now. Please try again.",
+          );
+        }
+      } finally {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
+    },
+    [session?.userId, loadJoinedRooms, loadPrivateMessages, loadSuggestedRooms],
+  );
+
+  useEffect(() => {
+    const userId = session?.userId;
+
+    if (!userId) {
+      setIsLoading(false);
+      return;
+    }
+
+    const cached = messagesCenterCache.get(userId);
+
+    if (cached) {
+      setJoinedRooms(cached.rooms);
+      setPrivateMessages(cached.privateMessages);
+      setSuggestedRooms(cached.suggestedRooms);
+      void loadConversationPreferences(userId).then(setConversationPreferences);
+      setIsLoading(false);
+
+      const freshEnough = Date.now() - cached.cachedAt < CENTER_CACHE_TTL;
+
+      void loadData(freshEnough ? "background" : "background");
+      return;
+    }
+
+    void loadData("initial");
+  }, [session?.userId, loadData]);
+
+  /* ==========================================================
+     ROUTE / FORWARD MODE
+  ========================================================== */
+
+  const routeForwardValue = getRouteParam(params.forward);
+  const routeTabValue = getRouteParam(params.tab);
+  const routeFilterValue = getRouteParam(params.filter);
+
+  useEffect(() => {
+    if (
+      routeTabValue === "all" ||
+      routeTabValue === "rooms" ||
+      routeTabValue === "messages"
+    ) {
+      setActiveTab(routeTabValue);
+    } else if (
+      routeTabValue === "unread" ||
+      routeTabValue === "favorite" ||
+      routeTabValue === "archived"
+    ) {
+      // Backward-compatible support for older links that used `tab` for the filter.
+      setConversationFilter(routeTabValue);
+    }
+
+    if (
+      routeFilterValue === "all" ||
+      routeFilterValue === "unread" ||
+      routeFilterValue === "favorite" ||
+      routeFilterValue === "archived"
+    ) {
+      setConversationFilter(routeFilterValue);
+    }
+
+    if (routeForwardValue) {
+      const payload = decodeForwardPayload(routeForwardValue);
+      setForwardPayload(payload);
+      setSelectedForwardDestination(null);
+      setActiveTab("all");
+      setConversationFilter("all");
+    } else {
+      setForwardPayload(null);
+      setSelectedForwardDestination(null);
+    }
+  }, [routeFilterValue, routeForwardValue, routeTabValue]);
+
+  /* ==========================================================
+     REALTIME MESSAGE CENTER
+  ========================================================== */
+
+  useEffect(() => {
+    const refreshLiveState = async () => {
+      const joinedIds = Array.from(joinedRoomIdsRef.current);
+      const suggestedIds = suggestedRooms.map((room) => room.id);
+      const roomIds = Array.from(new Set([...joinedIds, ...suggestedIds]));
+
+      if (roomIds.length === 0) return;
+
+      const liveMap = await loadRoomLiveMetrics(roomIds);
+
+      setJoinedRooms((current) =>
+        current.map((room) => ({
+          ...room,
+          isLive: liveMap.get(room.id) === true,
+        })),
+      );
+
+      setSuggestedRooms((current) =>
+        current.map((room) => ({
+          ...room,
+          status: liveMap.get(room.id)
+            ? "Live now"
+            : room.status === "Starting soon"
+              ? "Starting soon"
+              : "Active",
+        })),
+      );
+    };
+
+    void refreshLiveState();
+    const interval = setInterval(() => {
+      void refreshLiveState();
+    }, 30 * 1000);
+
+    return () => clearInterval(interval);
+  }, [suggestedRooms.map((room) => room.id).join(",")]);
+
+  useEffect(() => {
+    const userId = session?.userId;
+
+    if (!userId) {
+      return;
+    }
+
+    if (realtimeChannelRef.current) {
+      void supabase.removeChannel(realtimeChannelRef.current);
+      realtimeChannelRef.current = null;
+    }
+
+    const channel = supabase
+      .channel(`messages-center-${userId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "room_messages",
+        },
+        (payload) => {
+          const row = payload.new as DynamicRecord;
+          const roomId = getString(row, ["room_id"]);
+
+          if (!roomId || !joinedRoomIdsRef.current.has(roomId)) {
+            return;
+          }
+
+          const currentUser = userIdRef.current;
+          const senderId = getString(row, ["sender_id"]);
+          const incomingFromOther = senderId !== currentUser;
+          const createdAt = getDateValue(row, ["created_at"]);
+
+          void loadRoomLiveMetrics([roomId]).then((liveMap) => {
+            setJoinedRooms((current) => {
+              const existing = current.find((room) => room.id === roomId);
+              if (!existing) return current;
+
+              const nextRoom: RoomConversation = {
+                ...existing,
+                preview: truncatePreview(
+                  getMessagePreview(
+                    row,
+                    senderId === currentUser ? "You" : null,
+                  ),
+                  58,
+                ),
+                time: formatConversationTimestamp(createdAt),
+                lastActivity: createdAt,
+                unread: incomingFromOther
+                  ? existing.unread + 1
+                  : existing.unread,
+                hasMention: getMentionState(row, currentUser ?? ""),
+                lastMessageIsOwn: senderId === currentUser,
+                lastMessageStatus: getMessageStatus(
+                  row,
+                  senderId === currentUser,
+                ),
+                searchText:
+                  `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
+                messageCount: Math.max(0, existing.messageCount + 1),
+                isLive: liveMap.get(roomId) === true,
+              };
+
+              return [
+                nextRoom,
+                ...current.filter((room) => room.id !== roomId),
+              ];
+            });
+          });
+
+          const preference = getConversationPreference("room", roomId);
+          if (preference.isDeleted && currentUser) {
+            const next = { ...preference, isDeleted: false };
+            updatePreferenceState(`room:${roomId}`, next);
+            void upsertConversationPreference(
+              currentUser,
+              "room",
+              roomId,
+              next,
+            ).catch(() => undefined);
+          }
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "room_messages",
+        },
+        async (payload) => {
+          const row = payload.new as DynamicRecord;
+          const roomId = getString(row, ["room_id"]);
+
+          if (!roomId || !joinedRoomIdsRef.current.has(roomId)) {
+            return;
+          }
+
+          if (getString(row, ["deleted_at"])) {
+            const { data } = await supabase
+              .from("room_messages")
+              .select("*")
+              .eq("room_id", roomId)
+              .is("deleted_at", null)
+              .order("created_at", { ascending: false })
+              .limit(1);
+
+            const latest = data?.[0] as DynamicRecord | undefined;
+            const createdAt = latest ? getDateValue(latest, ["created_at"]) : 0;
+
+            setJoinedRooms((current) => {
+              const existing = current.find((room) => room.id === roomId);
+
+              if (!existing) {
+                return current;
+              }
+
+              return [
+                {
+                  ...existing,
+                  preview: latest
+                    ? truncatePreview(getMessagePreview(latest), 58)
+                    : "Join the conversation and meet people",
+                  lastActivity: createdAt,
+                  time: formatConversationTimestamp(createdAt),
+                  messageCount: Math.max(0, existing.messageCount - 1),
+                },
+                ...current
+                  .filter((room) => room.id !== roomId)
+                  .sort((a, b) => b.lastActivity - a.lastActivity),
+              ];
+            });
+
+            return;
+          }
+
+          const senderId = getString(row, ["sender_id"]);
+          const createdAt = getDateValue(row, ["created_at"]);
+
+          void loadRoomLiveMetrics([roomId]).then((liveMap) => {
+            setJoinedRooms((current) => {
+              const existing = current.find((room) => room.id === roomId);
+
+              if (!existing) {
+                return current;
+              }
+
+              const updated = {
+                ...existing,
+                preview: truncatePreview(
+                  getMessagePreview(row, senderId === userId ? "You" : null),
+                  58,
+                ),
+                lastActivity: createdAt,
+                time: formatConversationTimestamp(createdAt),
+                hasMention: getMentionState(row, userId),
+                lastMessageIsOwn: senderId === userId,
+                lastMessageStatus: getMessageStatus(row, senderId === userId),
+                searchText:
+                  `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
+                isLive: liveMap.get(roomId) === true,
+              };
+
+              return [updated, ...current.filter((room) => room.id !== roomId)];
+            });
+          });
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "private_messages",
+        },
+        (payload) => {
+          const row = payload.new as DynamicRecord;
+          const chatId = getString(row, [
+            "chat_id",
+            "private_chat_id",
+            "conversation_id",
+          ]);
+
+          if (!chatId || !privateChatIdsRef.current.has(chatId)) {
+            return;
+          }
+
+          const senderId = getString(row, ["sender_id"]);
+          const createdAt = getDateValue(row, ["created_at"]);
+          const incomingFromOther = senderId !== userId;
+
+          const preference = getConversationPreference("message", chatId);
+          if (preference.isDeleted && userId) {
+            const nextPreference = { ...preference, isDeleted: false };
+            updatePreferenceState(`message:${chatId}`, nextPreference);
+            void upsertConversationPreference(
+              userId,
+              "message",
+              chatId,
+              nextPreference,
+            ).catch(() => undefined);
+          }
+
+          setPrivateMessages((current) => {
+            const existing = current.find((message) => message.id === chatId);
+
+            if (!existing) {
+              return current;
+            }
+
+            const updated = {
+              ...existing,
+              preview: truncatePreview(
+                getMessagePreview(row, senderId === userId ? "You" : null),
+                58,
+              ),
+              lastActivity: createdAt,
+              time: formatConversationTimestamp(createdAt),
+              unread: incomingFromOther ? existing.unread + 1 : existing.unread,
+              lastMessageIsOwn: senderId === userId,
+              lastMessageStatus: getMessageStatus(row, senderId === userId),
+              searchText:
+                `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
+            };
+
+            return [
+              updated,
+              ...current.filter((message) => message.id !== chatId),
+            ];
+          });
+
+          if (incomingFromOther && row.id) {
+            void (supabase as any).rpc("mark_private_messages_delivered", {
+              p_message_ids: [row.id],
+            });
+          }
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "private_messages",
+        },
+        (payload) => {
+          const row = payload.new as DynamicRecord;
+          const chatId = getString(row, [
+            "chat_id",
+            "private_chat_id",
+            "conversation_id",
+          ]);
+          if (!chatId || !privateChatIdsRef.current.has(chatId)) {
+            return;
+          }
+
+          const updatedAt = getDateValue(row, ["created_at"]);
+          const senderId = getString(row, ["sender_id"]);
+
+          setPrivateMessages((current) =>
+            current.map((message) =>
+              message.id === chatId && updatedAt >= message.lastActivity
+                ? {
+                    ...message,
+                    lastMessageStatus: getMessageStatus(
+                      row,
+                      senderId === userId,
+                    ),
+                  }
+                : message,
+            ),
+          );
+        },
+      )
+      .subscribe();
+
+    realtimeChannelRef.current = channel;
+
+    return () => {
+      if (realtimeChannelRef.current === channel) {
+        realtimeChannelRef.current = null;
+      }
+
+      void supabase.removeChannel(channel);
+    };
+  }, [session?.userId]);
+
+  const getConversationPreference = useCallback(
+    (kind: ConversationKind, id: string): ConversationPreference => {
+      return (
+        conversationPreferences[`${kind}:${id}`] ??
+        DEFAULT_CONVERSATION_PREFERENCE
+      );
+    },
+    [conversationPreferences],
+  );
+
+  const updatePreferenceState = useCallback(
+    (key: SelectionKey, next: ConversationPreference) => {
+      setConversationPreferences((current) => ({ ...current, [key]: next }));
+    },
+    [],
+  );
+
+  const enterSelection = useCallback((kind: ConversationKind, id: string) => {
+    setSelectedConversations((current) => {
+      const next = new Set(current);
+      next.add(`${kind}:${id}` as SelectionKey);
+      return next;
+    });
+  }, []);
+
+  const toggleSelection = useCallback((kind: ConversationKind, id: string) => {
+    setSelectedConversations((current) => {
+      const next = new Set(current);
+      const key = `${kind}:${id}` as SelectionKey;
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  const exitSelection = useCallback(() => {
+    setSelectedConversations(new Set());
+  }, []);
+
+  const leaveRooms = useCallback(
+    async (roomIds: string[]) => {
+      const userId = userIdRef.current;
+      if (!userId || roomIds.length === 0) return;
+      try {
+        setSelectionBusy(true);
+        const { error } = await (supabase as any)
+          .from("room_members")
+          .update({ status: "left" })
+          .eq("user_id", userId)
+          .in("room_id", roomIds);
+        if (error) throw error;
+
+        await Promise.all(
+          roomIds.map(async (roomId) => {
+            const current = getConversationPreference("room", roomId);
+            const next = { ...current, isDeleted: true };
+            updatePreferenceState(`room:${roomId}`, next);
+            try {
+              await upsertConversationPreference(userId, "room", roomId, next);
+            } catch (preferenceError) {
+              console.warn(
+                "[1Go Messages] Could not persist room leave preference:",
+                preferenceError,
+              );
+            }
+          }),
+        );
+
+        setJoinedRooms((current) =>
+          current.filter((room) => !roomIds.includes(room.id)),
+        );
+        exitSelection();
+      } catch (error: any) {
+        Alert.alert(
+          "Unable to leave room",
+          error?.message || "Please try again.",
+        );
+      } finally {
+        setSelectionBusy(false);
+      }
+    },
+    [exitSelection, getConversationPreference, updatePreferenceState],
+  );
+
+  const longPressAction = useCallback(
+    (kind: ConversationKind, id: string) => {
+      // Match the familiar mobile messaging interaction: a long press immediately
+      // enters selection mode for that conversation; no system alert/menu is shown.
+      suppressNextPressRef.current = true;
+      setTimeout(() => {
+        suppressNextPressRef.current = false;
+      }, 450);
+      enterSelection(kind, id);
+    },
+    [enterSelection],
+  );
+
+  /* ==========================================================
+     SEARCH + FILTER
+  ========================================================== */
+
+  const query = searchQuery.trim().toLowerCase();
+
+  const visibleRooms = useMemo(() => {
+    return joinedRooms.filter((room) => {
+      const preference = getConversationPreference("room", room.id);
+      if (preference.isDeleted) return false;
+      if (conversationFilter === "archived") return preference.isArchived;
+      if (preference.isArchived) return false;
+      if (conversationFilter === "unread" && room.unread <= 0) return false;
+      if (conversationFilter === "favorite" && !preference.isFavorite)
+        return false;
+      if (query && !room.searchText.includes(query)) return false;
+      return true;
+    });
+  }, [joinedRooms, conversationFilter, getConversationPreference, query]);
+
+  const visibleMessages = useMemo(() => {
+    return privateMessages.filter((message) => {
+      const preference = getConversationPreference("message", message.id);
+      if (preference.isDeleted) return false;
+      if (conversationFilter === "archived") return preference.isArchived;
+      if (preference.isArchived) return false;
+      if (conversationFilter === "unread" && message.unread <= 0) return false;
+      if (conversationFilter === "favorite" && !preference.isFavorite)
+        return false;
+      if (query && !message.searchText.includes(query)) return false;
+      return true;
+    });
+  }, [privateMessages, conversationFilter, getConversationPreference, query]);
+
+  const combinedConversations = useMemo<
+    Array<
+      | { kind: "room"; id: string; activity: number; room: RoomConversation }
+      | {
+          kind: "message";
+          id: string;
+          activity: number;
+          message: PrivateConversation;
+        }
+    >
+  >(() => {
+    const roomItems = visibleRooms.map((room) => ({
+      kind: "room" as const,
+      id: `room-${room.id}`,
+      activity: room.lastActivity,
+      room,
+    }));
+
+    const messageItems = visibleMessages.map((message) => ({
+      kind: "message" as const,
+      id: `message-${message.id}`,
+      activity: message.lastActivity,
+      message,
+    }));
+
+    const combined =
+      activeTab === "rooms"
+        ? roomItems
+        : activeTab === "messages"
+          ? messageItems
+          : [...roomItems, ...messageItems];
+
+    return combined.sort((a, b) => b.activity - a.activity);
+  }, [activeTab, visibleRooms, visibleMessages]);
+
+  const hasSearchResults = combinedConversations.length > 0;
+
+  const totalUnread =
+    joinedRooms.reduce((sum, room) => {
+      const p = getConversationPreference("room", room.id);
+      return p.isDeleted || p.isArchived ? sum : sum + room.unread;
+    }, 0) +
+    privateMessages.reduce((sum, message) => {
+      const p = getConversationPreference("message", message.id);
+      return p.isDeleted || p.isArchived ? sum : sum + message.unread;
+    }, 0);
+
+  /* ==========================================================
+     NAVIGATION
+  ========================================================== */
+
+  const markRoomRead = useCallback((roomId: string) => {
+    const readAt = new Date().toISOString();
+    roomReadAtCache.set(roomId, Date.now());
+
+    setJoinedRooms((current) =>
+      current.map((room) =>
+        room.id === roomId
+          ? {
+              ...room,
+              unread: 0,
+            }
+          : room,
+      ),
+    );
+
+    const userId = userIdRef.current;
+    if (userId) {
+      void (supabase as any)
+        .from("room_members")
+        .update({ last_read_at: readAt })
+        .eq("room_id", roomId)
+        .eq("user_id", userId)
+        .then(
+          ({
+            error,
+          }: {
+            error: { code?: string; message?: string } | null;
+          }) => {
+            if (error && error.code !== "42703") {
+              console.warn(
+                "[1Go Messages] Could not persist room read state:",
+                error,
+              );
+            }
+          },
+        );
+    }
+  }, []);
+
+  const markPrivateRead = useCallback((chatId: string) => {
+    privateReadAtCache.set(chatId, Date.now());
+
+    setPrivateMessages((current) =>
+      current.map((message) =>
+        message.id === chatId
+          ? {
+              ...message,
+              unread: 0,
+              lastMessageStatus:
+                message.lastMessageIsOwn &&
+                message.lastMessageStatus === "delivered"
+                  ? "delivered"
+                  : message.lastMessageStatus,
+            }
+          : message,
+      ),
+    );
+
+    void (supabase as any)
+      .rpc("mark_private_messages_read", { p_chat_id: chatId })
+      .then(
+        ({ error }: { error: { code?: string; message?: string } | null }) => {
+          if (error) {
+            console.warn(
+              "[1Go Messages] Could not persist private read state:",
+              error,
+            );
+          }
+        },
+      );
+  }, []);
+
+  const handleRoomPress = useCallback(
+    (roomId: string) => {
+      if (suppressNextPressRef.current) {
+        suppressNextPressRef.current = false;
+        return;
+      }
+
+      if (selectedConversations.size > 0) {
+        toggleSelection("room", roomId);
+        return;
+      }
+
+      if (forwardPayload) {
+        const selected = joinedRooms.find((room) => room.id === roomId);
+        if (selected) {
+          setSelectedForwardDestination({
+            kind: "room",
+            id: roomId,
+            label: selected.name,
+          });
+        }
+        return;
+      }
+
+      markRoomRead(roomId);
+      router.push({
+        pathname: "/(app)/room-chat/[id]",
+        params: { id: roomId },
+      });
+    },
+    [
+      forwardPayload,
+      joinedRooms,
+      markRoomRead,
+      selectedConversations.size,
+      toggleSelection,
+    ],
+  );
+
+  const handleConversationPress = useCallback(
+    (chatId: string) => {
+      if (suppressNextPressRef.current) {
+        suppressNextPressRef.current = false;
+        return;
+      }
+
+      if (selectedConversations.size > 0) {
+        toggleSelection("message", chatId);
+        return;
+      }
+
+      if (forwardPayload) {
+        const selected = privateMessages.find(
+          (message) => message.id === chatId,
+        );
+        if (selected) {
+          setSelectedForwardDestination({
+            kind: "message",
+            id: chatId,
+            label: selected.name,
+          });
+        }
+        return;
+      }
+
+      markPrivateRead(chatId);
+      router.push({ pathname: "/(app)/chat/[id]", params: { id: chatId } });
+    },
+    [
+      forwardPayload,
+      markPrivateRead,
+      privateMessages,
+      selectedConversations.size,
+      toggleSelection,
+    ],
+  );
+
+  const selectedEntries = useMemo(() => {
+    return Array.from(selectedConversations).map((key) => {
+      const separator = key.indexOf(":");
+      return {
+        kind: key.slice(0, separator) as ConversationKind,
+        id: key.slice(separator + 1),
+      };
+    });
+  }, [selectedConversations]);
+
+  const selectionContainsOnlyRooms =
+    selectedEntries.length > 0 &&
+    selectedEntries.every((entry) => entry.kind === "room");
+
+  const applySelectionPreference = useCallback(
+    async (
+      patchFactory: (current: ConversationPreference) => ConversationPreference,
+    ) => {
+      const userId = userIdRef.current;
+      if (!userId || selectedEntries.length === 0) return;
+      try {
+        setSelectionBusy(true);
+        await Promise.all(
+          selectedEntries.map(async ({ kind, id }) => {
+            const current = getConversationPreference(kind, id);
+            const next = patchFactory(current);
+            updatePreferenceState(`${kind}:${id}`, next);
+            await upsertConversationPreference(userId, kind, id, next);
+          }),
+        );
+        exitSelection();
+      } catch (error: any) {
+        Alert.alert(
+          "Unable to update selection",
+          error?.message || "Please try again.",
+        );
+      } finally {
+        setSelectionBusy(false);
+      }
+    },
+    [
+      exitSelection,
+      getConversationPreference,
+      selectedEntries,
+      updatePreferenceState,
+    ],
+  );
+
+  const archiveSelection = useCallback(() => {
+    const shouldUnarchive = conversationFilter === "archived";
+    void applySelectionPreference((current) => ({
+      ...current,
+      isArchived: shouldUnarchive ? false : true,
+    }));
+  }, [applySelectionPreference, conversationFilter]);
+
+  const favoriteSelection = useCallback(() => {
+    const allFavorite = selectedEntries.every(
+      ({ kind, id }) => getConversationPreference(kind, id).isFavorite,
+    );
+    void applySelectionPreference((current) => ({
+      ...current,
+      isFavorite: !allFavorite,
+    }));
+  }, [applySelectionPreference, getConversationPreference, selectedEntries]);
+
+  const deleteSelection = useCallback(() => {
+    Alert.alert(
+      "Remove from Messages?",
+      "This removes the selected items from your Messages list. It does not delete the underlying conversations or rooms.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Remove",
+          style: "destructive",
+          onPress: () => {
+            void applySelectionPreference((current) => ({
+              ...current,
+              isDeleted: true,
+            }));
+          },
+        },
+      ],
+    );
+  }, [applySelectionPreference]);
+
+  const leaveSelectedRooms = useCallback(() => {
+    if (!selectionContainsOnlyRooms) return;
+    Alert.alert(
+      selectedEntries.length === 1 ? "Leave room?" : "Leave rooms?",
+      "You will leave the selected rooms.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Leave",
+          style: "destructive",
+          onPress: () => {
+            void leaveRooms(selectedEntries.map((entry) => entry.id));
+          },
+        },
+      ],
+    );
+  }, [leaveRooms, selectedEntries, selectionContainsOnlyRooms]);
+
+  const handleConversationListScroll = useCallback(
+    (event: any) => {
+      const y = Math.max(0, Number(event?.nativeEvent?.contentOffset?.y ?? 0));
+      const delta = y - lastScrollYRef.current;
+
+      if (y <= 8) {
+        if (filterHiddenRef.current) {
+          filterHiddenRef.current = false;
+          Animated.parallel([
+            Animated.timing(filterBarHeight, {
+              toValue: 44,
+              duration: 180,
+              useNativeDriver: false,
+            }),
+          ]).start();
+        }
+      } else if (delta > 4 && !filterHiddenRef.current) {
+        filterHiddenRef.current = true;
+        Animated.timing(filterBarHeight, {
+          toValue: 0,
+          duration: 180,
+          useNativeDriver: false,
+        }).start();
+      } else if (delta < -4 && filterHiddenRef.current) {
+        filterHiddenRef.current = false;
+        Animated.timing(filterBarHeight, {
+          toValue: 44,
+          duration: 180,
+          useNativeDriver: false,
+        }).start();
+      }
+
+      lastScrollYRef.current = y;
+    },
+    [filterBarHeight],
+  );
+
+  /* ==========================================================
+     FORWARDING
+  ========================================================== */
+
+  const cancelForward = useCallback(() => {
+    setForwardPayload(null);
+    setSelectedForwardDestination(null);
+    router.replace("/(app)/(tabs)/messages");
+  }, []);
+
+  const copyForwardedMedia = useCallback(
+    async (sourcePath: string, destinationRoomId: string) => {
+      if (!sourcePath || /^https?:\/\//i.test(sourcePath)) {
+        return sourcePath;
+      }
+
+      const extension = sourcePath.includes(".")
+        ? sourcePath.split(".").pop() || "bin"
+        : "bin";
+
+      const destinationPath = `${destinationRoomId}/${userIdRef.current || "user"}/forward-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 8)}.${extension}`;
+
+      const { error } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .copy(sourcePath, destinationPath);
+
+      if (error) {
+        throw error;
+      }
+
+      return destinationPath;
+    },
+    [],
+  );
+
+  const completeForward = useCallback(async () => {
+    if (!forwardPayload || !selectedForwardDestination || forwarding) {
+      return;
+    }
+
+    const userId = userIdRef.current;
+
+    if (!userId) {
+      return;
+    }
+
+    try {
+      setForwarding(true);
+
+      if (selectedForwardDestination.kind === "message") {
+        const encoded = encodeURIComponent(JSON.stringify(forwardPayload));
+
+        setForwarding(false);
+        setForwardPayload(null);
+        setSelectedForwardDestination(null);
+
+        router.push({
+          pathname: "/(app)/chat/[id]",
+          params: {
+            id: selectedForwardDestination.id,
+            forward: encoded,
+          },
+        });
+
+        return;
+      }
+
+      let mediaPath = forwardPayload.mediaPath;
+
+      if (mediaPath && forwardPayload.messageType !== "text") {
+        mediaPath = await copyForwardedMedia(
+          mediaPath,
+          selectedForwardDestination.id,
+        );
+      }
+
+      const { error } = await supabase.from("room_messages").insert({
+        room_id: selectedForwardDestination.id,
+        sender_id: userId,
+        message_type: forwardPayload.messageType,
+        message_body: forwardPayload.messageBody,
+        media_url: mediaPath,
+      });
+
+      if (error) {
+        throw error;
+      }
+
+      Alert.alert(
+        "Message forwarded",
+        `Sent to ${selectedForwardDestination.label}.`,
+      );
+
+      setForwarding(false);
+      setForwardPayload(null);
+      setSelectedForwardDestination(null);
+      router.replace("/(app)/(tabs)/messages");
+
+      void loadData("background");
+    } catch (error: any) {
+      setForwarding(false);
+      Alert.alert(
+        "Unable to forward",
+        error?.message || "The message could not be forwarded.",
+      );
+    }
+  }, [
+    copyForwardedMedia,
+    forwardPayload,
+    forwarding,
+    loadData,
+    selectedForwardDestination,
+  ]);
+
+  /* ==========================================================
+     LOADING
+  ========================================================== */
+
+  if (isLoading) {
+    return (
+      <SafeAreaView
+        edges={["top"]}
+        style={[
+          styles.safeArea,
+          {
+            backgroundColor: colors.background,
+          },
+        ]}
+      >
+        <View style={styles.loadingState}>
+          <Ionicons
+            name="chatbubbles-outline"
+            size={30}
+            color={colors.primary}
+          />
+
+          <Text
+            style={[
+              styles.loadingTitle,
+              {
+                color: colors.textPrimary,
+              },
+            ]}
+          >
+            Loading your conversations
+          </Text>
+
+          <Text
+            style={[
+              styles.loadingDescription,
+              {
+                color: colors.textSecondary,
+              },
+            ]}
+          >
+            Checking your rooms and messages…
+          </Text>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  /* ==========================================================
+     SCREEN
+  ========================================================== */
 
   return (
     <SafeAreaView
-      edges={["top", "bottom"]}
+      edges={["top"]}
       style={[
         styles.safeArea,
         {
@@ -291,10 +2872,7 @@ export default function MessagesScreen() {
         },
       ]}
     >
-      <View style={styles.flex}>
-        {/* =========================
-            HEADER
-        ========================= */}
+      <View style={styles.container}>
         <View
           style={[
             styles.header,
@@ -303,21 +2881,66 @@ export default function MessagesScreen() {
             },
           ]}
         >
-          <Text
+          <View style={styles.headerTitleRow}>
+            <Text
+              style={[
+                styles.pageTitle,
+                {
+                  color: colors.textPrimary,
+                },
+              ]}
+            >
+              Messages
+            </Text>
+
+            {totalUnread > 0 ? (
+              <View
+                style={[
+                  styles.headerUnreadPill,
+                  {
+                    backgroundColor: colors.primary,
+                  },
+                ]}
+              >
+                <Text style={styles.headerUnreadText}>
+                  {totalUnread > 99 ? "99+" : totalUnread}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${unreadNotificationCount} unread notifications`}
+            hitSlop={8}
+            onPress={() => router.push("/(app)/notification" as any)}
             style={[
-              styles.pageTitle,
+              styles.notificationButton,
               {
-                color: colors.textPrimary,
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
               },
             ]}
           >
-            Messages
-          </Text>
+            <Ionicons
+              name="notifications-outline"
+              size={25}
+              color={colors.textPrimary}
+            />
+            {unreadNotificationCount > 0 ? (
+              <View style={styles.notificationBadge}>
+                <Text style={styles.notificationBadgeText}>
+                  {unreadNotificationCount > 99
+                    ? "99+"
+                    : unreadNotificationCount}
+                </Text>
+              </View>
+            ) : null}
+          </Pressable>
         </View>
 
-        {/* =========================
-            SEARCH
-        ========================= */}
+        {/* SEARCH */}
+
         <View
           style={[
             styles.searchContainer,
@@ -326,22 +2949,24 @@ export default function MessagesScreen() {
               backgroundColor: isDark
                 ? colors.surface
                 : colors.disabledBackground,
-              borderColor: colors.divider,
+              borderColor: colors.border,
             },
           ]}
         >
           <Ionicons
             name="search-outline"
-            size={22}
+            size={21}
             color={colors.textSecondary}
           />
 
           <TextInput
             value={searchQuery}
             onChangeText={setSearchQuery}
-            placeholder="Search messages"
-            placeholderTextColor={colors.textSecondary}
+            placeholder="Search conversations"
+            placeholderTextColor={colors.disabledText}
             returnKeyType="search"
+            autoCorrect={false}
+            autoCapitalize="none"
             style={[
               styles.searchInput,
               {
@@ -349,528 +2974,575 @@ export default function MessagesScreen() {
               },
             ]}
           />
+
+          {searchQuery.length > 0 && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Clear search"
+              hitSlop={8}
+              onPress={() => setSearchQuery("")}
+              style={styles.clearButton}
+            >
+              <Ionicons
+                name="close-circle"
+                size={18}
+                color={colors.textSecondary}
+              />
+            </Pressable>
+          )}
         </View>
 
-        {/* =========================
-            TABS
-        ========================= */}
-        <View
-          style={[
-            styles.tabsContainer,
-            {
-              borderBottomColor: colors.divider,
-            },
-          ]}
-        >
-          <TouchableOpacity
-            activeOpacity={0.8}
-            onPress={() => setActiveTab("Chats")}
-            style={styles.tab}
+        <View style={styles.swipeArea}>
+          <View
+            style={[
+              styles.tabsContainer,
+              { borderBottomColor: colors.divider },
+            ]}
+            {...tabSwipeResponder.panHandlers}
           >
-            <Text
-              style={[
-                styles.tabText,
-                {
-                  color:
-                    activeTab === "Chats"
-                      ? colors.primary
-                      : colors.textSecondary,
-                },
-              ]}
-            >
-              Chats
-            </Text>
+            <MessageTabButton
+              label="All"
+              active={activeTab === "all"}
+              colors={colors}
+              onPress={() => {
+                exitSelection();
+                setActiveTab("all");
+              }}
+            />
+            <MessageTabButton
+              label="Rooms"
+              active={activeTab === "rooms"}
+              colors={colors}
+              onPress={() => {
+                exitSelection();
+                setActiveTab("rooms");
+              }}
+            />
+            <MessageTabButton
+              label="Messages"
+              active={activeTab === "messages"}
+              colors={colors}
+              onPress={() => {
+                exitSelection();
+                setActiveTab("messages");
+              }}
+            />
+          </View>
 
-            {activeTab === "Chats" && (
-              <View
-                style={[
-                  styles.activeTabIndicator,
-                  {
-                    backgroundColor: colors.primary,
-                  },
-                ]}
-              />
-            )}
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            activeOpacity={0.8}
-            onPress={() => setActiveTab("Rooms")}
-            style={styles.tab}
+          <Animated.View
+            pointerEvents={filterHiddenRef.current ? "none" : "auto"}
+            style={[styles.filterBarWrap, { height: filterBarHeight }]}
           >
-            <Text
+            <Animated.View
               style={[
-                styles.tabText,
+                styles.filterBar,
                 {
-                  color:
-                    activeTab === "Rooms"
-                      ? colors.primary
-                      : colors.textSecondary,
-                },
-              ]}
-            >
-              Rooms
-            </Text>
-
-            {activeTab === "Rooms" && (
-              <View
-                style={[
-                  styles.activeTabIndicator,
-                  {
-                    backgroundColor: colors.primary,
-                  },
-                ]}
-              />
-            )}
-          </TouchableOpacity>
-        </View>
-
-        {/* =========================
-            CONTENT
-        ========================= */}
-        <ScrollView
-          style={styles.flex}
-          contentContainerStyle={[
-            styles.listContent,
-            {
-              paddingHorizontal: horizontalPadding,
-              paddingBottom: 100,
-            },
-          ]}
-          showsVerticalScrollIndicator={false}
-        >
-          {/* =========================
-              CHATS
-          ========================= */}
-          {activeTab === "Chats" ? (
-            <>
-              {/* =========================
-                  MESSAGE REQUESTS
-              ========================= */}
-              {messageRequestCount > 0 && (
-                <TouchableOpacity
-                  activeOpacity={0.78}
-                  onPress={handleMessageRequestsPress}
-                  style={[
-                    styles.requestCard,
+                  borderBottomColor: colors.divider,
+                  opacity: filterBarHeight.interpolate({
+                    inputRange: [0, 44],
+                    outputRange: [0, 1],
+                  }),
+                  transform: [
                     {
-                      backgroundColor: colors.surface,
-                      borderColor: colors.border,
+                      translateY: filterBarHeight.interpolate({
+                        inputRange: [0, 44],
+                        outputRange: [-10, 0],
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              <FilterButton
+                label="All"
+                active={conversationFilter === "all"}
+                colors={colors}
+                onPress={() => setConversationFilter("all")}
+              />
+              <FilterButton
+                label={
+                  totalUnread > 0
+                    ? `Unread ${totalUnread > 99 ? "99+" : totalUnread}`
+                    : "Unread"
+                }
+                active={conversationFilter === "unread"}
+                colors={colors}
+                onPress={() => setConversationFilter("unread")}
+              />
+              <FilterButton
+                label="Archive"
+                active={conversationFilter === "archived"}
+                colors={colors}
+                onPress={() => setConversationFilter("archived")}
+              />
+              <FilterButton
+                label="Favorites"
+                active={conversationFilter === "favorite"}
+                colors={colors}
+                onPress={() => setConversationFilter("favorite")}
+              />
+            </Animated.View>
+          </Animated.View>
+
+          {selectedConversations.size > 0 ? (
+            <Animated.View
+              style={[
+                styles.selectionBar,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface,
+                  opacity: selectionEntrance,
+                  transform: [
+                    {
+                      scale: selectionEntrance.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0.96, 1],
+                      }),
+                    },
+                    {
+                      translateY: selectionEntrance.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [-5, 0],
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              <Pressable
+                onPress={exitSelection}
+                style={styles.selectionClose}
+                hitSlop={8}
+              >
+                <Ionicons name="close" size={21} color={colors.textPrimary} />
+              </Pressable>
+              <Text
+                style={[styles.selectionTitle, { color: colors.textPrimary }]}
+              >
+                {selectedConversations.size} selected
+              </Text>
+              <View style={styles.selectionActions}>
+                <Pressable
+                  onPress={archiveSelection}
+                  disabled={selectionBusy}
+                  style={styles.selectionAction}
+                >
+                  <Ionicons
+                    name="archive-outline"
+                    size={20}
+                    color={
+                      selectionBusy ? colors.textSecondary : colors.textPrimary
+                    }
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={favoriteSelection}
+                  disabled={selectionBusy}
+                  style={styles.selectionAction}
+                >
+                  <Ionicons
+                    name="star-outline"
+                    size={20}
+                    color={
+                      selectionBusy ? colors.textSecondary : colors.textPrimary
+                    }
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={deleteSelection}
+                  disabled={selectionBusy}
+                  style={styles.selectionAction}
+                >
+                  <Ionicons
+                    name="trash-outline"
+                    size={20}
+                    color={
+                      selectionBusy ? colors.textSecondary : colors.warning
+                    }
+                  />
+                </Pressable>
+                {selectionContainsOnlyRooms ? (
+                  <Pressable
+                    onPress={leaveSelectedRooms}
+                    disabled={selectionBusy}
+                    style={styles.selectionAction}
+                  >
+                    <Ionicons
+                      name="exit-outline"
+                      size={20}
+                      color={
+                        selectionBusy ? colors.textSecondary : colors.warning
+                      }
+                    />
+                  </Pressable>
+                ) : null}
+              </View>
+            </Animated.View>
+          ) : null}
+
+          {/* FORWARD MODE */}
+
+          {forwardPayload ? (
+            <View
+              style={[
+                styles.forwardBar,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <Pressable
+                accessibilityRole="button"
+                onPress={cancelForward}
+                style={styles.forwardCancelButton}
+              >
+                <Ionicons name="close" size={19} color={colors.textSecondary} />
+              </Pressable>
+
+              <View style={styles.forwardBarText}>
+                <Text
+                  style={[
+                    styles.forwardBarTitle,
+                    {
+                      color: colors.textPrimary,
                     },
                   ]}
                 >
-                  <View
-                    style={[
-                      styles.requestIcon,
-                      {
-                        backgroundColor: colors.disabledBackground,
-                      },
-                    ]}
-                  >
-                    <Ionicons
-                      name="person-add-outline"
-                      size={23}
-                      color={colors.primary}
-                    />
-                  </View>
+                  Forward message
+                </Text>
 
-                  <View style={styles.requestContent}>
-                    <Text
-                      style={[
-                        styles.requestTitle,
-                        {
-                          color: colors.textPrimary,
-                        },
-                      ]}
-                    >
-                      Message Requests
-                    </Text>
-                  </View>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.forwardBarSubtitle,
+                    {
+                      color: colors.textSecondary,
+                    },
+                  ]}
+                >
+                  {selectedForwardDestination
+                    ? `Selected: ${selectedForwardDestination.label}`
+                    : "Select a room or conversation"}
+                </Text>
+              </View>
 
-                  <View
-                    style={[
-                      styles.requestCount,
-                      {
-                        backgroundColor: colors.warning,
-                      },
-                    ]}
-                  >
-                    <Text style={styles.requestCountText}>
-                      {messageRequestCount > 9 ? "9+" : messageRequestCount}
-                    </Text>
-                  </View>
-
-                  <Ionicons
-                    name="chevron-forward"
-                    size={20}
-                    color={colors.textSecondary}
-                  />
-                </TouchableOpacity>
-              )}
-
-              {filteredConversations.length > 0 ? (
-                filteredConversations.map((conversation) => (
-                  <ConversationRow
-                    key={conversation.id}
-                    conversation={conversation}
-                    colors={colors}
-                    isDark={isDark}
-                    onPress={() => handleConversationPress(conversation)}
-                  />
-                ))
-              ) : (
-                <EmptyState
-                  icon="chatbubbles-outline"
-                  title="No conversations found"
-                  description="Try a different search."
-                  colors={colors}
+              <Pressable
+                disabled={!selectedForwardDestination || forwarding}
+                onPress={() => void completeForward()}
+                style={[
+                  styles.forwardAction,
+                  {
+                    backgroundColor:
+                      selectedForwardDestination && !forwarding
+                        ? colors.primary
+                        : colors.disabledBackground,
+                  },
+                ]}
+              >
+                <Ionicons
+                  name={forwarding ? "hourglass-outline" : "arrow-forward"}
+                  size={17}
+                  color={
+                    selectedForwardDestination && !forwarding
+                      ? "#FFFFFF"
+                      : colors.textSecondary
+                  }
                 />
-              )}
-            </>
-          ) : (
-            <>
-              {/* =========================
-                  YOUR ROOMS
-              ========================= */}
-              {filteredRooms.length > 0 && (
-                <>
-                  <View style={styles.roomSectionHeader}>
-                    <Text
-                      style={[
-                        styles.roomSectionTitle,
-                        {
-                          color: colors.textPrimary,
-                        },
-                      ]}
-                    >
-                      Your Rooms
-                    </Text>
+              </Pressable>
+            </View>
+          ) : null}
 
-                    <Text
-                      style={[
-                        styles.roomSectionSubtitle,
-                        {
-                          color: colors.textSecondary,
-                        },
-                      ]}
-                    >
-                      Rooms you are presenting, hosting or participating in
-                    </Text>
-                  </View>
+          {/* CONTENT */}
 
-                  {filteredRooms.map((room) => (
-                    <RoomConversationRow
-                      key={room.id}
-                      room={room}
-                      colors={colors}
-                      onPress={() => handleRoomPress(room)}
-                    />
-                  ))}
-                </>
-              )}
-
-              {/* =========================
-                  FOR YOU
-              ========================= */}
-              {filteredSuggestedRooms.length > 0 && (
-                <View style={styles.forYouSection}>
-                  <View style={styles.forYouHeader}>
-                    <View style={styles.forYouHeaderText}>
-                      <Text
-                        style={[
-                          styles.roomSectionTitle,
-                          {
-                            color: colors.textPrimary,
-                          },
-                        ]}
-                      >
-                        For You
-                      </Text>
-
-                      <Text
-                        style={[
-                          styles.roomSectionSubtitle,
-                          {
-                            color: colors.textSecondary,
-                          },
-                        ]}
-                      >
-                        Rooms you may want to join
-                      </Text>
-                    </View>
-
-                    <TouchableOpacity
-                      activeOpacity={0.7}
-                      onPress={handleDiscoverPress}
-                    >
-                      <Text
-                        style={[
-                          styles.seeAllText,
-                          {
-                            color: colors.primary,
-                          },
-                        ]}
-                      >
-                        See all
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
-
-                  {filteredSuggestedRooms.map((room) => (
-                    <SuggestedRoomCard
-                      key={room.id}
-                      room={room}
-                      colors={colors}
-                      onPress={() => handleSuggestedRoomPress(room)}
-                    />
-                  ))}
-                </View>
-              )}
-
-              {filteredRooms.length === 0 &&
-                filteredSuggestedRooms.length === 0 && (
-                  <EmptyState
-                    icon="radio-outline"
-                    title="No rooms found"
-                    description="Rooms you are connected to and suggested rooms will appear here."
+          <ScrollView
+            style={styles.scrollView}
+            contentContainerStyle={[
+              styles.listContent,
+              {
+                paddingHorizontal: horizontalPadding,
+                paddingBottom: 24,
+              },
+            ]}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            scrollEventThrottle={16}
+            onScroll={handleConversationListScroll}
+            refreshControl={
+              <RefreshControl
+                refreshing={isRefreshing}
+                onRefresh={() => void loadData("refresh")}
+                tintColor={colors.primary}
+              />
+            }
+          >
+            {query && !hasSearchResults ? (
+              <SearchEmptyState
+                colors={colors}
+                query={searchQuery}
+                onClear={() => setSearchQuery("")}
+              />
+            ) : combinedConversations.length > 0 ? (
+              combinedConversations.map((item) =>
+                item.kind === "room" ? (
+                  <RoomConversationRow
+                    key={item.id}
+                    room={item.room}
                     colors={colors}
+                    forwardSelected={
+                      selectedForwardDestination?.kind === "room" &&
+                      selectedForwardDestination.id === item.room.id
+                    }
+                    forwardMode={Boolean(forwardPayload)}
+                    selected={selectedConversations.has(`room:${item.room.id}`)}
+                    selectionMode={selectedConversations.size > 0}
+                    isFavorite={
+                      getConversationPreference("room", item.room.id).isFavorite
+                    }
+                    onPress={() => handleRoomPress(item.room.id)}
+                    onLongPress={() => longPressAction("room", item.room.id)}
                   />
-                )}
-            </>
-          )}
-        </ScrollView>
+                ) : (
+                  <PrivateMessageRow
+                    key={item.id}
+                    message={item.message}
+                    colors={colors}
+                    forwardSelected={
+                      selectedForwardDestination?.kind === "message" &&
+                      selectedForwardDestination.id === item.message.id
+                    }
+                    forwardMode={Boolean(forwardPayload)}
+                    selected={selectedConversations.has(
+                      `message:${item.message.id}`,
+                    )}
+                    selectionMode={selectedConversations.size > 0}
+                    isFavorite={
+                      getConversationPreference("message", item.message.id)
+                        .isFavorite
+                    }
+                    onPress={() => handleConversationPress(item.message.id)}
+                    onLongPress={() =>
+                      longPressAction("message", item.message.id)
+                    }
+                  />
+                ),
+              )
+            ) : !query && conversationFilter === "all" ? (
+              <EmptyMessageHub
+                colors={colors}
+                suggestedRooms={suggestedRooms}
+                onRoomPress={handleRoomPress}
+              />
+            ) : !query ? (
+              <EmptyFilteredState colors={colors} filter={conversationFilter} />
+            ) : null}
 
-        {/* =========================
-            BOTTOM NAVIGATION
-        ========================= */}
-        <View
-          style={[
-            styles.bottomNav,
-            {
-              backgroundColor: colors.surface,
-              borderTopColor: colors.divider,
-            },
-          ]}
-        >
-          <BottomNavItem
-            icon="home-outline"
-            label="For You"
-            active={false}
-            colors={colors}
-            onPress={handleForYouPress}
-          />
-
-          <BottomNavItem
-            icon="search-outline"
-            label="Discover"
-            active={false}
-            colors={colors}
-            onPress={handleDiscoverPress}
-          />
-
-          <View style={styles.plusNavSlot}>
-            <TouchableOpacity
-              activeOpacity={0.85}
-              onPress={handlePlusPress}
-              style={[
-                styles.plusButton,
-                {
-                  backgroundColor: colors.primary,
-                },
-              ]}
-            >
-              <Ionicons name="add" size={30} color="#FFFFFF" />
-            </TouchableOpacity>
-          </View>
-
-          <BottomNavItem
-            icon="chatbubbles-outline"
-            label="Messages"
-            active={true}
-            colors={colors}
-            onPress={handleMessagesPress}
-          />
-
-          <BottomNavItem
-            icon="person-outline"
-            label="Profile"
-            active={false}
-            colors={colors}
-            onPress={handleProfilePress}
-          />
+            {activeTab === "all" &&
+            conversationFilter === "all" &&
+            combinedConversations.length > 0 &&
+            suggestedRooms.length > 0 &&
+            !query &&
+            selectedConversations.size === 0 ? (
+              <SuggestedRoomsSection
+                rooms={suggestedRooms}
+                colors={colors}
+                onRoomPress={handleRoomPress}
+              />
+            ) : null}
+          </ScrollView>
         </View>
       </View>
     </SafeAreaView>
   );
 }
 
-/* =========================
-    CONVERSATION ROW
-========================= */
+/* ============================================================
+   TAB BUTTON
+============================================================ */
 
-function ConversationRow({
-  conversation,
+function MessageTabButton({
+  label,
+  active,
   colors,
-  isDark,
   onPress,
 }: {
-  conversation: Conversation;
+  label: string;
+  active: boolean;
   colors: ThemeColors;
-  isDark: boolean;
   onPress: () => void;
 }) {
-  const getAvatarIcon = () => {
-    if (conversation.type === "organization") {
-      return "business-outline" as const;
-    }
-
-    if (conversation.type === "room") {
-      return "radio-outline" as const;
-    }
-
-    return "person-outline" as const;
-  };
-
   return (
-    <TouchableOpacity
-      activeOpacity={0.75}
+    <Pressable
+      accessibilityRole="tab"
+      accessibilityState={{
+        selected: active,
+      }}
       onPress={onPress}
-      style={styles.conversationRow}
+      style={styles.tab}
     >
-      <View
+      <Text
         style={[
-          styles.avatar,
+          styles.tabText,
           {
-            backgroundColor: isDark
-              ? colors.surface
-              : colors.disabledBackground,
-            borderColor: colors.border,
+            color: active ? colors.primary : colors.textSecondary,
           },
         ]}
       >
-        <Ionicons
-          name={getAvatarIcon()}
-          size={25}
-          color={colors.textSecondary}
+        {label}
+      </Text>
+
+      {active && (
+        <View
+          style={[
+            styles.conversationFilterIndicator,
+            {
+              backgroundColor: colors.primary,
+            },
+          ]}
         />
-      </View>
-
-      <View style={styles.conversationContent}>
-        <View style={styles.conversationTopRow}>
-          <Text
-            numberOfLines={1}
-            style={[
-              styles.conversationName,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
-            {conversation.name}
-          </Text>
-
-          <Text
-            style={[
-              styles.conversationTime,
-              {
-                color: colors.textSecondary,
-              },
-            ]}
-          >
-            {conversation.time}
-          </Text>
-        </View>
-
-        <View style={styles.conversationBottomRow}>
-          <Text
-            numberOfLines={1}
-            style={[
-              styles.conversationPreview,
-              {
-                color:
-                  conversation.unread > 0
-                    ? colors.textPrimary
-                    : colors.textSecondary,
-                fontWeight: conversation.unread > 0 ? "600" : "500",
-              },
-            ]}
-          >
-            {conversation.preview}
-          </Text>
-
-          {conversation.unread > 0 && (
-            <View
-              style={[
-                styles.unreadBadge,
-                {
-                  backgroundColor: colors.warning,
-                },
-              ]}
-            >
-              <Text style={styles.unreadBadgeText}>
-                {conversation.unread > 9 ? "9+" : conversation.unread}
-              </Text>
-            </View>
-          )}
-        </View>
-      </View>
-    </TouchableOpacity>
+      )}
+    </Pressable>
   );
 }
 
-/* =========================
-    ROOM CONVERSATION ROW
-========================= */
+function FilterButton({
+  label,
+  active,
+  colors,
+  onPress,
+}: {
+  label: string;
+  active: boolean;
+  colors: ThemeColors;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="tab"
+      accessibilityState={{ selected: active }}
+      onPress={onPress}
+      style={[
+        styles.filterButton,
+        {
+          backgroundColor: active ? colors.disabledBackground : "transparent",
+        },
+      ]}
+    >
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.filterButtonText,
+          {
+            color: active ? colors.primary : colors.textSecondary,
+          },
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function MessageStatus({
+  status,
+  colors,
+}: {
+  status: MessageStatus;
+  colors: ThemeColors;
+}) {
+  if (!status) {
+    return null;
+  }
+
+  const read = status === "read";
+  const double = status !== "sent";
+
+  return (
+    <Ionicons
+      name={double ? "checkmark-done-outline" : "checkmark-outline"}
+      size={15}
+      color={read ? colors.primary : colors.textSecondary}
+      style={styles.messageStatusIcon}
+    />
+  );
+}
+
+/* ============================================================
+   ROOM ROW
+============================================================ */
 
 function RoomConversationRow({
   room,
   colors,
   onPress,
+  onLongPress,
+  forwardMode,
+  forwardSelected,
+  selected,
+  selectionMode,
+  isFavorite,
 }: {
   room: RoomConversation;
   colors: ThemeColors;
   onPress: () => void;
+  forwardMode: boolean;
+  forwardSelected: boolean;
+  selected: boolean;
+  selectionMode: boolean;
+  isFavorite: boolean;
+  onLongPress: () => void;
 }) {
-  const statusIsLive = room.status === "Live now";
+  const isLive = room.isLive;
+  const unread = room.unread > 0;
+  const hasTrailing = forwardMode || selectionMode || unread;
 
   return (
-    <TouchableOpacity
-      activeOpacity={0.78}
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Open ${room.name}`}
       onPress={onPress}
-      style={styles.roomRow}
+      onLongPress={forwardMode ? undefined : onLongPress}
+      delayLongPress={380}
+      style={({ pressed }) => [
+        styles.roomRow,
+        {
+          backgroundColor: selected
+            ? colors.disabledBackground
+            : colors.background,
+          borderBottomColor:
+            forwardSelected || selected ? colors.primary : colors.divider,
+          opacity: pressed ? 0.72 : 1,
+        },
+      ]}
     >
+      <RoomThumbnailWithFallback
+        imageUrl={room.imageUrl}
+        colors={colors}
+        size={56}
+      />
+
       <View
         style={[
-          styles.roomAvatar,
-          {
-            backgroundColor: colors.disabledBackground,
-            borderColor: colors.border,
-          },
+          styles.roomContent,
+          hasTrailing ? styles.conversationContentWithTrailing : null,
         ]}
       >
-        <Ionicons name="radio-outline" size={25} color={colors.primary} />
-
-        {statusIsLive && (
-          <View
-            style={[
-              styles.liveDot,
-              {
-                backgroundColor: colors.online,
-                borderColor: colors.surface,
-              },
-            ]}
-          />
-        )}
-      </View>
-
-      <View style={styles.roomContent}>
         <View style={styles.roomTopRow}>
+          {isFavorite ? (
+            <Ionicons
+              name="star"
+              size={12}
+              color={colors.warning}
+              style={styles.favoriteStar}
+            />
+          ) : null}
           <Text
             numberOfLines={1}
             style={[
               styles.roomName,
               {
                 color: colors.textPrimary,
+                fontWeight: unread ? "900" : "800",
               },
             ]}
           >
@@ -881,269 +3553,589 @@ function RoomConversationRow({
             style={[
               styles.roomTime,
               {
-                color: colors.textSecondary,
+                color: unread ? colors.primary : colors.textSecondary,
+                fontWeight: unread ? "800" : "500",
               },
             ]}
           >
-            {room.time}
+            {formatConversationTimestamp(room.lastActivity)}
           </Text>
         </View>
 
-        <View style={styles.roomMiddleRow}>
-          <View style={styles.roomStatusRow}>
-            <View
-              style={[
-                styles.statusDot,
-                {
-                  backgroundColor: statusIsLive
-                    ? colors.online
-                    : colors.textSecondary,
-                },
-              ]}
-            />
+        <View style={styles.roomPreviewRow}>
+          {room.lastMessageIsOwn ? (
+            <MessageStatus status={room.lastMessageStatus} colors={colors} />
+          ) : null}
 
-            <Text
-              style={[
-                styles.roomStatus,
-                {
-                  color: statusIsLive ? colors.online : colors.textSecondary,
-                },
-              ]}
-            >
-              {room.status}
-            </Text>
-
-            {room.isPresenting && (
-              <Text
-                style={[
-                  styles.presentingText,
-                  {
-                    color: colors.textSecondary,
-                  },
-                ]}
-              >
-                • You’re presenting
-              </Text>
-            )}
-          </View>
-        </View>
-
-        <View style={styles.roomBottomRow}>
           <Text
             numberOfLines={1}
             style={[
               styles.roomPreview,
               {
-                color:
-                  room.unread > 0 ? colors.textPrimary : colors.textSecondary,
-                fontWeight: room.unread > 0 ? "600" : "500",
+                color: unread ? colors.textPrimary : colors.textSecondary,
+                fontWeight: unread ? "700" : "500",
               },
             ]}
           >
             {room.preview}
           </Text>
+        </View>
 
-          {room.unread > 0 && (
-            <View
+        <View style={styles.roomMetaRow}>
+          <View style={styles.roomMetaItem}>
+            <Ionicons
+              name="people-outline"
+              size={13}
+              color={colors.textSecondary}
+            />
+            <Text
               style={[
-                styles.unreadBadge,
+                styles.roomMetaText,
                 {
-                  backgroundColor: colors.warning,
+                  color: colors.textSecondary,
                 },
               ]}
             >
-              <Text style={styles.unreadBadgeText}>
-                {room.unread > 9 ? "9+" : room.unread}
+              {room.people}
+            </Text>
+          </View>
+
+          {isLive ? (
+            <View style={styles.liveMeta}>
+              <View
+                style={[
+                  styles.liveMetaDot,
+                  {
+                    backgroundColor: colors.online,
+                  },
+                ]}
+              />
+              <Text
+                style={[
+                  styles.liveMetaText,
+                  {
+                    color: colors.online,
+                  },
+                ]}
+              >
+                LIVE
               </Text>
             </View>
-          )}
+          ) : null}
+
+          {room.hasMention ? (
+            <View
+              style={[
+                styles.mentionMeta,
+                {
+                  backgroundColor: colors.disabledBackground,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.mentionMetaText,
+                  {
+                    color: colors.primary,
+                  },
+                ]}
+              >
+                @
+              </Text>
+            </View>
+          ) : null}
+
+          {room.isPresenting ? (
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.presentingText,
+                {
+                  color: colors.textSecondary,
+                },
+              ]}
+            >
+              Presenting
+            </Text>
+          ) : null}
         </View>
       </View>
-    </TouchableOpacity>
+
+      <View style={styles.roomTrailing}>
+        {forwardMode || selectionMode ? (
+          <View
+            style={[
+              styles.forwardSelectCircle,
+              {
+                backgroundColor: forwardMode
+                  ? forwardSelected
+                    ? colors.primary
+                    : colors.disabledBackground
+                  : selected
+                    ? colors.primary
+                    : colors.disabledBackground,
+                borderColor: (forwardMode ? forwardSelected : selected)
+                  ? colors.primary
+                  : colors.border,
+              },
+            ]}
+          >
+            {(forwardMode ? forwardSelected : selected) ? (
+              <Ionicons name="checkmark" size={15} color="#FFFFFF" />
+            ) : null}
+          </View>
+        ) : unread ? (
+          <View
+            style={[styles.unreadBadge, { backgroundColor: colors.primary }]}
+          >
+            <Text style={styles.unreadText}>
+              {room.unread > 99 ? "99+" : room.unread}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    </Pressable>
   );
 }
 
-/* =========================
-    SUGGESTED ROOM CARD
-========================= */
+/* ============================================================
+   PRIVATE MESSAGE ROW
+============================================================ */
 
-function SuggestedRoomCard({
-  room,
+function PrivateMessageRow({
+  message,
   colors,
   onPress,
+  onLongPress,
+  forwardMode,
+  forwardSelected,
+  selected,
+  selectionMode,
+  isFavorite,
 }: {
-  room: SuggestedRoom;
+  message: PrivateConversation;
   colors: ThemeColors;
   onPress: () => void;
+  forwardMode: boolean;
+  forwardSelected: boolean;
+  selected: boolean;
+  selectionMode: boolean;
+  isFavorite: boolean;
+  onLongPress: () => void;
 }) {
-  const isLive = room.status === "Live now";
+  const unread = message.unread > 0;
+  const hasTrailing = forwardMode || selectionMode || unread;
 
   return (
-    <TouchableOpacity
-      activeOpacity={0.8}
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Open message with ${message.name}`}
       onPress={onPress}
-      style={[
-        styles.suggestedRoomCard,
+      onLongPress={forwardMode ? undefined : onLongPress}
+      delayLongPress={380}
+      style={({ pressed }) => [
+        styles.privateRow,
         {
-          backgroundColor: colors.surface,
-          borderColor: colors.border,
+          backgroundColor: selected
+            ? colors.disabledBackground
+            : colors.background,
+          borderBottomColor:
+            forwardSelected || selected ? colors.primary : colors.divider,
+          opacity: pressed ? 0.72 : 1,
         },
       ]}
     >
       <View
         style={[
-          styles.suggestedRoomIcon,
+          styles.privateAvatar,
           {
-            backgroundColor: colors.disabledBackground,
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
           },
         ]}
       >
-        <Ionicons name="radio-outline" size={23} color={colors.primary} />
-
-        {isLive && (
-          <View
-            style={[
-              styles.suggestedLiveDot,
-              {
-                backgroundColor: colors.online,
-                borderColor: colors.surface,
-              },
-            ]}
+        {message.profilePhotoUrl ? (
+          <Image
+            source={{ uri: message.profilePhotoUrl }}
+            style={styles.privateAvatarImage}
+            resizeMode="cover"
+            fadeDuration={0}
+          />
+        ) : (
+          <Ionicons
+            name="person-outline"
+            size={25}
+            color={colors.textSecondary}
           />
         )}
       </View>
 
-      <View style={styles.suggestedRoomContent}>
-        <View style={styles.suggestedRoomTopRow}>
-          <Text
-            numberOfLines={1}
-            style={[
-              styles.suggestedRoomName,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
-            {room.name}
-          </Text>
-
-          <Ionicons
-            name="chevron-forward"
-            size={19}
-            color={colors.textSecondary}
-          />
-        </View>
-
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.suggestedRoomDescription,
-            {
-              color: colors.textSecondary,
-            },
-          ]}
-        >
-          {room.description}
-        </Text>
-
-        <View style={styles.suggestedRoomMeta}>
-          <View style={styles.suggestedStatus}>
-            <View
-              style={[
-                styles.suggestedStatusDot,
-                {
-                  backgroundColor: isLive
-                    ? colors.online
-                    : colors.textSecondary,
-                },
-              ]}
-            />
-
+      <View
+        style={[
+          styles.privateContent,
+          hasTrailing ? styles.conversationContentWithTrailing : null,
+        ]}
+      >
+        <View style={styles.privateTopRow}>
+          <View style={styles.privateNameBlock}>
+            {isFavorite ? (
+              <Ionicons
+                name="star"
+                size={12}
+                color={colors.warning}
+                style={styles.favoriteStar}
+              />
+            ) : null}
             <Text
+              numberOfLines={1}
               style={[
-                styles.suggestedStatusText,
+                styles.privateName,
                 {
-                  color: isLive ? colors.online : colors.textSecondary,
+                  color: colors.textPrimary,
+                  fontWeight: unread ? "900" : "800",
                 },
               ]}
             >
-              {room.status}
+              {message.name}
             </Text>
           </View>
 
           <Text
             style={[
-              styles.suggestedPeople,
+              styles.privateTime,
               {
-                color: colors.textSecondary,
+                color: unread ? colors.primary : colors.textSecondary,
+                fontWeight: unread ? "800" : "500",
               },
             ]}
           >
-            {room.people}
+            {formatConversationTimestamp(message.lastActivity)}
           </Text>
+        </View>
+
+        <View style={styles.privatePreviewRow}>
+          {message.lastMessageIsOwn ? (
+            <MessageStatus status={message.lastMessageStatus} colors={colors} />
+          ) : null}
 
           <Text
+            numberOfLines={1}
             style={[
-              styles.suggestedCategory,
+              styles.privatePreview,
               {
-                color: colors.textSecondary,
+                color: unread ? colors.textPrimary : colors.textSecondary,
+                fontWeight: unread ? "700" : "500",
               },
             ]}
           >
-            {room.category}
+            {message.preview}
           </Text>
         </View>
       </View>
-    </TouchableOpacity>
+
+      <View style={styles.privateTrailing}>
+        {forwardMode || selectionMode ? (
+          <View
+            style={[
+              styles.forwardSelectCircle,
+              {
+                backgroundColor: forwardMode
+                  ? forwardSelected
+                    ? colors.primary
+                    : colors.disabledBackground
+                  : selected
+                    ? colors.primary
+                    : colors.disabledBackground,
+                borderColor: (forwardMode ? forwardSelected : selected)
+                  ? colors.primary
+                  : colors.border,
+              },
+            ]}
+          >
+            {(forwardMode ? forwardSelected : selected) ? (
+              <Ionicons name="checkmark" size={15} color="#FFFFFF" />
+            ) : null}
+          </View>
+        ) : unread ? (
+          <View
+            style={[styles.unreadBadge, { backgroundColor: colors.primary }]}
+          >
+            <Text style={styles.unreadText}>
+              {message.unread > 99 ? "99+" : message.unread}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    </Pressable>
   );
 }
 
-/* =========================
-    EMPTY STATE
-========================= */
+/* ============================================================
+   EMPTY STATES
+============================================================ */
 
-function EmptyState({
-  icon,
-  title,
-  description,
+function EmptyMessageHub({
   colors,
+  suggestedRooms,
+  onRoomPress,
 }: {
-  icon: React.ComponentProps<typeof Ionicons>["name"];
-  title: string;
-  description: string;
   colors: ThemeColors;
+  suggestedRooms: SuggestedRoom[];
+  onRoomPress: (roomId: string) => void;
 }) {
   return (
-    <View style={styles.emptyState}>
+    <View>
+      <View style={styles.emptyHub}>
+        <View
+          style={[
+            styles.emptyHubIcon,
+            {
+              backgroundColor: colors.disabledBackground,
+            },
+          ]}
+        >
+          <Ionicons
+            name="chatbubbles-outline"
+            size={29}
+            color={colors.primary}
+          />
+        </View>
+
+        <Text
+          style={[
+            styles.emptyHubTitle,
+            {
+              color: colors.textPrimary,
+            },
+          ]}
+        >
+          Start your first conversation
+        </Text>
+
+        <Text
+          style={[
+            styles.emptyHubDescription,
+            {
+              color: colors.textSecondary,
+            },
+          ]}
+        >
+          Join a room to meet people, participate in live conversations, and
+          start building connections.
+        </Text>
+      </View>
+
+      {suggestedRooms.length > 0 && (
+        <SuggestedRoomsSection
+          rooms={suggestedRooms}
+          colors={colors}
+          onRoomPress={onRoomPress}
+        />
+      )}
+    </View>
+  );
+}
+
+function EmptyRoomsState({
+  colors,
+  unreadFilter,
+}: {
+  colors: ThemeColors;
+  unreadFilter: boolean;
+}) {
+  return (
+    <View style={styles.smallEmptyState}>
       <View
         style={[
-          styles.emptyIcon,
+          styles.smallEmptyIcon,
           {
             backgroundColor: colors.disabledBackground,
           },
         ]}
       >
-        <Ionicons name={icon} size={28} color={colors.textSecondary} />
+        <Ionicons name="radio-outline" size={24} color={colors.primary} />
       </View>
 
       <Text
         style={[
-          styles.emptyTitle,
+          styles.smallEmptyTitle,
           {
             color: colors.textPrimary,
           },
         ]}
       >
-        {title}
+        {unreadFilter ? "No unread rooms" : "You haven't joined a room yet"}
       </Text>
 
       <Text
         style={[
-          styles.emptyDescription,
+          styles.smallEmptyDescription,
           {
             color: colors.textSecondary,
           },
         ]}
+      >
+        {unreadFilter
+          ? "You are all caught up in your rooms."
+          : "Explore the rooms below and join a conversation that interests you."}
+      </Text>
+    </View>
+  );
+}
+
+function EmptyPrivateMessagesState({
+  colors,
+  unreadFilter,
+}: {
+  colors: ThemeColors;
+  unreadFilter: boolean;
+}) {
+  return (
+    <View style={styles.smallEmptyState}>
+      <View
+        style={[
+          styles.smallEmptyIcon,
+          {
+            backgroundColor: colors.disabledBackground,
+          },
+        ]}
+      >
+        <Ionicons name="chatbubble-outline" size={24} color={colors.primary} />
+      </View>
+
+      <Text
+        style={[
+          styles.smallEmptyTitle,
+          {
+            color: colors.textPrimary,
+          },
+        ]}
+      >
+        {unreadFilter
+          ? "No unread private messages"
+          : "No private messages yet"}
+      </Text>
+
+      <Text
+        style={[
+          styles.smallEmptyDescription,
+          {
+            color: colors.textSecondary,
+          },
+        ]}
+      >
+        {unreadFilter
+          ? "You are all caught up."
+          : "Messages with people you connect with will appear here."}
+      </Text>
+    </View>
+  );
+}
+
+function SearchEmptyState({
+  colors,
+  query,
+  onClear,
+}: {
+  colors: ThemeColors;
+  query: string;
+  onClear: () => void;
+}) {
+  return (
+    <View style={styles.searchEmpty}>
+      <View
+        style={[
+          styles.smallEmptyIcon,
+          {
+            backgroundColor: colors.disabledBackground,
+          },
+        ]}
+      >
+        <Ionicons name="search-outline" size={24} color={colors.primary} />
+      </View>
+
+      <Text
+        style={[
+          styles.smallEmptyTitle,
+          {
+            color: colors.textPrimary,
+          },
+        ]}
+      >
+        No conversations found
+      </Text>
+
+      <Text
+        style={[
+          styles.smallEmptyDescription,
+          {
+            color: colors.textSecondary,
+          },
+        ]}
+      >
+        Nothing matched “{query}”.
+      </Text>
+
+      <Pressable
+        onPress={onClear}
+        style={[
+          styles.clearSearchAction,
+          {
+            backgroundColor: colors.primary,
+          },
+        ]}
+      >
+        <Text style={styles.clearSearchActionText}>Clear search</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+function EmptyFilteredState({
+  colors,
+  filter,
+}: {
+  colors: ThemeColors;
+  filter: ConversationFilter;
+}) {
+  const title =
+    filter === "unread"
+      ? "No unread conversations"
+      : filter === "favorite"
+        ? "No favorite conversations"
+        : "No archived conversations";
+  const description =
+    filter === "unread"
+      ? "You are all caught up."
+      : filter === "favorite"
+        ? "Favorite chats and rooms will appear here."
+        : "Archived chats and rooms will appear here.";
+
+  return (
+    <View style={styles.smallEmptyState}>
+      <View
+        style={[
+          styles.smallEmptyIcon,
+          { backgroundColor: colors.disabledBackground },
+        ]}
+      >
+        <Ionicons
+          name={
+            filter === "favorite"
+              ? "star-outline"
+              : filter === "archived"
+                ? "archive-outline"
+                : "mail-unread-outline"
+          }
+          size={24}
+          color={colors.primary}
+        />
+      </View>
+      <Text style={[styles.smallEmptyTitle, { color: colors.textPrimary }]}>
+        {title}
+      </Text>
+      <Text
+        style={[styles.smallEmptyDescription, { color: colors.textSecondary }]}
       >
         {description}
       </Text>
@@ -1151,76 +4143,277 @@ function EmptyState({
   );
 }
 
-/* =========================
-    BOTTOM NAV ITEM
-========================= */
+/* ============================================================
+   SUGGESTED ROOMS
+============================================================ */
 
-function BottomNavItem({
-  icon,
-  label,
-  active,
+function SuggestedRoomsSection({
+  rooms,
   colors,
-  onPress,
+  onRoomPress,
 }: {
-  icon: React.ComponentProps<typeof Ionicons>["name"];
-  label: string;
-  active: boolean;
+  rooms: SuggestedRoom[];
   colors: ThemeColors;
-  onPress: () => void;
+  onRoomPress: (roomId: string) => void;
 }) {
   return (
-    <TouchableOpacity
-      activeOpacity={0.75}
-      onPress={onPress}
-      style={styles.navItem}
-    >
-      <Ionicons
-        name={icon}
-        size={27}
-        color={active ? colors.primary : colors.textPrimary}
-      />
+    <View style={styles.suggestedSection}>
+      <View style={styles.suggestedHeader}>
+        <View style={styles.suggestedHeaderText}>
+          <Text
+            style={[
+              styles.suggestedTitle,
+              {
+                color: colors.textPrimary,
+              },
+            ]}
+          >
+            Rooms for you
+          </Text>
 
-      <Text
-        style={[
-          styles.navLabel,
-          {
-            color: active ? colors.primary : colors.textPrimary,
-          },
-        ]}
-      >
-        {label}
-      </Text>
-    </TouchableOpacity>
+          <Text
+            style={[
+              styles.suggestedSubtitle,
+              {
+                color: colors.textSecondary,
+              },
+            ]}
+          >
+            Conversations you may want to join.
+          </Text>
+        </View>
+
+        <Ionicons name="sparkles-outline" size={19} color={colors.primary} />
+      </View>
+
+      {rooms.map((room) => {
+        const isLive = room.status === "Live now";
+
+        return (
+          <Pressable
+            key={room.id}
+            accessibilityRole="button"
+            accessibilityLabel={`Open ${room.name}`}
+            onPress={() => onRoomPress(room.id)}
+            style={({ pressed }) => [
+              styles.suggestedRoomCard,
+              {
+                backgroundColor: colors.background,
+                borderBottomColor: colors.divider,
+                opacity: pressed ? 0.72 : 1,
+              },
+            ]}
+          >
+            <RoomThumbnailWithFallback
+              imageUrl={room.imageUrl}
+              colors={colors}
+              size={59}
+              showLiveDot={isLive}
+            />
+
+            <View style={styles.suggestedRoomContent}>
+              <View style={styles.suggestedRoomTopRow}>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.suggestedRoomName,
+                    {
+                      color: colors.textPrimary,
+                    },
+                  ]}
+                >
+                  {room.name}
+                </Text>
+              </View>
+
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.suggestedRoomDescription,
+                  {
+                    color: colors.textSecondary,
+                  },
+                ]}
+              >
+                {room.description}
+              </Text>
+
+              <View style={styles.suggestedRoomMeta}>
+                <View style={styles.suggestedStatus}>
+                  <View
+                    style={[
+                      styles.suggestedStatusDot,
+                      {
+                        backgroundColor: isLive
+                          ? colors.online
+                          : colors.textSecondary,
+                      },
+                    ]}
+                  />
+
+                  <Text
+                    style={[
+                      styles.suggestedStatusText,
+                      {
+                        color: isLive ? colors.online : colors.textSecondary,
+                      },
+                    ]}
+                  >
+                    {room.status}
+                  </Text>
+                </View>
+
+                <Text
+                  style={[
+                    styles.suggestedPeople,
+                    {
+                      color: colors.textSecondary,
+                    },
+                  ]}
+                >
+                  {room.people}
+                </Text>
+
+                <Text
+                  style={[
+                    styles.suggestedCategory,
+                    {
+                      color: colors.textSecondary,
+                    },
+                  ]}
+                >
+                  {room.category}
+                </Text>
+              </View>
+            </View>
+          </Pressable>
+        );
+      })}
+    </View>
   );
 }
+
+/* ============================================================
+   NORMALIZE SUGGESTED ROOM
+============================================================ */
+
+function formatSuggestedPeopleCount(value: number): string {
+  const count = Number(value || 0);
+  const formattedCount =
+    count >= 1_000_000
+      ? `${(count / 1_000_000).toFixed(count % 1_000_000 === 0 ? 0 : 1)}M`
+      : count >= 1_000
+        ? `${(count / 1_000).toFixed(count % 1_000 === 0 ? 0 : 1)}K`
+        : String(count);
+
+  return `${formattedCount} ${count === 1 ? "person" : "people"}`;
+}
+
+function normalizeSuggestedRoom(raw: DynamicRecord): SuggestedRoom {
+  const startTime = getDateValue(raw, ["start_time"]);
+  const expiresAt = getDateValue(raw, ["expires_at"]);
+  const now = Date.now();
+
+  let status: "Live now" | "Starting soon" | "Active" = "Active";
+
+  if (startTime > now) {
+    status = "Starting soon";
+  } else if (!expiresAt || expiresAt > now) {
+    status = "Live now";
+  }
+
+  const people = getNumber(raw, ["current_participants", "participants"]);
+
+  return {
+    id: getString(raw, ["id"]) ?? "",
+    name: getString(raw, ["name", "title"]) ?? "1Go Room",
+    description: getString(raw, ["description"]) ?? "",
+    imageUrl: getOptionalImageUrl(raw),
+    people: `${people} ${people === 1 ? "person" : "people"}`,
+    status,
+    category: getString(raw, ["category_name", "category"]) ?? "Community",
+  };
+}
+
+/* ============================================================
+   STYLES
+============================================================ */
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
   },
 
-  flex: {
+  container: {
     flex: 1,
   },
 
-  /* =========================
-      HEADER
-  ========================= */
-
   header: {
-    minHeight: 65,
+    minHeight: 64,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+
+  notificationButton: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    borderWidth: 1,
+    alignItems: "center",
     justifyContent: "center",
+    position: "relative",
+  },
+
+  notificationBadge: {
+    position: "absolute",
+    top: 1,
+    right: 0,
+    minWidth: 17,
+    height: 17,
+    paddingHorizontal: 4,
+    borderRadius: 9,
+    backgroundColor: "#E53935",
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1.5,
+    borderColor: "#FFFFFF",
+  },
+
+  notificationBadgeText: {
+    color: "#FFFFFF",
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: "900",
+  },
+
+  headerTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
   },
 
   pageTitle: {
     fontSize: 30,
-    lineHeight: 37,
+    lineHeight: 38,
     fontWeight: "900",
+    letterSpacing: -0.8,
   },
 
-  /* =========================
-      SEARCH
-  ========================= */
+  headerUnreadPill: {
+    minWidth: 24,
+    height: 24,
+    borderRadius: 12,
+    paddingHorizontal: 7,
+    alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 9,
+  },
+
+  headerUnreadText: {
+    color: "#FFFFFF",
+    fontSize: 10.5,
+    fontWeight: "900",
+  },
 
   searchContainer: {
     height: 48,
@@ -1229,25 +4422,32 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 15,
-    marginBottom: 10,
+    marginBottom: 9,
   },
 
   searchInput: {
     flex: 1,
     height: 46,
-    marginLeft: 10,
-    fontSize: 15,
+    marginLeft: 9,
+    paddingVertical: 0,
+    fontSize: 14.5,
     lineHeight: 20,
     fontWeight: "500",
-    paddingVertical: 0,
   },
 
-  /* =========================
-      TABS
-  ========================= */
+  clearButton: {
+    width: 28,
+    height: 28,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  swipeArea: {
+    flex: 1,
+  },
 
   tabsContainer: {
-    height: 58,
+    height: 57,
     flexDirection: "row",
     borderBottomWidth: 1,
   },
@@ -1260,12 +4460,12 @@ const styles = StyleSheet.create({
   },
 
   tabText: {
-    fontSize: 15,
-    lineHeight: 20,
+    fontSize: 14,
+    lineHeight: 19,
     fontWeight: "800",
   },
 
-  activeTabIndicator: {
+  conversationFilterIndicator: {
     position: "absolute",
     left: 12,
     right: 12,
@@ -1274,175 +4474,148 @@ const styles = StyleSheet.create({
     borderRadius: 3,
   },
 
-  /* =========================
-      LIST
-  ========================= */
-
-  listContent: {
-    paddingTop: 7,
-  },
-
-  /* =========================
-      MESSAGE REQUESTS
-  ========================= */
-
-  requestCard: {
-    minHeight: 58,
-    borderRadius: 14,
+  selectionBar: {
+    minHeight: 54,
+    marginHorizontal: 12,
+    marginTop: 7,
     borderWidth: 1,
+    borderRadius: 17,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 10,
-    marginBottom: 5,
+    shadowColor: "#000",
+    shadowOpacity: 0.08,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 2,
   },
 
-  requestIcon: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+  filterBarWrap: {
+    overflow: "hidden",
+  },
+
+  filterBar: {
+    height: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    borderBottomWidth: 1,
+    paddingHorizontal: 8,
+  },
+
+  filterButton: {
+    flex: 1,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 10,
+  },
+
+  filterButtonText: {
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: "800",
+  },
+
+  selectionClose: {
+    width: 34,
+    height: 34,
     alignItems: "center",
     justifyContent: "center",
   },
 
-  requestContent: {
+  selectionTitle: {
     flex: 1,
-    minWidth: 0,
-    marginLeft: 10,
-    marginRight: 8,
-  },
-
-  requestTitle: {
+    marginLeft: 6,
     fontSize: 14,
-    lineHeight: 19,
     fontWeight: "800",
   },
 
-  requestCount: {
-    minWidth: 21,
-    height: 21,
-    borderRadius: 11,
-    paddingHorizontal: 5,
-    alignItems: "center",
-    justifyContent: "center",
-    marginRight: 7,
-  },
-
-  requestCountText: {
-    color: "#FFFFFF",
-    fontSize: 10.5,
-    lineHeight: 14,
-    fontWeight: "900",
-  },
-
-  /* =========================
-      CONVERSATION ROW
-  ========================= */
-
-  conversationRow: {
-    minHeight: 78,
+  selectionActions: {
     flexDirection: "row",
     alignItems: "center",
+    gap: 2,
   },
 
-  avatar: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    borderWidth: 1,
+  selectionAction: {
+    width: 36,
+    height: 36,
     alignItems: "center",
     justifyContent: "center",
   },
 
-  conversationContent: {
+  forwardBar: {
+    minHeight: 60,
+    marginHorizontal: 14,
+    marginTop: 8,
+    borderRadius: 15,
+    borderWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 9,
+  },
+
+  forwardCancelButton: {
+    width: 34,
+    height: 34,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  forwardBarText: {
     flex: 1,
     minWidth: 0,
-    marginLeft: 13,
+    marginHorizontal: 5,
   },
 
-  conversationTopRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    marginBottom: 3,
-  },
-
-  conversationName: {
-    flex: 1,
-    fontSize: 15.5,
-    lineHeight: 21,
-    fontWeight: "800",
-  },
-
-  conversationTime: {
-    fontSize: 12,
+  forwardBarTitle: {
+    fontSize: 13,
     lineHeight: 17,
-    fontWeight: "500",
-    marginLeft: 8,
-  },
-
-  conversationBottomRow: {
-    flexDirection: "row",
-    alignItems: "center",
-  },
-
-  conversationPreview: {
-    flex: 1,
-    fontSize: 13.5,
-    lineHeight: 19,
-    paddingRight: 8,
-  },
-
-  /* =========================
-      ROOMS
-  ========================= */
-
-  roomSectionHeader: {
-    paddingTop: 12,
-    paddingBottom: 7,
-  },
-
-  roomSectionTitle: {
-    fontSize: 18,
-    lineHeight: 24,
     fontWeight: "900",
   },
 
-  roomSectionSubtitle: {
+  forwardBarSubtitle: {
     marginTop: 2,
-    fontSize: 12.5,
-    lineHeight: 18,
+    fontSize: 11,
+    lineHeight: 15,
     fontWeight: "500",
+  },
+
+  forwardAction: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  scrollView: {
+    flex: 1,
+  },
+
+  listContent: {
+    paddingTop: 8,
   },
 
   roomRow: {
-    minHeight: 94,
+    minHeight: 84,
+    width: "100%",
+    borderBottomWidth: 1,
     flexDirection: "row",
-    alignItems: "center",
-  },
-
-  roomAvatar: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    borderWidth: 1,
-    alignItems: "center",
-    justifyContent: "center",
     position: "relative",
-  },
-
-  liveDot: {
-    position: "absolute",
-    width: 11,
-    height: 11,
-    borderRadius: 6,
-    right: -1,
-    bottom: -1,
-    borderWidth: 2,
+    alignItems: "center",
+    paddingHorizontal: 0,
+    paddingVertical: 11,
   },
 
   roomContent: {
     flex: 1,
     minWidth: 0,
-    marginLeft: 13,
+    marginLeft: 11,
+  },
+
+  conversationContentWithTrailing: {
+    paddingRight: 32,
   },
 
   roomTopRow: {
@@ -1452,122 +4625,344 @@ const styles = StyleSheet.create({
 
   roomName: {
     flex: 1,
-    fontSize: 15.5,
-    lineHeight: 21,
-    fontWeight: "800",
+    fontSize: 14,
+    lineHeight: 19,
   },
 
   roomTime: {
     marginLeft: 8,
-    fontSize: 12,
-    lineHeight: 17,
-    fontWeight: "500",
+    flexShrink: 0,
+    fontSize: 11,
+    lineHeight: 15,
   },
 
-  roomMiddleRow: {
-    marginTop: 3,
-  },
-
-  roomStatusRow: {
+  roomPreviewRow: {
     flexDirection: "row",
     alignItems: "center",
     minWidth: 0,
-  },
-
-  statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-    marginRight: 5,
-  },
-
-  roomStatus: {
-    fontSize: 11.5,
-    lineHeight: 16,
-    fontWeight: "700",
-  },
-
-  presentingText: {
-    marginLeft: 5,
-    fontSize: 11.5,
-    lineHeight: 16,
-    fontWeight: "500",
-  },
-
-  roomBottomRow: {
-    flexDirection: "row",
-    alignItems: "center",
     marginTop: 3,
   },
 
   roomPreview: {
     flex: 1,
-    fontSize: 13.5,
+    minWidth: 0,
+    fontSize: 12.2,
+    lineHeight: 17,
+  },
+
+  messageStatusIcon: {
+    marginRight: 3,
+  },
+
+  roomMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 5,
+    minHeight: 16,
+  },
+
+  roomMetaItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginRight: 9,
+  },
+
+  roomMetaText: {
+    marginLeft: 3,
+    fontSize: 10.5,
+    lineHeight: 14,
+    fontWeight: "600",
+  },
+
+  liveMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginRight: 8,
+  },
+
+  liveMetaDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
+    marginRight: 4,
+  },
+
+  liveMetaText: {
+    fontSize: 9.5,
+    lineHeight: 13,
+    fontWeight: "900",
+  },
+
+  mentionMeta: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 7,
+  },
+
+  mentionMetaText: {
+    fontSize: 11,
+    lineHeight: 13,
+    fontWeight: "900",
+  },
+
+  presentingText: {
+    flexShrink: 1,
+    fontSize: 10,
+    lineHeight: 14,
+    fontWeight: "600",
+  },
+
+  roomTrailing: {
+    position: "absolute",
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: 28,
+    alignItems: "flex-end",
+    justifyContent: "center",
+  },
+
+  favoriteStar: {
+    marginRight: 5,
+  },
+
+  unreadBadge: {
+    minWidth: 21,
+    height: 21,
+    borderRadius: 11,
+    paddingHorizontal: 5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  unreadText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: "900",
+  },
+
+  forwardSelectCircle: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  privateRow: {
+    minHeight: 84,
+    width: "100%",
+    borderBottomWidth: 1,
+    flexDirection: "row",
+    position: "relative",
+    alignItems: "center",
+    paddingHorizontal: 0,
+    paddingVertical: 11,
+  },
+
+  privateAvatar: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    borderWidth: 1,
+    overflow: "hidden",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  privateAvatarImage: {
+    width: "100%",
+    height: "100%",
+  },
+
+  privateContent: {
+    flex: 1,
+    minWidth: 0,
+    marginLeft: 13,
+  },
+
+  privateTrailing: {
+    position: "absolute",
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: 28,
+    alignItems: "flex-end",
+    justifyContent: "center",
+  },
+
+  privateTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
+
+  privateNameBlock: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+  },
+
+  privateName: {
+    fontSize: 14.5,
     lineHeight: 19,
-    paddingRight: 8,
   },
 
-  /* =========================
-      FOR YOU
-  ========================= */
+  privateTime: {
+    marginLeft: 8,
+    flexShrink: 0,
+    fontSize: 11,
+    lineHeight: 15,
+  },
 
-  forYouSection: {
+  privatePreviewRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    minWidth: 0,
+    marginTop: 3,
+  },
+
+  privatePreview: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12.5,
+    lineHeight: 17,
+  },
+
+  emptyHub: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingTop: 38,
+    paddingHorizontal: 27,
+  },
+
+  emptyHubIcon: {
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  emptyHubTitle: {
+    marginTop: 15,
+    fontSize: 18,
+    lineHeight: 24,
+    fontWeight: "900",
+    textAlign: "center",
+  },
+
+  emptyHubDescription: {
+    marginTop: 7,
+    maxWidth: 325,
+    fontSize: 13,
+    lineHeight: 20,
+    fontWeight: "500",
+    textAlign: "center",
+  },
+
+  smallEmptyState: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingTop: 55,
+    paddingHorizontal: 30,
+    paddingBottom: 25,
+  },
+
+  smallEmptyIcon: {
+    width: 55,
+    height: 55,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  smallEmptyTitle: {
+    marginTop: 13,
+    fontSize: 16,
+    lineHeight: 21,
+    fontWeight: "800",
+    textAlign: "center",
+  },
+
+  smallEmptyDescription: {
+    marginTop: 6,
+    maxWidth: 310,
+    fontSize: 12.5,
+    lineHeight: 19,
+    fontWeight: "500",
+    textAlign: "center",
+  },
+
+  searchEmpty: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingTop: 55,
+    paddingHorizontal: 30,
+  },
+
+  clearSearchAction: {
+    marginTop: 17,
+    paddingHorizontal: 17,
+    paddingVertical: 10,
+    borderRadius: 10,
+  },
+
+  clearSearchActionText: {
+    color: "#FFFFFF",
+    fontSize: 12,
+    fontWeight: "800",
+  },
+
+  suggestedSection: {
     marginTop: 22,
-    paddingTop: 18,
+    paddingTop: 8,
   },
 
-  forYouHeader: {
+  suggestedHeader: {
     flexDirection: "row",
     alignItems: "flex-start",
     justifyContent: "space-between",
     marginBottom: 10,
   },
 
-  forYouHeaderText: {
+  suggestedHeaderText: {
     flex: 1,
+    paddingRight: 10,
   },
 
-  seeAllText: {
-    fontSize: 13,
-    lineHeight: 18,
-    fontWeight: "800",
-    marginTop: 3,
-    marginLeft: 12,
+  suggestedTitle: {
+    fontSize: 18,
+    lineHeight: 23,
+    fontWeight: "900",
+  },
+
+  suggestedSubtitle: {
+    marginTop: 2,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: "500",
   },
 
   suggestedRoomCard: {
-    minHeight: 94,
-    borderRadius: 17,
-    borderWidth: 1,
+    minHeight: 92,
+    width: "100%",
+    borderBottomWidth: 1,
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 13,
-    marginBottom: 9,
-  },
-
-  suggestedRoomIcon: {
-    width: 49,
-    height: 49,
-    borderRadius: 25,
-    alignItems: "center",
-    justifyContent: "center",
-    position: "relative",
-  },
-
-  suggestedLiveDot: {
-    position: "absolute",
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    right: -1,
-    bottom: -1,
-    borderWidth: 2,
+    paddingHorizontal: 0,
+    paddingVertical: 11,
   },
 
   suggestedRoomContent: {
     flex: 1,
     minWidth: 0,
-    marginLeft: 12,
+    marginLeft: 11,
   },
 
   suggestedRoomTopRow: {
@@ -1577,15 +4972,15 @@ const styles = StyleSheet.create({
 
   suggestedRoomName: {
     flex: 1,
-    fontSize: 15,
-    lineHeight: 20,
+    fontSize: 14,
+    lineHeight: 19,
     fontWeight: "800",
   },
 
   suggestedRoomDescription: {
     marginTop: 3,
-    fontSize: 12.5,
-    lineHeight: 18,
+    fontSize: 11.5,
+    lineHeight: 16,
     fontWeight: "500",
   },
 
@@ -1608,119 +5003,46 @@ const styles = StyleSheet.create({
   },
 
   suggestedStatusText: {
-    fontSize: 11.5,
-    lineHeight: 15,
+    fontSize: 10.5,
+    lineHeight: 14,
     fontWeight: "700",
   },
 
   suggestedPeople: {
-    marginLeft: 9,
-    fontSize: 11.5,
-    lineHeight: 15,
+    marginLeft: 8,
+    fontSize: 10.5,
+    lineHeight: 14,
     fontWeight: "500",
   },
 
   suggestedCategory: {
-    marginLeft: 9,
-    fontSize: 11.5,
-    lineHeight: 15,
+    marginLeft: 8,
+    fontSize: 10.5,
+    lineHeight: 14,
     fontWeight: "500",
   },
 
-  /* =========================
-      UNREAD
-  ========================= */
-
-  unreadBadge: {
-    minWidth: 21,
-    height: 21,
-    borderRadius: 11,
+  loadingState: {
+    flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 5,
-  },
-
-  unreadBadgeText: {
-    color: "#FFFFFF",
-    fontSize: 10.5,
-    lineHeight: 14,
-    fontWeight: "900",
-  },
-
-  /* =========================
-      EMPTY STATE
-  ========================= */
-
-  emptyState: {
-    alignItems: "center",
-    justifyContent: "center",
-    paddingTop: 95,
     paddingHorizontal: 30,
   },
 
-  emptyIcon: {
-    width: 62,
-    height: 62,
-    borderRadius: 31,
-    alignItems: "center",
-    justifyContent: "center",
-    marginBottom: 16,
-  },
-
-  emptyTitle: {
+  loadingTitle: {
+    marginTop: 14,
     fontSize: 17,
-    lineHeight: 23,
+    lineHeight: 22,
     fontWeight: "800",
     textAlign: "center",
   },
 
-  emptyDescription: {
+  loadingDescription: {
     marginTop: 6,
-    fontSize: 13.5,
-    lineHeight: 20,
+    maxWidth: 300,
+    fontSize: 12.5,
+    lineHeight: 19,
+    fontWeight: "500",
     textAlign: "center",
-    maxWidth: 280,
-  },
-
-  /* =========================
-      BOTTOM NAV
-  ========================= */
-
-  bottomNav: {
-    minHeight: 78,
-    borderTopWidth: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-around",
-    paddingHorizontal: 5,
-  },
-
-  navItem: {
-    flex: 1,
-    height: 70,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-
-  navLabel: {
-    marginTop: 4,
-    fontSize: 10.5,
-    lineHeight: 14,
-    fontWeight: "700",
-  },
-
-  plusNavSlot: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    height: 78,
-  },
-
-  plusButton: {
-    width: 54,
-    height: 54,
-    borderRadius: 27,
-    alignItems: "center",
-    justifyContent: "center",
   },
 });

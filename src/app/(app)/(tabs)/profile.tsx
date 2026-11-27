@@ -12,7 +12,9 @@ import {
   Image,
   Keyboard,
   KeyboardAvoidingView,
+  LayoutAnimation,
   Modal,
+  PanResponder,
   Pressable,
   Platform,
   RefreshControl,
@@ -32,13 +34,22 @@ import {
 } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
+import * as ImageManipulator from "expo-image-manipulator";
 import DateTimePicker from "@react-native-community/datetimepicker";
-import { File } from "expo-file-system";
+import { File, Paths } from "expo-file-system";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import * as Clipboard from "expo-clipboard";
 import * as ExpoLinking from "expo-linking";
-import { Linking } from "react-native";
+import * as WebBrowser from "expo-web-browser";
 import { useVideoPlayer, VideoView } from "expo-video";
+import {
+  AudioModule,
+  RecordingPresets,
+  setAudioModeAsync,
+  useAudioRecorder,
+  useAudioPlayer,
+  useAudioPlayerStatus,
+} from "expo-audio";
 
 import { useAuth } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
@@ -47,8 +58,6 @@ import { themes, type ThemeColors } from "@/theme/colors";
 const STORAGE_BUCKET = "profile-media";
 const ROOM_BUCKET = "room-media";
 const SIGNED_URL_SECONDS = 60 * 60;
-
-const FALLBACK_AVATAR = require("@/assets/images/icon.png");
 
 const LANGUAGE_OPTIONS = [
   "English",
@@ -66,6 +75,37 @@ const LANGUAGE_OPTIONS = [
   "Hausa",
 ] as const;
 
+/**
+ * Open external post links in a browser Custom Tab where possible.
+ * This is shared by profile text and other in-profile link actions.
+ */
+async function openExternalUrl(rawUrl: string, source: string) {
+  const cleanUrl = rawUrl.trim().replace(/[.,!?;:)}\]]+$/, "");
+  if (!cleanUrl) return;
+  const url = /^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`;
+
+  try {
+    if (Platform.OS === "android") {
+      const tabs = await WebBrowser.getCustomTabsSupportingBrowsersAsync();
+      const browserPackage = tabs.browserPackages.includes("com.android.chrome")
+        ? "com.android.chrome"
+        : tabs.preferredBrowserPackage || undefined;
+      await WebBrowser.openBrowserAsync(
+        url,
+        browserPackage ? { browserPackage } : undefined,
+      );
+      return;
+    }
+    await WebBrowser.openBrowserAsync(url);
+  } catch (error) {
+    console.warn(`${source} external link could not be opened:`, error);
+    Alert.alert(
+      "Unable to open link",
+      "No supported browser could open this website. Please check that a browser is installed and try again.",
+    );
+  }
+}
+
 type ProfileRecord = Record<string, any>;
 
 type PeopleListItem = {
@@ -73,6 +113,21 @@ type PeopleListItem = {
   name: string;
   username: string | null;
   avatarUrl: string | null;
+};
+
+type ProfilePostMediaItem = {
+  id: string;
+  url: string;
+  path: string | null;
+  mediaType: string | null;
+  sortOrder: number;
+  durationMs?: number | null;
+};
+
+type TaggedPostPerson = {
+  userId: string;
+  displayName: string;
+  username: string | null;
 };
 
 type PostItem = {
@@ -86,10 +141,16 @@ type PostItem = {
   mediaUrl: string | null;
   mediaPath: string | null;
   mediaType: string | null;
+  mediaItems: ProfilePostMediaItem[];
+  taggedPeople?: TaggedPostPerson[];
   likes: number;
   comments: number;
   shares: number;
+  viewCount: number;
+  savedByMe: boolean;
   likedByMe: boolean;
+  reactionCounts?: ReactionCounts;
+  myReaction?: ReactionType | null;
 };
 
 type OrganizationItem = {
@@ -125,12 +186,1049 @@ type CommentItem = {
   parentCommentId: string | null;
   likes: number;
   likedByMe: boolean;
+  reactionCounts?: ReactionCounts;
+  myReaction?: ReactionType | null;
+  mediaItems?: CommentMediaItem[];
 };
 
 type CommentNode = CommentItem & {
   children: CommentNode[];
 };
 
+type ReactionType = "like" | "love" | "laugh" | "wow" | "sad" | "angry";
+type ReactionCounts = Record<ReactionType, number>;
+type CommentMediaDraft = {
+  uri: string;
+  mimeType: string;
+  mediaType: "image" | "audio";
+  durationMs?: number | null;
+  width?: number;
+  height?: number;
+};
+type CommentMediaItem = {
+  id: string;
+  url: string;
+  path: string | null;
+  mediaType: "image" | "audio";
+  mimeType: string | null;
+  durationMs: number | null;
+  sortOrder: number;
+};
+type ReactionPerson = {
+  id: string;
+  name: string;
+  username: string | null;
+  avatarUrl: string | null;
+  reactionType: ReactionType;
+};
+
+const REACTION_OPTIONS: { type: ReactionType; label: string; emoji: string }[] =
+  [
+    { type: "like", label: "Like", emoji: "👍" },
+    { type: "love", label: "Love", emoji: "❤️" },
+    { type: "laugh", label: "Laugh", emoji: "😂" },
+    { type: "wow", label: "Wow", emoji: "😮" },
+    { type: "sad", label: "Sad", emoji: "😢" },
+    { type: "angry", label: "Angry", emoji: "😡" },
+  ];
+
+const REACTION_3D_ASSETS: Record<ReactionType, string> = {
+  like: "https://cdn.jsdelivr.net/gh/microsoft/fluentui-emoji@main/assets/Thumbs%20up/3D/thumbs_up_3d.png",
+  love: "https://cdn.jsdelivr.net/gh/microsoft/fluentui-emoji@main/assets/Red%20heart/3D/red_heart_3d.png",
+  laugh:
+    "https://cdn.jsdelivr.net/gh/microsoft/fluentui-emoji@main/assets/Grinning%20squinting%20face/3D/grinning_squinting_face_3d.png",
+  wow: "https://cdn.jsdelivr.net/gh/microsoft/fluentui-emoji@main/assets/Face%20with%20open%20mouth/3D/face_with_open_mouth_3d.png",
+  sad: "https://cdn.jsdelivr.net/gh/microsoft/fluentui-emoji@main/assets/Crying%20face/3D/crying_face_3d.png",
+  angry:
+    "https://cdn.jsdelivr.net/gh/microsoft/fluentui-emoji@main/assets/Angry%20face/3D/angry_face_3d.png",
+};
+
+const REACTION_FALLBACK_GLYPHS: Record<ReactionType, string> = {
+  like: "👍",
+  love: "❤️",
+  laugh: "😆",
+  wow: "😮",
+  sad: "😢",
+  angry: "😡",
+};
+
+function ReactionEmoji({
+  type,
+  size = 22,
+}: {
+  type: ReactionType;
+  size?: number;
+}) {
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [type]);
+
+  if (imageFailed) {
+    return (
+      <Text
+        accessible={false}
+        style={{
+          fontSize: size * 0.88,
+          lineHeight: size + 2,
+          textAlign: "center",
+        }}
+      >
+        {REACTION_FALLBACK_GLYPHS[type]}
+      </Text>
+    );
+  }
+
+  return (
+    <Image
+      source={{ uri: REACTION_3D_ASSETS[type] }}
+      style={{ width: size, height: size }}
+      resizeMode="contain"
+      fadeDuration={0}
+      onError={() => setImageFailed(true)}
+      accessible={false}
+    />
+  );
+}
+
+function emptyReactionCounts(): ReactionCounts {
+  return { like: 0, love: 0, laugh: 0, wow: 0, sad: 0, angry: 0 };
+}
+
+function asReactionType(value: unknown): ReactionType | null {
+  if (value === null || value === undefined) return null;
+  const normalized = String(value).trim().toLowerCase();
+  if (!normalized) return null;
+  return REACTION_OPTIONS.some((option) => option.type === normalized)
+    ? (normalized as ReactionType)
+    : null;
+}
+
+function parseReactionCounts(value: unknown): ReactionCounts {
+  const counts = emptyReactionCounts();
+  if (value && typeof value === "object") {
+    REACTION_OPTIONS.forEach(({ type }) => {
+      counts[type] = Math.max(0, Number((value as any)[type] ?? 0));
+    });
+  }
+  return counts;
+}
+
+function totalReactionCount(counts?: ReactionCounts | null) {
+  if (!counts) return 0;
+  return REACTION_OPTIONS.reduce(
+    (total, option) => total + (counts[option.type] || 0),
+    0,
+  );
+}
+
+function ReactionPicker({
+  colors,
+  onSelect,
+}: {
+  colors: ThemeColors;
+  onSelect: (type: ReactionType) => void;
+}) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-around",
+        paddingHorizontal: 8,
+        paddingVertical: 7,
+        borderRadius: 24,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: colors.border,
+        backgroundColor: colors.surface,
+        elevation: 8,
+        shadowColor: "#000",
+        shadowOpacity: 0.16,
+        shadowRadius: 9,
+        shadowOffset: { width: 0, height: 4 },
+      }}
+    >
+      {REACTION_OPTIONS.map((option) => (
+        <Pressable
+          key={option.type}
+          accessibilityRole="button"
+          accessibilityLabel={option.label}
+          onPress={() => onSelect(option.type)}
+          hitSlop={5}
+          style={{
+            width: 36,
+            height: 36,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <ReactionEmoji type={option.type} size={25} />
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+function ReactionSummary({
+  counts,
+  colors,
+  iconSize = 11,
+  badgeSize = 18,
+}: {
+  counts?: ReactionCounts | null;
+  colors: ThemeColors;
+  iconSize?: number;
+  badgeSize?: number;
+}) {
+  const visible = REACTION_OPTIONS.filter(
+    (option) => Number(counts?.[option.type] ?? 0) > 0,
+  )
+    .sort(
+      (a, b) => Number(counts?.[b.type] ?? 0) - Number(counts?.[a.type] ?? 0),
+    )
+    .slice(0, 3);
+  if (!visible.length) return null;
+  return (
+    <View
+      style={{ flexDirection: "row", alignItems: "center", height: badgeSize }}
+    >
+      {visible.map((option, index) => (
+        <View
+          key={option.type}
+          style={{
+            width: badgeSize,
+            height: badgeSize,
+            borderRadius: badgeSize / 2,
+            borderWidth: 1,
+            borderColor: colors.surface,
+            backgroundColor: colors.surface,
+            alignItems: "center",
+            justifyContent: "center",
+            marginLeft: index === 0 ? 0 : -4,
+            zIndex: visible.length - index,
+          }}
+        >
+          <ReactionEmoji
+            type={option.type}
+            size={Math.max(iconSize + 3, badgeSize - 4)}
+          />
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function formatVoiceTime(secondsValue: number) {
+  const seconds = Math.max(0, Math.floor(secondsValue || 0));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function AudioClipPlayer({
+  uri,
+  colors,
+  compact = false,
+}: {
+  uri: string;
+  colors: ThemeColors;
+  compact?: boolean;
+}) {
+  // A single player component is shared by post voice notes and comment voice notes.
+  // A 100ms status interval keeps the progress indicator responsive while playing.
+  const player = useAudioPlayer(uri, { updateInterval: 100 });
+  const status = useAudioPlayerStatus(player);
+  const duration = Number(status.duration ?? 0);
+  const currentTime = Number(status.currentTime ?? 0);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubTime, setScrubTime] = useState(0);
+  const railRef = useRef<View | null>(null);
+  const railPageX = useRef(0);
+  const railWidth = useRef(0);
+  const durationRef = useRef(duration);
+  const playingRef = useRef(Boolean(status.playing));
+  const scrubTimeRef = useRef(0);
+  const wasPlayingBeforeScrub = useRef(false);
+
+  durationRef.current = duration;
+  playingRef.current = Boolean(status.playing);
+  scrubTimeRef.current = scrubTime;
+
+  const displayedTime = isScrubbing ? scrubTime : currentTime;
+  const progress =
+    duration > 0 ? Math.max(0, Math.min(1, displayedTime / duration)) : 0;
+
+  const getTimeFromPageX = useCallback((pageX: number) => {
+    const width = railWidth.current;
+    const totalDuration = durationRef.current;
+    if (width <= 0 || totalDuration <= 0) return 0;
+    const relativeX = Math.max(0, Math.min(width, pageX - railPageX.current));
+    return (relativeX / width) * totalDuration;
+  }, []);
+
+  const updateScrubPreview = useCallback(
+    (pageX: number) => {
+      const nextTime = getTimeFromPageX(pageX);
+      scrubTimeRef.current = nextTime;
+      setScrubTime(nextTime);
+    },
+    [getTimeFromPageX],
+  );
+
+  const finishScrubbing = useCallback(
+    (pageX: number) => {
+      const nextTime = getTimeFromPageX(pageX);
+      scrubTimeRef.current = nextTime;
+      setScrubTime(nextTime);
+      setIsScrubbing(false);
+
+      if (durationRef.current <= 0) return;
+      void player
+        .seekTo(nextTime)
+        .then(() => {
+          // Seeking does not change the user's play/pause intention.
+          if (wasPlayingBeforeScrub.current) player.play();
+        })
+        .catch((error) => {
+          console.warn("[1Go Audio] Could not seek voice note:", error);
+        });
+    },
+    [getTimeFromPageX, player],
+  );
+
+  const seekResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => durationRef.current > 0,
+        onMoveShouldSetPanResponder: () => durationRef.current > 0,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (event) => {
+          wasPlayingBeforeScrub.current = playingRef.current;
+          setIsScrubbing(true);
+          railRef.current?.measureInWindow((x, _y, width) => {
+            railPageX.current = x;
+            railWidth.current = width;
+            updateScrubPreview(event.nativeEvent.pageX);
+          });
+        },
+        onPanResponderMove: (_event, gestureState) => {
+          updateScrubPreview(gestureState.moveX);
+        },
+        onPanResponderRelease: (_event, gestureState) => {
+          finishScrubbing(gestureState.moveX);
+        },
+        onPanResponderTerminate: (_event, gestureState) => {
+          finishScrubbing(gestureState.moveX);
+        },
+      }),
+    [finishScrubbing, updateScrubPreview],
+  );
+
+  const togglePlayback = useCallback(async () => {
+    if (status.playing) {
+      player.pause();
+      return;
+    }
+
+    try {
+      await setAudioModeAsync({
+        playsInSilentMode: true,
+        allowsRecording: false,
+      });
+
+      // Expo Audio leaves the playhead at the end after completion. Explicitly
+      // seek to zero before playing again so the play button always replays.
+      const hasFinished =
+        Boolean(status.didJustFinish) ||
+        (duration > 0 && currentTime >= duration - 0.15);
+      if (hasFinished) await player.seekTo(0);
+      player.play();
+    } catch (error) {
+      console.warn("[1Go Audio] Could not start voice-note playback:", error);
+    }
+  }, [currentTime, duration, player, status.didJustFinish, status.playing]);
+
+  return (
+    <View
+      style={{
+        minHeight: compact ? 48 : 62,
+        paddingHorizontal: compact ? 9 : 12,
+        paddingVertical: compact ? 7 : 10,
+        borderRadius: 13,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: colors.border,
+        backgroundColor: colors.surface,
+        flexDirection: "row",
+        alignItems: "center",
+        marginTop: compact ? 5 : 8,
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={
+          status.playing ? "Pause voice note" : "Play voice note"
+        }
+        onPress={togglePlayback}
+        style={{
+          width: 34,
+          height: 34,
+          borderRadius: 17,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: colors.primary,
+          marginRight: 10,
+        }}
+      >
+        <Ionicons
+          name={status.playing ? "pause" : "play"}
+          size={17}
+          color="#FFFFFF"
+        />
+      </Pressable>
+
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text
+          style={{ color: colors.textPrimary, fontSize: 12, fontWeight: "700" }}
+        >
+          Voice note
+        </Text>
+        <View
+          ref={railRef}
+          onLayout={(event) => {
+            railWidth.current = event.nativeEvent.layout.width;
+            railRef.current?.measureInWindow((x, _y, width) => {
+              railPageX.current = x;
+              railWidth.current = width;
+            });
+          }}
+          {...seekResponder.panHandlers}
+          accessibilityRole="adjustable"
+          accessibilityLabel="Voice note playback position"
+          accessibilityValue={{
+            min: 0,
+            max: Math.round(duration),
+            now: Math.round(displayedTime),
+            text: `${formatVoiceTime(displayedTime)} of ${formatVoiceTime(duration)}`,
+          }}
+          style={{
+            height: 24,
+            marginTop: 1,
+            justifyContent: "center",
+          }}
+        >
+          <View
+            pointerEvents="none"
+            style={{
+              height: 4,
+              borderRadius: 4,
+              backgroundColor: colors.border,
+              overflow: "visible",
+            }}
+          >
+            <View
+              style={{
+                width: `${progress * 100}%`,
+                height: 4,
+                borderRadius: 4,
+                backgroundColor: colors.primary,
+              }}
+            />
+          </View>
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: `${progress * 100}%`,
+              width: 10,
+              height: 10,
+              marginLeft: -5,
+              borderRadius: 5,
+              backgroundColor: colors.primary,
+              borderWidth: 2,
+              borderColor: colors.surface,
+            }}
+          />
+        </View>
+      </View>
+
+      <Text
+        style={{
+          marginLeft: 9,
+          minWidth: compact ? 68 : 76,
+          textAlign: "right",
+          color: colors.textSecondary,
+          fontSize: 11,
+          fontVariant: ["tabular-nums"],
+        }}
+      >
+        {formatVoiceTime(displayedTime)}
+        {duration > 0 ? ` / ${formatVoiceTime(duration)}` : ""}
+      </Text>
+    </View>
+  );
+}
+
+async function optimizeCommentImage(asset: any): Promise<CommentMediaDraft> {
+  const uri = String(asset?.uri ?? "");
+  const mimeType = String(asset?.mimeType ?? "image/jpeg").toLowerCase();
+  if (mimeType.includes("gif")) {
+    return {
+      uri,
+      mimeType,
+      mediaType: "image",
+      width: Number(asset?.width ?? 0),
+      height: Number(asset?.height ?? 0),
+    };
+  }
+  const width = Number(asset?.width ?? 0);
+  const height = Number(asset?.height ?? 0);
+  const actions: ImageManipulator.Action[] = [];
+  const maxDimension = 1600;
+  if (Math.max(width, height) > maxDimension) {
+    if (width >= height) actions.push({ resize: { width: maxDimension } });
+    else actions.push({ resize: { height: maxDimension } });
+  }
+  const format = mimeType.includes("png")
+    ? ImageManipulator.SaveFormat.PNG
+    : mimeType.includes("webp")
+      ? ImageManipulator.SaveFormat.WEBP
+      : ImageManipulator.SaveFormat.JPEG;
+  try {
+    const optimized = await ImageManipulator.manipulateAsync(uri, actions, {
+      format,
+      // PNG remains lossless to preserve transparency; JPEG/WebP are compressed
+      // more aggressively to reduce upload, storage and download size.
+      compress: format === ImageManipulator.SaveFormat.PNG ? 1 : 0.8,
+    });
+    return {
+      uri: optimized.uri,
+      mimeType:
+        format === ImageManipulator.SaveFormat.PNG
+          ? "image/png"
+          : format === ImageManipulator.SaveFormat.WEBP
+            ? "image/webp"
+            : "image/jpeg",
+      mediaType: "image",
+      width: optimized.width,
+      height: optimized.height,
+    };
+  } catch (error) {
+    console.warn(
+      "[1Go Comment Media] Image optimization skipped; using original:",
+      error,
+    );
+    return {
+      uri,
+      mimeType: String(asset?.mimeType ?? "image/jpeg"),
+      mediaType: "image",
+      width,
+      height,
+    };
+  }
+}
+
+function mediaFileExtension(mimeType: string, mediaType: "image" | "audio") {
+  const mime = mimeType.toLowerCase();
+  if (mime.includes("png")) return "png";
+  if (mime.includes("webp")) return "webp";
+  if (mime.includes("gif")) return "gif";
+  if (
+    mime.includes("m4a") ||
+    mime.includes("mp4") ||
+    mime.includes("audio/mp4")
+  )
+    return "m4a";
+  if (mime.includes("wav")) return "wav";
+  if (mime.includes("ogg")) return "ogg";
+  if (mime.includes("webm")) return "webm";
+  return mediaType === "audio" ? "m4a" : "jpg";
+}
+
+async function uploadCommentMediaAttachments(
+  bucket: string,
+  commentId: string,
+  userId: string,
+  drafts: CommentMediaDraft[],
+) {
+  if (!drafts.length) return;
+  const uploadedPaths: string[] = [];
+  try {
+    for (let index = 0; index < drafts.length; index += 1) {
+      const draft = drafts[index];
+      const file = new File(draft.uri);
+      const body = await file.arrayBuffer();
+      if (!body.byteLength)
+        throw new Error("A selected comment attachment is empty.");
+      const extension = mediaFileExtension(draft.mimeType, draft.mediaType);
+      const path = `comments/${userId}/${commentId}/${Date.now()}-${index}.${extension}`;
+      const { error: uploadError } = await supabase.storage
+        .from(bucket)
+        .upload(path, body, {
+          contentType:
+            draft.mimeType ||
+            (draft.mediaType === "audio" ? "audio/mp4" : "image/jpeg"),
+          cacheControl: "3600",
+          upsert: false,
+        });
+      if (uploadError) throw uploadError;
+      uploadedPaths.push(path);
+      const { error: rowError } = await (supabase as any)
+        .from("comment_media")
+        .insert({
+          comment_id: commentId,
+          uploaded_by: userId,
+          media_url: path,
+          media_type: draft.mediaType,
+          mime_type: draft.mimeType,
+          duration_ms: draft.durationMs ?? null,
+          sort_order: index,
+        });
+      if (rowError) throw rowError;
+    }
+  } catch (error) {
+    if (uploadedPaths.length) {
+      // Remove any attachment metadata rows created before a later upload failed,
+      // then remove their storage objects so retries do not leave orphaned files.
+      try {
+        await (supabase as any)
+          .from("comment_media")
+          .delete()
+          .eq("uploaded_by", userId)
+          .in("media_url", uploadedPaths);
+      } catch {
+        // Preserve the original upload error; storage cleanup is still attempted.
+      }
+      await supabase.storage
+        .from(bucket)
+        .remove(uploadedPaths)
+        .catch(() => undefined);
+    }
+    throw error;
+  }
+}
+
+function ReactionPeopleSheet({
+  visible,
+  kind,
+  targetId,
+  reactionCounts,
+  colors,
+  bottomInset,
+  onClose,
+  onOpenProfile,
+  isBlocked,
+  resolveAvatar,
+}: {
+  visible: boolean;
+  kind: "post" | "comment";
+  targetId: string | null;
+  reactionCounts: ReactionCounts;
+  colors: ThemeColors;
+  bottomInset: number;
+  onClose: () => void;
+  onOpenProfile: (userId: string) => void;
+  isBlocked: (userId: string) => boolean;
+  resolveAvatar: (path: string | null) => Promise<string | null>;
+}) {
+  const [activeTab, setActiveTab] = useState<"all" | ReactionType>("all");
+  const [people, setPeople] = useState<ReactionPerson[]>([]);
+  const [offset, setOffset] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const resolverRef = useRef(resolveAvatar);
+  resolverRef.current = resolveAvatar;
+  const loadingRef = useRef(false);
+  const requestVersionRef = useRef(0);
+  const total = totalReactionCount(reactionCounts);
+
+  const loadPage = useCallback(
+    async (reset = false) => {
+      if (!targetId) return;
+      if (reset) {
+        requestVersionRef.current += 1;
+        loadingRef.current = false;
+      } else if (loadingRef.current) {
+        return;
+      }
+      const requestVersion = requestVersionRef.current;
+      if (loadingRef.current) return;
+      loadingRef.current = true;
+      setLoading(true);
+      const pageOffset = reset ? 0 : offset;
+      try {
+        const rpcName =
+          kind === "post"
+            ? "get_post_reaction_people"
+            : "get_comment_reaction_people";
+        const args =
+          kind === "post"
+            ? {
+                p_post_id: targetId,
+                p_reaction_type: activeTab === "all" ? null : activeTab,
+                p_offset: pageOffset,
+                p_limit: 25,
+              }
+            : {
+                p_comment_id: targetId,
+                p_reaction_type: activeTab === "all" ? null : activeTab,
+                p_offset: pageOffset,
+                p_limit: 25,
+              };
+        const { data, error } = await (supabase as any).rpc(rpcName, args);
+        if (error) throw error;
+        const rows = (data ?? []).filter(
+          (row: any) => !isBlocked(String(row.user_id)),
+        );
+        const prepared = await Promise.all(
+          rows.map(
+            async (row: any) =>
+              ({
+                id: String(row.user_id),
+                name:
+                  String(
+                    row.display_name ?? row.username ?? "1Go User",
+                  ).trim() || "1Go User",
+                username:
+                  String(row.username ?? "")
+                    .replace(/^@+/, "")
+                    .trim() || null,
+                avatarUrl: await resolverRef.current(
+                  String(row.profile_photo_url ?? "").trim() || null,
+                ),
+                reactionType: asReactionType(row.reaction_type) ?? "like",
+              }) as ReactionPerson,
+          ),
+        );
+        if (requestVersion !== requestVersionRef.current) return;
+        setPeople((current) => {
+          const base = reset ? [] : current;
+          const seen = new Set(base.map((person) => person.id));
+          return [
+            ...base,
+            ...prepared.filter((person) => !seen.has(person.id)),
+          ];
+        });
+        setOffset(pageOffset + (data?.length ?? 0));
+        setHasMore((data?.length ?? 0) === 25);
+      } catch (error) {
+        if (requestVersion === requestVersionRef.current) {
+          Alert.alert(
+            "Could not load reactions",
+            error instanceof Error ? error.message : "Please try again.",
+          );
+        }
+      } finally {
+        if (requestVersion === requestVersionRef.current) {
+          loadingRef.current = false;
+          setLoading(false);
+        }
+      }
+    },
+    [activeTab, isBlocked, kind, offset, targetId],
+  );
+
+  useEffect(() => {
+    if (!visible || !targetId) {
+      requestVersionRef.current += 1;
+      loadingRef.current = false;
+      setLoading(false);
+      setPeople([]);
+      setOffset(0);
+      setHasMore(false);
+      setActiveTab("all");
+      return;
+    }
+    setPeople([]);
+    setOffset(0);
+    setHasMore(total > 0);
+    void loadPage(true);
+  }, [visible, targetId, activeTab, kind]);
+
+  const visibleReactionOptions = REACTION_OPTIONS.filter(
+    (option) => Number(reactionCounts[option.type] ?? 0) > 0,
+  );
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="slide"
+      onRequestClose={onClose}
+      statusBarTranslucent
+    >
+      <View style={styles.modalRoot}>
+        <Pressable style={styles.modalBackdrop} onPress={onClose} />
+        <View
+          style={[
+            styles.likesSheet,
+            {
+              backgroundColor: colors.surface,
+              paddingBottom: Math.max(bottomInset, 10),
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.commentSheetHandle,
+              { backgroundColor: colors.border },
+            ]}
+          />
+
+          <View
+            style={[
+              styles.likesSheetHeader,
+              { borderBottomColor: colors.divider },
+            ]}
+          >
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text
+                style={[styles.likesSheetTitle, { color: colors.textPrimary }]}
+              >
+                Reactions
+              </Text>
+              <Text
+                style={[
+                  styles.likesSheetSubtitle,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                {formatCompactCount(total)}{" "}
+                {total === 1 ? "reaction" : "reactions"}
+              </Text>
+            </View>
+            <Pressable
+              onPress={onClose}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Close reactions"
+              style={[
+                styles.reactionSheetClose,
+                { backgroundColor: colors.background },
+              ]}
+            >
+              <Ionicons name="close" size={19} color={colors.textSecondary} />
+            </Pressable>
+          </View>
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.reactionFilterList}
+          >
+            <Pressable
+              onPress={() => setActiveTab("all")}
+              accessibilityRole="button"
+              accessibilityLabel={`All reactions, ${total}`}
+              style={[
+                styles.reactionFilterChip,
+                {
+                  backgroundColor:
+                    activeTab === "all" ? colors.primary : colors.background,
+                  borderColor:
+                    activeTab === "all" ? colors.primary : colors.border,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.reactionFilterAllText,
+                  {
+                    color: activeTab === "all" ? "#FFFFFF" : colors.textPrimary,
+                  },
+                ]}
+              >
+                All
+              </Text>
+              <Text
+                style={[
+                  styles.reactionFilterCount,
+                  {
+                    color:
+                      activeTab === "all" ? "#FFFFFF" : colors.textSecondary,
+                  },
+                ]}
+              >
+                {formatCompactCount(total)}
+              </Text>
+            </Pressable>
+
+            {visibleReactionOptions.map((option) => {
+              const selected = activeTab === option.type;
+              return (
+                <Pressable
+                  key={option.type}
+                  onPress={() => setActiveTab(option.type)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${option.label}, ${reactionCounts[option.type] ?? 0}`}
+                  style={[
+                    styles.reactionFilterChip,
+                    {
+                      backgroundColor: selected
+                        ? colors.primary
+                        : colors.background,
+                      borderColor: selected ? colors.primary : colors.border,
+                    },
+                  ]}
+                >
+                  <ReactionEmoji type={option.type} size={19} />
+                  <Text
+                    style={[
+                      styles.reactionFilterCount,
+                      { color: selected ? "#FFFFFF" : colors.textPrimary },
+                    ]}
+                  >
+                    {formatCompactCount(reactionCounts[option.type] ?? 0)}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={styles.likesListContent}
+            showsVerticalScrollIndicator={false}
+            onScroll={(event) => {
+              const { layoutMeasurement, contentOffset, contentSize } =
+                event.nativeEvent;
+              if (
+                layoutMeasurement.height + contentOffset.y >=
+                  contentSize.height - 110 &&
+                hasMore &&
+                !loading
+              ) {
+                void loadPage(false);
+              }
+            }}
+            scrollEventThrottle={250}
+          >
+            {people.map((person) => {
+              const reactionLabel =
+                REACTION_OPTIONS.find(
+                  (option) => option.type === person.reactionType,
+                )?.label ?? "Like";
+              return (
+                <Pressable
+                  key={person.id}
+                  disabled={isBlocked(person.id)}
+                  onPress={() => {
+                    onClose();
+                    onOpenProfile(person.id);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${person.name}, reacted ${reactionLabel}`}
+                  style={[
+                    styles.likesPersonRow,
+                    { borderBottomColor: colors.divider },
+                  ]}
+                >
+                  {person.avatarUrl ? (
+                    <Image
+                      source={{ uri: person.avatarUrl }}
+                      style={styles.likesPersonAvatar}
+                      resizeMode="cover"
+                      fadeDuration={0}
+                    />
+                  ) : (
+                    <View
+                      style={[
+                        styles.likesPersonAvatar,
+                        styles.defaultCommentAvatar,
+                        { backgroundColor: colors.background },
+                      ]}
+                    >
+                      <Ionicons
+                        name="person-outline"
+                        size={18}
+                        color={colors.textSecondary}
+                      />
+                    </View>
+                  )}
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.likesPersonName,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      {person.name}
+                    </Text>
+                    {person.username ? (
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.likesPersonUsername,
+                          { color: colors.textSecondary },
+                        ]}
+                      >
+                        @{person.username}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <View
+                    style={[
+                      styles.reactionPersonBadge,
+                      { backgroundColor: colors.background },
+                    ]}
+                  >
+                    <ReactionEmoji type={person.reactionType} size={22} />
+                  </View>
+                </Pressable>
+              );
+            })}
+
+            {loading ? (
+              <View style={styles.likesLoadingState}>
+                <ActivityIndicator color={colors.primary} />
+                <Text
+                  style={[
+                    styles.commentStateText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Loading reactions…
+                </Text>
+              </View>
+            ) : null}
+
+            {!loading && people.length === 0 ? (
+              <View style={styles.likesEmptyState}>
+                <Ionicons
+                  name="people-outline"
+                  size={27}
+                  color={colors.textSecondary}
+                />
+                <Text
+                  style={[
+                    styles.likesEmptyText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  {total > 0
+                    ? "Some people keep their reactions private, so not every name or picture is shown here."
+                    : "No reactions yet."}
+                </Text>
+              </View>
+            ) : null}
+
+            {!loading && hasMore ? (
+              <Pressable
+                style={styles.likesLoadMore}
+                onPress={() => void loadPage(false)}
+              >
+                <Text
+                  style={[styles.likesLoadMoreText, { color: colors.primary }]}
+                >
+                  Load more
+                </Text>
+              </Pressable>
+            ) : null}
+          </ScrollView>
+        </View>
+      </View>
+    </Modal>
+  );
+}
 type ShareDestinationMode = "menu" | "room" | "message";
 
 type DirectShareTarget = {
@@ -255,6 +1353,29 @@ function parseDate(value: string | null | undefined) {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+function formatCommentTime(value: string) {
+  const timestamp = parseDate(value);
+  if (!timestamp) return "";
+
+  const diff = Math.max(0, Date.now() - timestamp);
+  const minutes = Math.floor(diff / 60_000);
+
+  if (minutes < 1) return "Just now";
+  if (minutes < 60)
+    return `${minutes} ${minutes === 1 ? "minute" : "minutes"} ago`;
+
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} ${hours === 1 ? "hour" : "hours"} ago`;
+
+  const date = new Date(timestamp);
+  const now = new Date();
+  return date.toLocaleDateString([], {
+    day: "numeric",
+    month: "short",
+    ...(date.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}),
+  });
+}
+
 function formatPostTime(value: string) {
   const timestamp = parseDate(value);
 
@@ -279,6 +1400,17 @@ function formatPostTime(value: string) {
     day: "numeric",
     month: "short",
   });
+}
+
+function formatCompactCount(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1).replace(/\.0$/, "")}M`;
+  }
+  if (value >= 1_000) {
+    return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1).replace(/\.0$/, "")}K`;
+  }
+  return value.toLocaleString();
 }
 
 function formatProfileDate(value: string) {
@@ -468,6 +1600,50 @@ function getRoomImage(room: ProfileRecord) {
   ]);
 }
 
+function RoomThumbnail({
+  uri,
+  style,
+  color,
+  backgroundColor,
+  iconSize = 22,
+}: {
+  uri: string | null;
+  style: any;
+  color: string;
+  backgroundColor: string;
+  iconSize?: number;
+}) {
+  const [imageFailed, setImageFailed] = useState(false);
+  useEffect(() => setImageFailed(false), [uri]);
+
+  if (uri && !imageFailed) {
+    return (
+      <Image
+        source={{ uri }}
+        style={style}
+        resizeMode="cover"
+        fadeDuration={0}
+        onError={() => setImageFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <View
+      style={[
+        style,
+        {
+          backgroundColor,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+      ]}
+    >
+      <Ionicons name="people-outline" size={iconSize} color={color} />
+    </View>
+  );
+}
+
 function getInterestName(row: ProfileRecord) {
   return pickString(row, ["name", "title", "label", "display_name"]);
 }
@@ -495,15 +1671,1078 @@ function languageValues(value: string) {
     .filter(Boolean);
 }
 
+function TaggedPeopleLine({
+  taggedPeople,
+  colors,
+}: {
+  taggedPeople?: TaggedPostPerson[];
+  colors: ThemeColors;
+}) {
+  if (!taggedPeople?.length) return null;
+  const first = taggedPeople[0];
+  const others = taggedPeople.length - 1;
+  return (
+    <Text
+      style={{
+        color: colors.textSecondary,
+        fontSize: 11.5,
+        lineHeight: 15,
+        marginTop: 1,
+      }}
+    >
+      with{" "}
+      <Text style={{ color: colors.textPrimary, fontWeight: "700" }}>
+        {first.displayName}
+      </Text>
+      {others > 0 ? ` and ${others} ${others === 1 ? "other" : "others"}` : ""}
+    </Text>
+  );
+}
+
+function parseTaggedPeople(rows: any): TaggedPostPerson[] {
+  let value = rows;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      value = [];
+    }
+  }
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((person: any) => ({
+      userId: String(person.user_id ?? ""),
+      displayName: String(person.display_name ?? person.username ?? "1Go User"),
+      username: String(person.username ?? "").replace(/^@+/, "") || null,
+    }))
+    .filter((person: TaggedPostPerson) => Boolean(person.userId));
+}
+
+function CommentSheet({
+  visible,
+  subtitle,
+  comments,
+  loading,
+  submitting,
+  commentText,
+  replyTarget,
+  editingCommentId,
+  currentUserId,
+  colors,
+  commentKeyboardVisible,
+  bottomInset,
+  inputRef,
+  onClose,
+  onChangeText,
+  onSubmit,
+  onReply,
+  onCancelReply,
+  onLike,
+  onShowLikes,
+  onOptions,
+  onOpenProfile,
+  isBlocked,
+  onHashtagPress,
+  targetCommentId,
+  onTargetCommentHandled,
+}: {
+  visible: boolean;
+  subtitle: string | null;
+  comments: CommentItem[];
+  targetCommentId: string | null;
+  onTargetCommentHandled: () => void;
+  loading: boolean;
+  submitting: boolean;
+  commentText: string;
+  replyTarget: CommentItem | null;
+  editingCommentId: string | null;
+  currentUserId: string | null;
+  colors: ThemeColors;
+  commentKeyboardVisible: boolean;
+  bottomInset: number;
+  inputRef: React.RefObject<TextInput | null>;
+  onClose: () => void;
+  onChangeText: (value: string) => void;
+  onSubmit: (
+    attachments: CommentMediaDraft[],
+  ) => Promise<boolean | void> | boolean | void;
+  onReply: (comment: CommentItem) => void;
+  onCancelReply: () => void;
+  onLike: (comment: CommentItem, selectedType?: ReactionType) => void;
+  onShowLikes: (comment: CommentItem) => void;
+  onOptions: (comment: CommentItem) => void;
+  onOpenProfile: (userId: string) => void;
+  isBlocked: (userId: string) => boolean;
+  onHashtagPress: (tag: string) => void;
+}) {
+  const tree = useMemo(() => buildCommentTree(comments), [comments]);
+
+  const commentScrollRef = useRef<ScrollView | null>(null);
+  const targetScrollHandledRef = useRef(false);
+
+  useEffect(() => {
+    targetScrollHandledRef.current = false;
+  }, [visible, targetCommentId]);
+
+  const handleTargetCommentLayout = useCallback(
+    (commentId: string, y: number) => {
+      if (
+        !visible ||
+        !targetCommentId ||
+        commentId !== targetCommentId ||
+        targetScrollHandledRef.current
+      ) {
+        return;
+      }
+      targetScrollHandledRef.current = true;
+      onTargetCommentHandled();
+      requestAnimationFrame(() => {
+        commentScrollRef.current?.scrollTo({
+          y: Math.max(0, y - 18),
+          animated: true,
+        });
+      });
+    },
+    [onTargetCommentHandled, targetCommentId, visible],
+  );
+  const [attachmentDrafts, setAttachmentDrafts] = useState<CommentMediaDraft[]>(
+    [],
+  );
+  const [attachmentBusy, setAttachmentBusy] = useState(false);
+  const [previewImage, setPreviewImage] = useState<CommentMediaItem | null>(
+    null,
+  );
+  const [savingPreviewImage, setSavingPreviewImage] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const recordingStartedAtRef = useRef<number | null>(null);
+  const recorderActionInProgressRef = useRef(false);
+  const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+
+  // Keep the comment recorder lifecycle identical to the working For You
+  // implementation: maintain a stable timer and serialize native operations.
+  useEffect(() => {
+    if (!recording) {
+      setRecordingSeconds(0);
+      return;
+    }
+
+    const startedAt = recordingStartedAtRef.current || Date.now();
+    const timer = setInterval(() => {
+      setRecordingSeconds(
+        Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+      );
+    }, 500);
+
+    return () => clearInterval(timer);
+  }, [recording]);
+
+  useEffect(() => {
+    if (!visible) {
+      const liveStatus = recorder.getStatus();
+      const isRecordingAtClose =
+        liveStatus && typeof liveStatus.isRecording === "boolean"
+          ? liveStatus.isRecording
+          : recording;
+      if (isRecordingAtClose) {
+        recorderActionInProgressRef.current = true;
+        void recorder
+          .stop()
+          .catch((error) =>
+            console.warn("[1Go] Could not stop comment recording:", error),
+          )
+          .finally(() => {
+            recorderActionInProgressRef.current = false;
+            recordingStartedAtRef.current = null;
+            setRecording(false);
+            setRecordingSeconds(0);
+          });
+        void setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: false,
+        }).catch(() => undefined);
+      }
+      setAttachmentDrafts([]);
+      setAttachmentBusy(false);
+      setPreviewImage(null);
+    }
+  }, [visible, recorder, recording]);
+
+  const MAX_COMMENT_IMAGES = 4;
+  const MAX_COMMENT_ATTACHMENTS = 8;
+  const imageAttachmentCount = attachmentDrafts.filter(
+    (item) => item.mediaType === "image",
+  ).length;
+
+  const pickCommentImages = useCallback(async () => {
+    if (
+      attachmentBusy ||
+      imageAttachmentCount >= MAX_COMMENT_IMAGES ||
+      attachmentDrafts.length >= MAX_COMMENT_ATTACHMENTS
+    )
+      return;
+    setAttachmentBusy(true);
+    try {
+      const permission =
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert(
+          "Photo access needed",
+          "Allow 1Go to access your photos so you can attach pictures to comments.",
+        );
+        return;
+      }
+      const remainingImages = MAX_COMMENT_IMAGES - imageAttachmentCount;
+      const remainingSlots = MAX_COMMENT_ATTACHMENTS - attachmentDrafts.length;
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        allowsMultipleSelection: true,
+        selectionLimit: Math.max(1, Math.min(remainingImages, remainingSlots)),
+        quality: 1,
+      });
+      if (result.canceled) return;
+      const optimized = await Promise.all(
+        result.assets
+          .slice(0, Math.min(remainingImages, remainingSlots))
+          .map(optimizeCommentImage),
+      );
+      // Appending preserves the exact mixed-media order: images are inserted
+      // where the user selected them relative to previously added voice notes.
+      setAttachmentDrafts((current) =>
+        [...current, ...optimized].slice(0, MAX_COMMENT_ATTACHMENTS),
+      );
+    } catch (error) {
+      Alert.alert(
+        "Could not add pictures",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    } finally {
+      setAttachmentBusy(false);
+    }
+  }, [attachmentBusy, attachmentDrafts.length, imageAttachmentCount]);
+
+  const toggleCommentVoiceRecording = useCallback(async () => {
+    if (attachmentBusy || recorderActionInProgressRef.current) return;
+    recorderActionInProgressRef.current = true;
+
+    try {
+      const liveStatus = recorder.getStatus();
+      const isCurrentlyRecording =
+        liveStatus && typeof liveStatus.isRecording === "boolean"
+          ? liveStatus.isRecording
+          : recording;
+
+      if (isCurrentlyRecording) {
+        const durationMs = Math.max(
+          0,
+          recordingStartedAtRef.current
+            ? Date.now() - recordingStartedAtRef.current
+            : recordingSeconds * 1000,
+        );
+
+        await recorder.stop();
+        const uri = recorder.uri;
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: false,
+        });
+
+        recordingStartedAtRef.current = null;
+        setRecording(false);
+        setRecordingSeconds(0);
+
+        if (uri) {
+          setAttachmentDrafts((current) => {
+            if (current.length >= MAX_COMMENT_ATTACHMENTS) {
+              Alert.alert(
+                "Attachment limit reached",
+                "A comment can contain up to 8 pictures and voice notes in total.",
+              );
+              return current;
+            }
+            return [
+              ...current,
+              {
+                uri,
+                mimeType: "audio/mp4",
+                mediaType: "audio",
+                durationMs,
+              },
+            ];
+          });
+        } else {
+          Alert.alert(
+            "Recording unavailable",
+            "1Go could not find the recorded voice note. Please record it again.",
+          );
+        }
+        return;
+      }
+
+      if (attachmentDrafts.length >= MAX_COMMENT_ATTACHMENTS) {
+        Alert.alert(
+          "Attachment limit reached",
+          "A comment can contain up to 8 pictures and voice notes in total.",
+        );
+        return;
+      }
+
+      const permission = await AudioModule.requestRecordingPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert(
+          "Microphone access needed",
+          "Allow 1Go to use your microphone to record a voice note.",
+        );
+        return;
+      }
+
+      await setAudioModeAsync({
+        playsInSilentMode: true,
+        allowsRecording: true,
+      });
+
+      // Use the same native readiness guard as the working For You screen.
+      // In particular, never call prepareToRecordAsync on an already prepared
+      // Android AudioRecorder session.
+      const statusBeforePrepare = recorder.getStatus();
+      if (!statusBeforePrepare?.canRecord) {
+        try {
+          await recorder.prepareToRecordAsync();
+        } catch (prepareError) {
+          const statusAfterPrepareError = recorder.getStatus();
+          if (!statusAfterPrepareError?.canRecord) throw prepareError;
+        }
+      }
+
+      recorder.record();
+      recordingStartedAtRef.current = Date.now();
+      setRecordingSeconds(0);
+      setRecording(true);
+    } catch (error) {
+      console.error("[1Go] Comment voice recording failed:", error);
+      recordingStartedAtRef.current = null;
+      setRecording(false);
+      setRecordingSeconds(0);
+      Alert.alert(
+        "Could not record voice note",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+      await setAudioModeAsync({
+        playsInSilentMode: true,
+        allowsRecording: false,
+      }).catch(() => undefined);
+    } finally {
+      recorderActionInProgressRef.current = false;
+    }
+  }, [
+    attachmentBusy,
+    attachmentDrafts.length,
+    recorder,
+    recording,
+    recordingSeconds,
+  ]);
+
+  const handleSavePreviewImage = useCallback(async () => {
+    if (!previewImage || savingPreviewImage) return;
+    setSavingPreviewImage(true);
+    try {
+      // Load the legacy entry point only when the user taps Download. This avoids
+      // eagerly importing a native module that may be absent from an older runtime.
+      const MediaLibrary = await import("expo-media-library/legacy");
+      const permission = await MediaLibrary.requestPermissionsAsync(true, [
+        "photo",
+      ]);
+      if (!permission.granted) {
+        Alert.alert(
+          "Photo access needed",
+          "Allow 1Go to save this image to your phone's photo gallery.",
+        );
+        return;
+      }
+      const extension = mediaFileExtension(
+        previewImage.mimeType || "image/jpeg",
+        "image",
+      );
+      const safeId =
+        previewImage.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || "image";
+      const destination = new File(
+        Paths.cache,
+        `1go-comment-${safeId}-${Date.now()}.${extension}`,
+      );
+      const downloaded = await File.downloadFileAsync(
+        previewImage.url,
+        destination,
+      );
+      await MediaLibrary.createAssetAsync(downloaded.uri);
+      Alert.alert(
+        "Image saved",
+        "The image has been saved to your photo gallery.",
+      );
+    } catch (error) {
+      console.error("[1Go] Comment image download failed:", error);
+      const message =
+        error instanceof Error ? error.message : "Please try again.";
+      if (
+        /native module|ExpoMediaLibrary|ExponentMediaLibrary/i.test(message)
+      ) {
+        Alert.alert(
+          "App update required",
+          "The installed app runtime does not include the photo-library native module. The screen will remain usable, but saving to the gallery requires a compatible Expo Go version or a rebuilt development APK.",
+        );
+      } else {
+        Alert.alert("Could not download image", message);
+      }
+    } finally {
+      setSavingPreviewImage(false);
+    }
+  }, [previewImage, savingPreviewImage]);
+
+  const canSubmit =
+    (Boolean(commentText.trim()) || attachmentDrafts.length > 0) &&
+    !submitting &&
+    !attachmentBusy &&
+    !recording;
+
+  const handleSubmitWithAttachments = useCallback(async () => {
+    if (!canSubmit) return;
+    try {
+      const success = await onSubmit(attachmentDrafts);
+      if (success !== false) setAttachmentDrafts([]);
+    } catch (error) {
+      Alert.alert(
+        "Could not save comment",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    }
+  }, [canSubmit, onSubmit, attachmentDrafts]);
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      transparent
+      statusBarTranslucent={Platform.OS === "android"}
+      navigationBarTranslucent={Platform.OS === "android"}
+      onRequestClose={() => {
+        if (previewImage) setPreviewImage(null);
+        else onClose();
+      }}
+    >
+      <KeyboardAvoidingView
+        style={styles.commentModalRoot}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        keyboardVerticalOffset={0}
+      >
+        <Pressable style={styles.commentModalBackdrop} onPress={onClose} />
+        <View
+          style={[
+            styles.commentSheet,
+            {
+              backgroundColor: colors.surface,
+              minHeight: 0,
+              paddingBottom: commentKeyboardVisible
+                ? 4
+                : Math.max(bottomInset, 8),
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.commentSheetHandle,
+              { backgroundColor: colors.border },
+            ]}
+          />
+          <View
+            style={[
+              styles.commentSheetHeader,
+              { borderBottomColor: colors.divider },
+            ]}
+          >
+            <View style={styles.commentSheetTitleWrap}>
+              <Text
+                style={[
+                  styles.commentSheetTitle,
+                  { color: colors.textPrimary },
+                ]}
+              >
+                Comments
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.commentSheetSubtitle,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                {subtitle || "Continue the conversation"}
+              </Text>
+            </View>
+            <Pressable
+              onPress={onClose}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="Close comments"
+            >
+              <Ionicons name="close" size={24} color={colors.textSecondary} />
+            </Pressable>
+          </View>
+          <ScrollView
+            ref={commentScrollRef}
+            style={styles.commentList}
+            contentContainerStyle={styles.commentListContent}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode={
+              Platform.OS === "ios" ? "interactive" : "on-drag"
+            }
+          >
+            {loading ? (
+              <View style={styles.commentLoadingState}>
+                <ActivityIndicator color={colors.primary} />
+                <Text
+                  style={[
+                    styles.commentStateText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Loading comments…
+                </Text>
+              </View>
+            ) : tree.length ? (
+              tree.map((node) => (
+                <CommentNodeView
+                  key={node.id}
+                  node={node}
+                  depth={0}
+                  ancestorTop={0}
+                  targetCommentId={targetCommentId}
+                  onTargetCommentLayout={handleTargetCommentLayout}
+                  colors={colors}
+                  currentUserId={currentUserId}
+                  onReply={onReply}
+                  onLike={onLike}
+                  onShowLikes={onShowLikes}
+                  onPreviewImage={setPreviewImage}
+                  onOptions={onOptions}
+                  onOpenProfile={onOpenProfile}
+                  isBlocked={isBlocked}
+                  onHashtagPress={onHashtagPress}
+                />
+              ))
+            ) : (
+              <View style={styles.commentEmptyState}>
+                <View
+                  style={[
+                    styles.commentEmptyIcon,
+                    { backgroundColor: colors.background },
+                  ]}
+                >
+                  <Ionicons
+                    name="chatbubble-ellipses-outline"
+                    size={25}
+                    color={colors.textSecondary}
+                  />
+                </View>
+                <Text
+                  style={[
+                    styles.commentEmptyTitle,
+                    { color: colors.textPrimary },
+                  ]}
+                >
+                  No comments yet
+                </Text>
+                <Text
+                  style={[
+                    styles.commentStateText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Start the conversation.
+                </Text>
+              </View>
+            )}
+          </ScrollView>
+          {editingCommentId ? (
+            <View
+              style={[
+                styles.replyingBar,
+                {
+                  backgroundColor: colors.background,
+                  borderTopColor: colors.divider,
+                },
+              ]}
+            >
+              <View style={styles.replyingBarTextWrap}>
+                <Ionicons
+                  name="create-outline"
+                  size={15}
+                  color={colors.primary}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.replyingBarText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Editing your comment
+                </Text>
+              </View>
+              <Pressable onPress={onCancelReply} hitSlop={8}>
+                <Ionicons
+                  name="close-circle-outline"
+                  size={20}
+                  color={colors.textSecondary}
+                />
+              </Pressable>
+            </View>
+          ) : replyTarget ? (
+            <View
+              style={[
+                styles.replyingBar,
+                {
+                  backgroundColor: colors.background,
+                  borderTopColor: colors.divider,
+                },
+              ]}
+            >
+              <View style={styles.replyingBarTextWrap}>
+                <Ionicons
+                  name="return-down-forward-outline"
+                  size={15}
+                  color={colors.primary}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.replyingBarText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Replying to {replyTarget.authorName}
+                </Text>
+              </View>
+              <Pressable onPress={onCancelReply} hitSlop={8}>
+                <Ionicons
+                  name="close-circle-outline"
+                  size={20}
+                  color={colors.textSecondary}
+                />
+              </Pressable>
+            </View>
+          ) : null}
+          {attachmentDrafts.length > 0 || recording ? (
+            <View
+              style={{
+                paddingHorizontal: 14,
+                paddingTop: 8,
+                paddingBottom: 5,
+                backgroundColor: colors.surface,
+              }}
+            >
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ alignItems: "center", gap: 8 }}
+              >
+                {attachmentDrafts.map((attachment, index) => (
+                  <View
+                    key={`${attachment.uri}-${index}`}
+                    style={{
+                      position: "relative",
+                      width: attachment.mediaType === "audio" ? 190 : 58,
+                      height: 58,
+                      borderRadius: 10,
+                      overflow: "hidden",
+                      backgroundColor: colors.background,
+                      justifyContent: "center",
+                    }}
+                  >
+                    {attachment.mediaType === "audio" ? (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          paddingRight: 22,
+                          paddingLeft: 4,
+                        }}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <AudioClipPlayer
+                            uri={attachment.uri}
+                            colors={colors}
+                            compact
+                          />
+                        </View>
+                      </View>
+                    ) : (
+                      <Image
+                        source={{ uri: attachment.uri }}
+                        style={{ width: 58, height: 58 }}
+                        resizeMode="cover"
+                      />
+                    )}
+                    <Pressable
+                      onPress={() =>
+                        setAttachmentDrafts((current) =>
+                          current.filter((_, itemIndex) => itemIndex !== index),
+                        )
+                      }
+                      style={{
+                        position: "absolute",
+                        right: 3,
+                        top: 3,
+                        width: 20,
+                        height: 20,
+                        borderRadius: 10,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        backgroundColor: "rgba(0,0,0,0.68)",
+                      }}
+                      accessibilityLabel={`Remove attachment ${index + 1}`}
+                    >
+                      <Ionicons name="close" size={13} color="#FFFFFF" />
+                    </Pressable>
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: 4,
+                        bottom: 3,
+                        paddingHorizontal: 4,
+                        paddingVertical: 1,
+                        borderRadius: 6,
+                        backgroundColor: "rgba(0,0,0,0.62)",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: "#FFFFFF",
+                          fontSize: 9,
+                          fontWeight: "700",
+                        }}
+                      >
+                        {index + 1}
+                      </Text>
+                    </View>
+                  </View>
+                ))}
+                {recording ? (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderRadius: 20,
+                      backgroundColor: "#FDE8E7",
+                      gap: 7,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: 4,
+                        backgroundColor: "#E53935",
+                      }}
+                    />
+                    <Text
+                      style={{
+                        color: "#D32F2F",
+                        fontSize: 12,
+                        fontWeight: "700",
+                      }}
+                    >
+                      Recording {formatVoiceTime(recordingSeconds)}
+                    </Text>
+                  </View>
+                ) : null}
+              </ScrollView>
+            </View>
+          ) : null}
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: 14,
+              paddingTop: 8,
+              paddingBottom: 5,
+              gap: 9,
+              backgroundColor: colors.surface,
+            }}
+          >
+            <Pressable
+              onPress={() => void pickCommentImages()}
+              disabled={
+                attachmentBusy ||
+                imageAttachmentCount >= MAX_COMMENT_IMAGES ||
+                attachmentDrafts.length >= MAX_COMMENT_ATTACHMENTS ||
+                submitting
+              }
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 11,
+                paddingVertical: 8,
+                borderRadius: 18,
+                backgroundColor: colors.background,
+                opacity:
+                  attachmentBusy ||
+                  imageAttachmentCount >= MAX_COMMENT_IMAGES ||
+                  attachmentDrafts.length >= MAX_COMMENT_ATTACHMENTS
+                    ? 0.45
+                    : 1,
+              }}
+            >
+              {attachmentBusy ? (
+                <ActivityIndicator color={colors.primary} size="small" />
+              ) : (
+                <Ionicons
+                  name="image-outline"
+                  size={17}
+                  color={colors.primary}
+                />
+              )}
+              <Text
+                style={{
+                  color: colors.textPrimary,
+                  fontSize: 12,
+                  fontWeight: "700",
+                }}
+              >
+                Photo
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void toggleCommentVoiceRecording()}
+              disabled={submitting}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 11,
+                paddingVertical: 8,
+                borderRadius: 18,
+                backgroundColor: recording ? "#FDE8E7" : colors.background,
+              }}
+            >
+              <Ionicons
+                name={recording ? "stop-circle" : "mic-outline"}
+                size={17}
+                color={recording ? "#D32F2F" : colors.primary}
+              />
+              <Text
+                style={{
+                  color: recording ? "#D32F2F" : colors.textPrimary,
+                  fontSize: 12,
+                  fontWeight: "700",
+                }}
+              >
+                {recording ? "Stop" : "Voice note"}
+              </Text>
+            </Pressable>
+            <Text
+              style={{
+                marginLeft: "auto",
+                color: colors.textSecondary,
+                fontSize: 11,
+              }}
+            >
+              4 photos · 8 items max
+            </Text>
+          </View>
+          <View
+            style={[
+              styles.commentComposer,
+              {
+                backgroundColor: colors.surface,
+                borderTopColor: colors.divider,
+              },
+            ]}
+          >
+            <TextInput
+              ref={inputRef}
+              value={commentText}
+              onChangeText={onChangeText}
+              placeholder={
+                editingCommentId
+                  ? "Edit your comment…"
+                  : replyTarget
+                    ? "Write a reply…"
+                    : "Write a comment…"
+              }
+              placeholderTextColor={colors.textSecondary}
+              multiline
+              blurOnSubmit={false}
+              returnKeyType="default"
+              textAlignVertical="top"
+              maxLength={1000}
+              style={[
+                styles.commentInput,
+                {
+                  color: colors.textPrimary,
+                  backgroundColor: colors.background,
+                  borderColor: colors.border,
+                },
+              ]}
+            />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                editingCommentId
+                  ? "Save comment edit"
+                  : replyTarget
+                    ? "Send reply"
+                    : "Send comment"
+              }
+              disabled={!canSubmit}
+              onPress={() => void handleSubmitWithAttachments()}
+              style={[
+                styles.commentSend,
+                {
+                  backgroundColor: canSubmit
+                    ? colors.primary
+                    : colors.disabledBackground,
+                },
+              ]}
+            >
+              {submitting ? (
+                <ActivityIndicator color="#FFFFFF" size="small" />
+              ) : (
+                <Ionicons
+                  name={editingCommentId ? "checkmark" : "send"}
+                  size={17}
+                  color={canSubmit ? "#FFFFFF" : colors.textSecondary}
+                />
+              )}
+            </Pressable>
+          </View>
+        </View>
+        {previewImage ? (
+          <View
+            style={{
+              ...StyleSheet.absoluteFill,
+              zIndex: 1000,
+              elevation: 30,
+              backgroundColor: "rgba(0,0,0,0.97)",
+              alignItems: "center",
+              justifyContent: "center",
+              paddingHorizontal: 12,
+              paddingTop: Platform.OS === "ios" ? 48 : 30,
+              paddingBottom: 34,
+            }}
+          >
+            <Image
+              source={{ uri: previewImage.url }}
+              resizeMode="contain"
+              style={{ width: "100%", height: "78%" }}
+              accessibilityLabel="Full-size comment image preview"
+            />
+            <Pressable
+              onPress={() => setPreviewImage(null)}
+              hitSlop={12}
+              accessibilityRole="button"
+              accessibilityLabel="Close image preview"
+              style={{
+                position: "absolute",
+                top: Platform.OS === "ios" ? 48 : 30,
+                right: 20,
+                width: 42,
+                height: 42,
+                borderRadius: 22,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: "rgba(255,255,255,0.16)",
+              }}
+            >
+              <Ionicons name="close" size={25} color="#FFFFFF" />
+            </Pressable>
+            <View
+              style={{
+                position: "absolute",
+                left: 18,
+                right: 18,
+                bottom: 40,
+                flexDirection: "row",
+                justifyContent: "center",
+                gap: 12,
+              }}
+            >
+              <Pressable
+                onPress={() => void handleSavePreviewImage()}
+                disabled={savingPreviewImage}
+                accessibilityRole="button"
+                accessibilityLabel="Download image to photo gallery"
+                style={{
+                  minHeight: 44,
+                  paddingHorizontal: 20,
+                  borderRadius: 23,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 8,
+                  backgroundColor: "#FFFFFF",
+                  opacity: savingPreviewImage ? 0.7 : 1,
+                }}
+              >
+                {savingPreviewImage ? (
+                  <ActivityIndicator color="#111827" size="small" />
+                ) : (
+                  <Ionicons name="download-outline" size={18} color="#111827" />
+                )}
+                <Text
+                  style={{ color: "#111827", fontSize: 13, fontWeight: "800" }}
+                >
+                  {savingPreviewImage ? "Saving…" : "Download"}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setPreviewImage(null)}
+                accessibilityRole="button"
+                accessibilityLabel="Cancel image preview"
+                style={{
+                  minHeight: 44,
+                  paddingHorizontal: 20,
+                  borderRadius: 23,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: "rgba(255,255,255,0.16)",
+                  borderWidth: 1,
+                  borderColor: "rgba(255,255,255,0.4)",
+                }}
+              >
+                <Text
+                  style={{ color: "#FFFFFF", fontSize: 13, fontWeight: "800" }}
+                >
+                  Cancel
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
 export default function ProfileScreen() {
   const colorScheme = useColorScheme();
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { session } = useAuth();
-  const { tab: requestedTab, post: requestedPostId } = useLocalSearchParams<{
+  const {
+    tab: requestedTab,
+    post: requestedPostId,
+    commentId: requestedCommentId,
+  } = useLocalSearchParams<{
     tab?: string;
     post?: string;
+    commentId?: string | string[];
   }>();
+  const notificationCommentId = Array.isArray(requestedCommentId)
+    ? requestedCommentId[0]
+    : requestedCommentId;
 
   const colors: ThemeColors =
     colorScheme === "dark"
@@ -575,6 +2814,11 @@ export default function ProfileScreen() {
   const [commentModalPostId, setCommentModalPostId] = useState<string | null>(
     null,
   );
+  const [commentJumpTargetId, setCommentJumpTargetId] = useState<string | null>(
+    null,
+  );
+  const [routePostLayoutVersion, setRoutePostLayoutVersion] = useState(0);
+  const handledNotificationTargetRef = useRef<string | null>(null);
   const [commentText, setCommentText] = useState("");
   const [commentLoading, setCommentLoading] = useState(false);
   const [commentSubmitting, setCommentSubmitting] = useState(false);
@@ -582,9 +2826,27 @@ export default function ProfileScreen() {
   const [replyTarget, setReplyTarget] = useState<CommentItem | null>(null);
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
   const [commentKeyboardVisible, setCommentKeyboardVisible] = useState(false);
+  const [reactionTarget, setReactionTarget] = useState<{
+    kind: "post" | "comment";
+    id: string;
+  } | null>(null);
+
   const commentInputRef = useRef<TextInput | null>(null);
 
   const [actionSheet, setActionSheet] = useState<ProfileActionSheetState>(null);
+  const [mediaViewer, setMediaViewer] = useState<{
+    postId: string;
+    index: number;
+  } | null>(null);
+  const [likesModalPostId, setLikesModalPostId] = useState<string | null>(null);
+  const [profileLikePeople, setProfileLikePeople] = useState<PeopleListItem[]>(
+    [],
+  );
+  const [profileLikesLoading, setProfileLikesLoading] = useState(false);
+  const [profileLikesOffset, setProfileLikesOffset] = useState(0);
+  const [profileLikesHasMore, setProfileLikesHasMore] = useState(false);
+  const profileLikesLoadingRef = useRef(false);
+  const blockedUserIdsRef = useRef<Set<string>>(new Set());
 
   const [shareModalPostId, setShareModalPostId] = useState<string | null>(null);
   const [shareMode, setShareMode] = useState<ShareDestinationMode>("menu");
@@ -594,11 +2856,25 @@ export default function ProfileScreen() {
   const [directShareLoading, setDirectShareLoading] = useState(false);
   const [shareSubmitting, setShareSubmitting] = useState(false);
 
+  const currentUserId = session?.userId ?? null;
+  const openOwnProfile = useCallback(() => {
+    if (!currentUserId) return;
+    router.push("/(app)/(tabs)/profile" as any);
+  }, [currentUserId]);
   const scrollViewRef = useRef<ScrollView | null>(null);
+  const postLayoutsRef = useRef(
+    new Map<string, { y: number; height: number }>(),
+  );
+  const viewTimersRef = useRef(
+    new Map<string, ReturnType<typeof setTimeout>>(),
+  );
+  const viewedInSessionRef = useRef(new Set<string>());
+  const postListTopRef = useRef(0);
+  const scrollViewportHeightRef = useRef(0);
+  const scrollOffsetRef = useRef(0);
+  const screenFocusedRef = useRef(false);
 
   const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
-
-  const currentUserId = session?.userId ?? null;
 
   useEffect(() => {
     const showEvent =
@@ -675,6 +2951,7 @@ export default function ProfileScreen() {
           userInterestResult,
           organizationResult,
           hiddenPostsResult,
+          blockResult,
         ] = await Promise.all([
           supabase
             .from("profiles")
@@ -719,6 +2996,10 @@ export default function ProfileScreen() {
             .from("post_hides")
             .select("post_id")
             .eq("user_id", currentUserId),
+          supabase
+            .from("user_blocks")
+            .select("blocker_id, blocked_id")
+            .eq("blocker_id", currentUserId),
         ]);
 
         const { data: profile, error: profileError } = profileResult;
@@ -747,11 +3028,42 @@ export default function ProfileScreen() {
         if (roomMemberResult.error) throw roomMemberResult.error;
         if (organizationResult.error) throw organizationResult.error;
         if (hiddenPostsResult.error) throw hiddenPostsResult.error;
+        if (blockResult.error) throw blockResult.error;
+        const blockedIds = new Set<string>();
+        (blockResult.data ?? []).forEach((row: any) => {
+          const blockerId = String(row.blocker_id ?? "");
+          const blockedId = String(row.blocked_id ?? "");
+          if (blockerId === currentUserId && blockedId)
+            blockedIds.add(blockedId);
+          if (blockedId === currentUserId && blockerId)
+            blockedIds.add(blockerId);
+        });
+        blockedUserIdsRef.current = blockedIds;
 
         const hiddenPostIds = new Set(
           (hiddenPostsResult.data ?? []).map((row: any) => String(row.post_id)),
         );
-        const postRows = ((postResult.data ?? []) as ProfileRecord[]).filter(
+        const loadedPostRows = [
+          ...((postResult.data ?? []) as ProfileRecord[]),
+        ];
+        if (
+          requestedPostId &&
+          !loadedPostRows.some((post) => String(post.id) === requestedPostId)
+        ) {
+          const { data: notificationPost, error: notificationPostError } =
+            await supabase
+              .from("posts")
+              .select(
+                "id, body, room_id, topic_id, visibility, created_at, updated_at",
+              )
+              .eq("id", requestedPostId)
+              .eq("author_user_id", currentUserId)
+              .maybeSingle();
+          if (notificationPostError) throw notificationPostError;
+          if (notificationPost)
+            loadedPostRows.unshift(notificationPost as ProfileRecord);
+        }
+        const postRows = loadedPostRows.filter(
           (post) => !hiddenPostIds.has(String(post.id)),
         );
         const postIds = postRows.map((post) => String(post.id)).filter(Boolean);
@@ -771,23 +3083,36 @@ export default function ProfileScreen() {
         const [
           postMediaResult,
           reactionsResult,
+          myReactionsResult,
           commentsResult,
           sharesResult,
           roomsResult,
           interestsResult,
+          savedPostsResult,
+          viewCountsResult,
+          postTagSummariesResult,
         ] = await Promise.all([
           postIds.length
             ? supabase
                 .from("post_media")
-                .select("post_id, media_url, media_type, sort_order")
+                .select(
+                  "id, post_id, media_url, media_type, sort_order, duration_ms",
+                )
                 .in("post_id", postIds)
                 .order("sort_order", { ascending: true })
             : Promise.resolve({ data: [], error: null }),
 
           postIds.length
+            ? (supabase as any).rpc("get_post_reaction_summaries_v2", {
+                p_post_ids: postIds,
+              })
+            : Promise.resolve({ data: [], error: null }),
+
+          postIds.length
             ? supabase
                 .from("post_reactions")
-                .select("post_id, user_id, reaction_type")
+                .select("post_id, reaction_type")
+                .eq("user_id", currentUserId)
                 .in("post_id", postIds)
             : Promise.resolve({ data: [], error: null }),
 
@@ -815,11 +3140,72 @@ export default function ProfileScreen() {
           interestIds.length
             ? supabase.from("interests").select("*").in("id", interestIds)
             : Promise.resolve({ data: [], error: null }),
+          postIds.length
+            ? (supabase as any)
+                .from("saved_posts")
+                .select("post_id")
+                .eq("user_id", currentUserId)
+                .in("post_id", postIds)
+            : Promise.resolve({ data: [], error: null }),
+          postIds.length
+            ? (supabase as any).rpc("get_post_view_counts", {
+                p_post_ids: postIds,
+              })
+            : Promise.resolve({ data: [], error: null }),
+          postIds.length
+            ? (supabase as any).rpc("get_post_tag_summaries", {
+                p_post_ids: postIds,
+              })
+            : Promise.resolve({ data: [], error: null }),
         ]);
 
+        if (reactionsResult.error) throw reactionsResult.error;
+        if (myReactionsResult.error) throw myReactionsResult.error;
         const mediaRows = postMediaResult.data ?? [];
         const reactionRows = reactionsResult.data ?? [];
+        const myReactionRows = myReactionsResult.data ?? [];
         const commentRows = commentsResult.data ?? [];
+        const savedPostIds = new Set(
+          (savedPostsResult.data ?? []).map((row: any) => String(row.post_id)),
+        );
+        const viewCountMap = new Map<string, number>(
+          (viewCountsResult.data ?? []).map((row: any) => [
+            String(row.post_id),
+            Number(row.view_count ?? 0),
+          ]),
+        );
+        if (postTagSummariesResult.error)
+          console.warn(
+            "[1Go Profile] Post tags unavailable:",
+            postTagSummariesResult.error.message,
+          );
+        const taggedPeopleMap = new Map<string, TaggedPostPerson[]>();
+        (postTagSummariesResult.error
+          ? []
+          : (postTagSummariesResult.data ?? [])
+        ).forEach((row: any) => {
+          taggedPeopleMap.set(
+            String(row.post_id),
+            parseTaggedPeople(row.tagged_people),
+          );
+        });
+        const reactionCountsMap = new Map<string, ReactionCounts>();
+        const myReactionMap = new Map<string, ReactionType>();
+        (reactionRows as any[]).forEach((summary) => {
+          const postId = String(summary.post_id);
+          reactionCountsMap.set(
+            postId,
+            parseReactionCounts(summary.reaction_counts),
+          );
+          const myType = asReactionType(summary.my_reaction);
+          if (myType) myReactionMap.set(postId, myType);
+        });
+        (myReactionRows as any[]).forEach((reaction) => {
+          const postId = String(reaction.post_id);
+          if (myReactionMap.has(postId)) return;
+          const type = asReactionType(reaction.reaction_type);
+          if (type) myReactionMap.set(postId, type);
+        });
         const shareRows = sharesResult.data ?? [];
         const memberRoomIds = new Set(
           (roomMemberResult.data ?? [])
@@ -831,34 +3217,34 @@ export default function ProfileScreen() {
             .map((membership: any) => String(membership.room_id)),
         );
 
+        const mediaByPost = new Map<string, any[]>();
+        (mediaRows as any[]).forEach((media) => {
+          const postId = String(media.post_id);
+          const existing = mediaByPost.get(postId) ?? [];
+          existing.push(media);
+          mediaByPost.set(postId, existing);
+        });
+
         const posts: PostItem[] = await Promise.all(
           postRows.map(async (post) => {
-            const postMedia = (mediaRows as any[]).find(
-              (media) => media.post_id === post.id,
+            const postMediaItems = mediaByPost.get(String(post.id)) ?? [];
+            const mediaItems = await Promise.all(
+              postMediaItems.map(async (media, index) => ({
+                id: String(media.id ?? `${post.id}-media-${index}`),
+                url:
+                  (await resolvePrivateUrl(
+                    STORAGE_BUCKET,
+                    media.media_url ? String(media.media_url) : null,
+                  )) ?? "",
+                path: media.media_url ? String(media.media_url) : null,
+                mediaType: media.media_type ? String(media.media_type) : null,
+                sortOrder: Number(media.sort_order ?? index),
+                durationMs:
+                  media.duration_ms == null ? null : Number(media.duration_ms),
+              })),
             );
-
-            let mediaUrl: string | null = null;
-
-            if (postMedia?.media_url) {
-              const raw = String(postMedia.media_url);
-
-              if (/^https?:\/\//i.test(raw)) {
-                mediaUrl = raw;
-              } else {
-                const postMediaUrl = await resolvePrivateUrl(
-                  STORAGE_BUCKET,
-                  raw,
-                );
-                mediaUrl = postMediaUrl;
-              }
-            }
-
-            const likes = (reactionRows as any[]).filter(
-              (reaction) =>
-                reaction.post_id === post.id &&
-                String(reaction.reaction_type || "like") === "like",
-            );
-
+            const usableMedia = mediaItems.filter((item) => Boolean(item.url));
+            const primaryMedia = usableMedia[0] ?? null;
             const roomId = pickString(post, ["room_id"]) || null;
 
             return {
@@ -871,21 +3257,26 @@ export default function ProfileScreen() {
                 pickString(post, ["visibility"], "public") || "public",
               createdAt:
                 pickString(post, ["created_at"]) || new Date().toISOString(),
-              mediaUrl,
-              mediaPath: postMedia?.media_url
-                ? String(postMedia.media_url)
-                : null,
-              mediaType: postMedia?.media_type
-                ? String(postMedia.media_type)
-                : null,
-              likes: likes.length,
+              mediaUrl: primaryMedia?.url ?? null,
+              mediaPath: primaryMedia?.path ?? null,
+              mediaType: primaryMedia?.mediaType ?? null,
+              mediaItems: usableMedia,
+              taggedPeople: taggedPeopleMap.get(String(post.id)) ?? [],
+              likes: totalReactionCount(
+                reactionCountsMap.get(String(post.id)) ?? emptyReactionCounts(),
+              ),
+              reactionCounts:
+                reactionCountsMap.get(String(post.id)) ?? emptyReactionCounts(),
+              myReaction: myReactionMap.get(String(post.id)) ?? null,
               comments: (commentRows as any[]).filter(
                 (comment) => comment.post_id === post.id,
               ).length,
               shares: (shareRows as any[]).filter(
                 (share) => share.post_id === post.id,
               ).length,
-              likedByMe: likes.some((like) => like.user_id === currentUserId),
+              viewCount: viewCountMap.get(String(post.id)) ?? 0,
+              savedByMe: savedPostIds.has(String(post.id)),
+              likedByMe: myReactionMap.has(String(post.id)),
             };
           }),
         );
@@ -996,7 +3387,7 @@ export default function ProfileScreen() {
         setRefreshing(false);
       }
     },
-    [currentUserId],
+    [currentUserId, requestedPostId],
   );
 
   useEffect(() => {
@@ -1092,7 +3483,9 @@ export default function ProfileScreen() {
         const ids = (followRows ?? [])
           .map((row: any) => row[personColumn])
           .filter(
-            (value: unknown): value is string => typeof value === "string",
+            (value: unknown): value is string =>
+              typeof value === "string" &&
+              !blockedUserIdsRef.current.has(value),
           );
 
         if (!ids.length) {
@@ -1401,62 +3794,300 @@ export default function ProfileScreen() {
     [currentUserId],
   );
 
-  const togglePostLike = useCallback(
-    async (post: PostItem) => {
-      if (!currentUserId) return;
+  const checkVisiblePosts = useCallback(() => {
+    if (activeTab !== "Posts" || !screenFocusedRef.current) {
+      viewTimersRef.current.forEach((timer) => clearTimeout(timer));
+      viewTimersRef.current.clear();
+      return;
+    }
 
+    const viewportHeight = scrollViewportHeightRef.current;
+    const scrollOffset = scrollOffsetRef.current;
+    if (!viewportHeight) return;
+
+    postLayoutsRef.current.forEach((layout, postId) => {
+      const top = postListTopRef.current + layout.y;
+      const intersectionTop = Math.max(top, scrollOffset);
+      const intersectionBottom = Math.min(
+        top + layout.height,
+        scrollOffset + viewportHeight,
+      );
+      const visibleHeight = Math.max(0, intersectionBottom - intersectionTop);
+      const denominator = Math.min(layout.height, viewportHeight);
+      const visibleRatio = denominator > 0 ? visibleHeight / denominator : 0;
+      const qualifies = visibleRatio >= 0.5;
+
+      if (!qualifies || viewedInSessionRef.current.has(postId)) {
+        const pending = viewTimersRef.current.get(postId);
+        if (pending) clearTimeout(pending);
+        viewTimersRef.current.delete(postId);
+        return;
+      }
+      if (viewTimersRef.current.has(postId)) return;
+
+      const timer = setTimeout(async () => {
+        viewTimersRef.current.delete(postId);
+        if (
+          viewedInSessionRef.current.has(postId) ||
+          !screenFocusedRef.current ||
+          activeTab !== "Posts"
+        )
+          return;
+
+        viewedInSessionRef.current.add(postId);
+        const { data: recordedCount, error } = await (supabase as any).rpc(
+          "record_post_view",
+          { p_post_id: postId },
+        );
+        if (error) {
+          viewedInSessionRef.current.delete(postId);
+          console.warn(
+            "[1Go Profile] Post view could not be recorded:",
+            error.message,
+          );
+          return;
+        }
+        updatePost(postId, (current) => ({
+          ...current,
+          viewCount: Number(recordedCount ?? 0),
+        }));
+      }, 250);
+      viewTimersRef.current.set(postId, timer);
+    });
+  }, [activeTab, updatePost]);
+
+  const recordPostLayout = useCallback(
+    (postId: string, y: number, height: number) => {
+      postLayoutsRef.current.set(postId, { y, height });
+      if (requestedPostId && postId === requestedPostId) {
+        setRoutePostLayoutVersion((current) => current + 1);
+      }
+      checkVisiblePosts();
+    },
+    [checkVisiblePosts, requestedPostId],
+  );
+
+  useEffect(() => {
+    if (activeTab === "Posts") {
+      const frame = requestAnimationFrame(() => checkVisiblePosts());
+      return () => cancelAnimationFrame(frame);
+    }
+    viewTimersRef.current.forEach((timer) => clearTimeout(timer));
+    viewTimersRef.current.clear();
+    return undefined;
+  }, [activeTab, checkVisiblePosts]);
+
+  useFocusEffect(
+    useCallback(() => {
+      screenFocusedRef.current = true;
+      const frame = requestAnimationFrame(() => checkVisiblePosts());
+      return () => {
+        screenFocusedRef.current = false;
+        cancelAnimationFrame(frame);
+        viewTimersRef.current.forEach((timer) => clearTimeout(timer));
+        viewTimersRef.current.clear();
+      };
+    }, [checkVisiblePosts]),
+  );
+
+  useEffect(
+    () => () => {
+      viewTimersRef.current.forEach((timer) => clearTimeout(timer));
+      viewTimersRef.current.clear();
+    },
+    [],
+  );
+
+  const togglePostLike = useCallback(
+    async (post: PostItem, selectedType: ReactionType = "like") => {
+      if (!currentUserId) return;
+      const previousType = post.myReaction ?? (post.likedByMe ? "like" : null);
+      const nextType =
+        selectedType === "like" && previousType === "like"
+          ? null
+          : selectedType;
       try {
-        if (post.likedByMe) {
+        if (nextType) {
+          const { error } = await supabase.from("post_reactions").upsert(
+            {
+              post_id: post.id,
+              user_id: currentUserId,
+              reaction_type: nextType,
+            },
+            { onConflict: "post_id,user_id" },
+          );
+          if (error) throw error;
+        } else {
           const { error } = await supabase
             .from("post_reactions")
             .delete()
             .eq("post_id", post.id)
-            .eq("user_id", currentUserId)
-            .eq("reaction_type", "like");
-
+            .eq("user_id", currentUserId);
           if (error) throw error;
-
-          updatePost(post.id, (current) => ({
-            ...current,
-            likedByMe: false,
-            likes: Math.max(0, current.likes - 1),
-          }));
-        } else {
-          const { data: existing, error: existingError } = await supabase
-            .from("post_reactions")
-            .select("post_id, user_id, reaction_type")
-            .eq("post_id", post.id)
-            .eq("user_id", currentUserId)
-            .eq("reaction_type", "like")
-            .limit(1);
-
-          if (existingError) throw existingError;
-
-          if (!existing?.length) {
-            const { error } = await supabase.from("post_reactions").insert({
-              post_id: post.id,
-              user_id: currentUserId,
-              reaction_type: "like",
-            });
-
-            if (error) throw error;
-
-            updatePost(post.id, (current) => ({
-              ...current,
-              likedByMe: true,
-              likes: current.likes + 1,
-            }));
-          }
         }
+        updatePost(post.id, (current) => {
+          const counts = {
+            ...(current.reactionCounts ?? emptyReactionCounts()),
+          };
+          if (previousType)
+            counts[previousType] = Math.max(0, counts[previousType] - 1);
+          if (nextType) counts[nextType] = (counts[nextType] ?? 0) + 1;
+          return {
+            ...current,
+            reactionCounts: counts,
+            likes: totalReactionCount(counts),
+            likedByMe: nextType !== null,
+            myReaction: nextType,
+          };
+        });
       } catch (error) {
-        console.error("[1Go Profile] Like toggle failed:", error);
+        console.error("[1Go Profile] Reaction update failed:", error);
         Alert.alert(
-          "Could not update like",
+          "Could not update reaction",
           error instanceof Error ? error.message : "Please try again.",
         );
       }
     },
     [currentUserId, updatePost],
+  );
+
+  const toggleSavedPost = useCallback(
+    async (post: PostItem) => {
+      if (!currentUserId) return;
+      try {
+        if (post.savedByMe) {
+          const { error } = await (supabase as any)
+            .from("saved_posts")
+            .delete()
+            .eq("user_id", currentUserId)
+            .eq("post_id", post.id);
+          if (error) throw error;
+          updatePost(post.id, (current) => ({ ...current, savedByMe: false }));
+          return;
+        }
+        const { error } = await (supabase as any)
+          .from("saved_posts")
+          .upsert(
+            { user_id: currentUserId, post_id: post.id },
+            { onConflict: "user_id,post_id", ignoreDuplicates: true },
+          );
+        if (error) throw error;
+        updatePost(post.id, (current) => ({ ...current, savedByMe: true }));
+      } catch (error) {
+        Alert.alert(
+          "Could not save post",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    },
+    [currentUserId, updatePost],
+  );
+
+  const loadProfileLikesPage = useCallback(
+    async (postId: string, offset: number, reset = false) => {
+      if (!currentUserId || profileLikesLoadingRef.current) return;
+      profileLikesLoadingRef.current = true;
+      setProfileLikesLoading(true);
+      try {
+        const { data: rows, error } = await (supabase as any).rpc(
+          "get_post_likers",
+          { p_post_id: postId, p_offset: offset, p_limit: 25 },
+        );
+        if (error) throw error;
+        const visibleRows = (rows ?? []).filter(
+          (row: any) => !blockedUserIdsRef.current.has(String(row.user_id)),
+        );
+        const prepared = await Promise.all(
+          visibleRows.map(async (row: any) => ({
+            id: String(row.user_id),
+            name: pickString(row, ["display_name", "username"], "1Go User"),
+            username: pickString(row, ["username"]).replace(/^@+/, "") || null,
+            avatarUrl: await resolvePrivateUrl(
+              STORAGE_BUCKET,
+              pickString(row, ["profile_photo_url"]) || null,
+            ),
+          })),
+        );
+        setProfileLikePeople((current) => {
+          const base = reset ? [] : current;
+          const existing = new Set(base.map((person) => person.id));
+          return [
+            ...base,
+            ...prepared.filter((person) => !existing.has(person.id)),
+          ];
+        });
+        setProfileLikesOffset(offset + (rows?.length ?? 0));
+        setProfileLikesHasMore((rows?.length ?? 0) === 25);
+      } catch (error) {
+        Alert.alert(
+          "Could not load likes",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        profileLikesLoadingRef.current = false;
+        setProfileLikesLoading(false);
+      }
+    },
+    [currentUserId],
+  );
+
+  const openProfileLikes = useCallback((post: PostItem) => {
+    setReactionTarget({ kind: "post", id: post.id });
+  }, []);
+
+  const openCommentAuthorProfile = useCallback(
+    (userId: string) => {
+      if (
+        !userId ||
+        userId === currentUserId ||
+        blockedUserIdsRef.current.has(userId)
+      )
+        return;
+      router.push({
+        pathname: "/(app)/profile/[id]",
+        params: { id: userId },
+      } as any);
+    },
+    [currentUserId],
+  );
+
+  const isCommentLikerBlocked = useCallback(
+    (userId: string) => blockedUserIdsRef.current.has(userId),
+    [],
+  );
+
+  const openProfileHashtag = useCallback((tag: string) => {
+    const normalized = tag.trim().replace(/^#/, "");
+    if (!normalized) return;
+    router.push({
+      pathname: "/(app)/discover",
+      params: { hashtag: normalized },
+    } as any);
+  }, []);
+
+  const shareProfileMedia = useCallback(
+    async (uri: string, mediaType: string | null, path: string | null) => {
+      try {
+        const sourceUri = path
+          ? (await resolvePrivateUrl(STORAGE_BUCKET, path)) || uri
+          : uri;
+        const isVideo = Boolean(mediaType?.toLowerCase().includes("video"));
+        const label = isVideo ? "Video" : "Picture";
+        await Share.share({
+          message: `${label} shared from 1Go
+
+${sourceUri}`,
+          url: sourceUri,
+          title: `Share ${label.toLowerCase()}`,
+        });
+      } catch (error) {
+        Alert.alert(
+          "Could not share media",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    },
+    [],
   );
 
   const hidePost = useCallback(
@@ -1541,33 +4172,58 @@ export default function ProfileScreen() {
               .filter(Boolean),
           ),
         ];
-        const { data: reactionRows, error: reactionError } = commentIds.length
-          ? await supabase
-              .from("comment_reactions")
-              .select("comment_id, user_id, reaction_type")
-              .in("comment_id", commentIds)
-          : { data: [], error: null };
-        if (reactionError) {
+        const { data: reactionSummaries, error: reactionSummaryError } =
+          commentIds.length
+            ? await (supabase as any).rpc("get_comment_reaction_summaries_v2", {
+                p_comment_ids: commentIds,
+              })
+            : { data: [], error: null };
+        if (reactionSummaryError) {
           console.warn(
-            "[1Go Profile] Comment reactions unavailable; comments will still load:",
-            reactionError.message,
+            "[1Go Profile] Comment reaction summaries unavailable; comments will still load:",
+            reactionSummaryError.message,
           );
         }
+        const commentReactionCountsMap = new Map<string, ReactionCounts>();
+        const commentMyReactionMap = new Map<string, ReactionType>();
+        (reactionSummaryError ? [] : (reactionSummaries ?? [])).forEach(
+          (summary: any) => {
+            const id = String(summary.comment_id);
+            const counts = parseReactionCounts(summary.reaction_counts);
+            if (!summary.reaction_counts && Number(summary.likes ?? 0) > 0)
+              counts.like = Number(summary.likes);
+            commentReactionCountsMap.set(id, counts);
+            const myReaction =
+              asReactionType(summary.my_reaction) ??
+              (summary.liked_by_me ? "like" : null);
+            if (myReaction) commentMyReactionMap.set(id, myReaction);
+          },
+        );
 
-        const safeReactionRows = reactionError ? [] : (reactionRows ?? []);
-        const commentLikeCounts = new Map<string, number>();
-        const commentLikedByMe = new Set<string>();
-        (safeReactionRows as any[]).forEach((reaction) => {
-          if (String(reaction.reaction_type || "like") !== "like") return;
-          const commentId = String(reaction.comment_id);
-          commentLikeCounts.set(
-            commentId,
-            (commentLikeCounts.get(commentId) ?? 0) + 1,
+        const { data: commentMediaRows, error: commentMediaError } =
+          commentIds.length
+            ? await (supabase as any)
+                .from("comment_media")
+                .select(
+                  "id, comment_id, media_url, media_type, mime_type, duration_ms, sort_order",
+                )
+                .in("comment_id", commentIds)
+                .order("sort_order", { ascending: true })
+            : { data: [], error: null };
+        if (commentMediaError)
+          console.warn(
+            "[1Go] Comment attachments unavailable:",
+            commentMediaError.message,
           );
-          if (String(reaction.user_id) === currentUserId)
-            commentLikedByMe.add(commentId);
-        });
-
+        const commentMediaMap = new Map<string, any[]>();
+        (commentMediaError ? [] : (commentMediaRows ?? [])).forEach(
+          (media: any) => {
+            const id = String(media.comment_id);
+            const current = commentMediaMap.get(id) ?? [];
+            current.push(media);
+            commentMediaMap.set(id, current);
+          },
+        );
         const authorIds = [
           ...new Set(
             (commentRows ?? [])
@@ -1615,13 +4271,52 @@ export default function ProfileScreen() {
               parentCommentId: row.parent_comment_id
                 ? String(row.parent_comment_id)
                 : null,
-              likes: commentLikeCounts.get(String(row.id)) ?? 0,
-              likedByMe: commentLikedByMe.has(String(row.id)),
+              reactionCounts:
+                commentReactionCountsMap.get(String(row.id)) ??
+                emptyReactionCounts(),
+              myReaction: commentMyReactionMap.get(String(row.id)) ?? null,
+              likes: totalReactionCount(
+                commentReactionCountsMap.get(String(row.id)) ??
+                  emptyReactionCounts(),
+              ),
+              likedByMe: commentMyReactionMap.has(String(row.id)),
+              mediaItems: (
+                await Promise.all(
+                  (commentMediaMap.get(String(row.id)) ?? []).map(
+                    async (media: any, index: number) => ({
+                      id: String(
+                        media.id ?? `${row.id}-comment-media-${index}`,
+                      ),
+                      url:
+                        (await resolvePrivateUrl(
+                          STORAGE_BUCKET,
+                          String(media.media_url ?? "") || null,
+                        )) ?? "",
+                      path: String(media.media_url ?? "") || null,
+                      mediaType: String(media.media_type ?? "image") as
+                        "image" | "audio",
+                      mimeType: String(media.mime_type ?? "") || null,
+                      durationMs:
+                        media.duration_ms == null
+                          ? null
+                          : Number(media.duration_ms),
+                      sortOrder: Number(media.sort_order ?? index),
+                    }),
+                  ),
+                )
+              ).filter((media: CommentMediaItem) => Boolean(media.url)),
             } satisfies CommentItem;
           }),
         );
 
-        setPostComments(prepared);
+        const visibleComments = prepared.filter(
+          (comment) => !blockedUserIdsRef.current.has(comment.authorId),
+        );
+        setPostComments(visibleComments);
+        updatePost(postId, (current) => ({
+          ...current,
+          comments: prepared.length,
+        }));
       } catch (error) {
         console.error("[1Go Profile] Comments load failed:", error);
         Alert.alert(
@@ -1632,12 +4327,13 @@ export default function ProfileScreen() {
         setCommentLoading(false);
       }
     },
-    [currentUserId],
+    [currentUserId, updatePost],
   );
 
   const openComments = useCallback(
-    (postId: string) => {
+    (postId: string, targetCommentId?: string | null) => {
       setCommentModalPostId(postId);
+      setCommentJumpTargetId(targetCommentId ?? null);
       setCommentText("");
       setReplyTarget(null);
       setEditingCommentId(null);
@@ -1648,112 +4344,183 @@ export default function ProfileScreen() {
     [loadPostComments],
   );
 
+  useEffect(() => {
+    if (!requestedPostId) {
+      handledNotificationTargetRef.current = null;
+      return;
+    }
+    if (!data?.posts.some((post) => post.id === requestedPostId)) return;
+
+    const targetKey = `${requestedPostId}:${notificationCommentId ?? ""}`;
+    if (handledNotificationTargetRef.current === targetKey) return;
+    const layout = postLayoutsRef.current.get(requestedPostId);
+    if (!layout) return;
+
+    handledNotificationTargetRef.current = targetKey;
+    requestAnimationFrame(() => {
+      scrollViewRef.current?.scrollTo({
+        y: Math.max(0, postListTopRef.current + layout.y - 8),
+        animated: true,
+      });
+      if (notificationCommentId) {
+        setTimeout(() => {
+          if (data.posts.some((post) => post.id === requestedPostId)) {
+            openComments(requestedPostId, notificationCommentId);
+          }
+        }, 420);
+      }
+    });
+  }, [
+    data,
+    notificationCommentId,
+    openComments,
+    requestedPostId,
+    routePostLayoutVersion,
+  ]);
+
   const closeComments = useCallback(() => {
     Keyboard.dismiss();
     setCommentModalPostId(null);
+    setCommentJumpTargetId(null);
     setCommentText("");
     setReplyTarget(null);
     setEditingCommentId(null);
     setCommentKeyboardVisible(false);
   }, []);
 
-  const submitComment = useCallback(async () => {
-    if (!currentUserId || !commentModalPostId) return;
+  const submitComment = useCallback(
+    async (mediaDrafts: CommentMediaDraft[] = []): Promise<boolean> => {
+      if (!currentUserId || !commentModalPostId || commentSubmitting)
+        return false;
 
-    const body = commentText.trim();
-    if (!body || commentSubmitting) return;
+      const body = commentText.trim();
+      if (!body && !mediaDrafts.length) return false;
+      setCommentSubmitting(true);
 
-    setCommentSubmitting(true);
+      try {
+        if (editingCommentId) {
+          const { error } = await supabase
+            .from("comments")
+            .update({ body })
+            .eq("id", editingCommentId)
+            .eq("author_id", currentUserId);
+          if (error) throw error;
+          if (mediaDrafts.length)
+            await uploadCommentMediaAttachments(
+              STORAGE_BUCKET,
+              editingCommentId,
+              currentUserId,
+              mediaDrafts,
+            );
+          setEditingCommentId(null);
+          setCommentText("");
+          await loadPostComments(commentModalPostId);
+          return true;
+        }
 
-    try {
-      if (editingCommentId) {
-        const { error } = await supabase
+        const insertPayload: Record<string, string> = {
+          post_id: commentModalPostId,
+          author_id: currentUserId,
+          body,
+        };
+        if (replyTarget?.id) insertPayload.parent_comment_id = replyTarget.id;
+        const { data: insertedComment, error } = await supabase
           .from("comments")
-          .update({ body })
-          .eq("id", editingCommentId)
-          .eq("author_id", currentUserId);
-
+          .insert(insertPayload)
+          .select("id")
+          .single();
         if (error) throw error;
-        setEditingCommentId(null);
+        const newCommentId = String((insertedComment as any)?.id ?? "");
+        if (mediaDrafts.length) {
+          if (!newCommentId)
+            throw new Error(
+              "The new comment ID was not returned, so its attachments could not be saved.",
+            );
+          await uploadCommentMediaAttachments(
+            STORAGE_BUCKET,
+            newCommentId,
+            currentUserId,
+            mediaDrafts,
+          );
+        }
         setCommentText("");
+        setReplyTarget(null);
         await loadPostComments(commentModalPostId);
-        return;
+        return true;
+      } catch (error) {
+        console.error("[1Go Profile] Comment save failed:", error);
+        Alert.alert(
+          "Could not save comment",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+        return false;
+      } finally {
+        setCommentSubmitting(false);
       }
-
-      const insertPayload: Record<string, string> = {
-        post_id: commentModalPostId,
-        author_id: currentUserId,
-        body,
-      };
-
-      if (replyTarget?.id) insertPayload.parent_comment_id = replyTarget.id;
-
-      const { error } = await supabase.from("comments").insert(insertPayload);
-      if (error) throw error;
-
-      setCommentText("");
-      setReplyTarget(null);
-      await loadPostComments(commentModalPostId);
-    } catch (error) {
-      console.error("[1Go Profile] Comment save failed:", error);
-      Alert.alert(
-        "Could not save comment",
-        error instanceof Error ? error.message : "Please try again.",
-      );
-    } finally {
-      setCommentSubmitting(false);
-    }
-  }, [
-    commentModalPostId,
-    commentSubmitting,
-    commentText,
-    currentUserId,
-    editingCommentId,
-    loadPostComments,
-    replyTarget,
-  ]);
+    },
+    [
+      commentModalPostId,
+      commentSubmitting,
+      commentText,
+      currentUserId,
+      editingCommentId,
+      loadPostComments,
+      replyTarget,
+    ],
+  );
 
   const toggleCommentLike = useCallback(
-    async (comment: CommentItem) => {
+    async (comment: CommentItem, selectedType: ReactionType = "like") => {
       if (!currentUserId) return;
+      const previousType =
+        comment.myReaction ?? (comment.likedByMe ? "like" : null);
+      const nextType =
+        selectedType === "like" && previousType === "like"
+          ? null
+          : selectedType;
       try {
-        if (comment.likedByMe) {
+        if (nextType) {
+          const { error } = await (supabase as any)
+            .from("comment_reactions")
+            .upsert(
+              {
+                comment_id: comment.id,
+                user_id: currentUserId,
+                reaction_type: nextType,
+              },
+              { onConflict: "comment_id,user_id" },
+            );
+          if (error) throw error;
+        } else {
           const { error } = await supabase
             .from("comment_reactions")
             .delete()
             .eq("comment_id", comment.id)
             .eq("user_id", currentUserId);
           if (error) throw error;
-          setPostComments((items) =>
-            items.map((item) =>
-              item.id === comment.id
-                ? {
-                    ...item,
-                    likedByMe: false,
-                    likes: Math.max(0, item.likes - 1),
-                  }
-                : item,
-            ),
-          );
-        } else {
-          const { error } = await supabase.from("comment_reactions").insert({
-            comment_id: comment.id,
-            user_id: currentUserId,
-            reaction_type: "like",
-          });
-          if (error) throw error;
-          setPostComments((items) =>
-            items.map((item) =>
-              item.id === comment.id
-                ? { ...item, likedByMe: true, likes: item.likes + 1 }
-                : item,
-            ),
-          );
         }
+        setPostComments((items) =>
+          items.map((item) => {
+            if (item.id !== comment.id) return item;
+            const counts = {
+              ...(item.reactionCounts ?? emptyReactionCounts()),
+            };
+            if (previousType)
+              counts[previousType] = Math.max(0, counts[previousType] - 1);
+            if (nextType) counts[nextType] = (counts[nextType] ?? 0) + 1;
+            return {
+              ...item,
+              reactionCounts: counts,
+              likes: totalReactionCount(counts),
+              likedByMe: nextType !== null,
+              myReaction: nextType,
+            };
+          }),
+        );
       } catch (error) {
-        console.error("[1Go Profile] Comment like failed:", error);
+        console.error("[1Go Profile] Comment reaction update failed:", error);
         Alert.alert(
-          "Could not update comment like",
+          "Could not update comment reaction",
           error instanceof Error ? error.message : "Please try again.",
         );
       }
@@ -1868,11 +4635,6 @@ export default function ProfileScreen() {
       });
     },
     [currentUserId],
-  );
-
-  const commentTree = useMemo(
-    () => buildCommentTree(postComments),
-    [postComments],
   );
 
   const closeShareModal = useCallback(() => {
@@ -2474,6 +5236,15 @@ export default function ProfileScreen() {
       <ScrollView
         ref={scrollViewRef}
         style={styles.flex}
+        onLayout={(event) => {
+          scrollViewportHeightRef.current = event.nativeEvent.layout.height;
+          checkVisiblePosts();
+        }}
+        onScroll={(event) => {
+          scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+          checkVisiblePosts();
+        }}
+        scrollEventThrottle={120}
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
@@ -2592,7 +5363,22 @@ export default function ProfileScreen() {
             {data.avatarUrl ? (
               <Image source={{ uri: data.avatarUrl }} style={styles.avatar} />
             ) : (
-              <Image source={FALLBACK_AVATAR} style={styles.avatar} />
+              <View
+                style={[
+                  styles.avatar,
+                  {
+                    backgroundColor: colors.disabledBackground,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  },
+                ]}
+              >
+                <Ionicons
+                  name="person-outline"
+                  size={42}
+                  color={colors.textSecondary}
+                />
+              </View>
             )}
 
             <View
@@ -2637,9 +5423,12 @@ export default function ProfileScreen() {
             </Text>
 
             {bio ? (
-              <Text style={[styles.bio, { color: colors.textPrimary }]}>
-                {bio}
-              </Text>
+              <ProfileRichText
+                value={bio}
+                colors={colors}
+                onHashtagPress={openProfileHashtag}
+                style={[styles.bio, { color: colors.textPrimary }]}
+              />
             ) : null}
 
             {quote ? (
@@ -2722,18 +5511,32 @@ export default function ProfileScreen() {
 
         {activeTab === "Posts" ? (
           data.posts.length ? (
-            <View>
+            <View
+              onLayout={(event) => {
+                postListTopRef.current = event.nativeEvent.layout.y;
+                checkVisiblePosts();
+              }}
+            >
               {data.posts.map((post) => (
                 <PostCard
                   key={post.id}
                   post={post}
                   profile={data.profile}
                   avatarUrl={data.avatarUrl}
+                  onOpenProfile={openOwnProfile}
                   colors={colors}
-                  onLike={() => void togglePostLike(post)}
+                  onLike={(type) => void togglePostLike(post, type ?? "like")}
+                  onShowLikes={() => openProfileLikes(post)}
                   onComment={() => openComments(post.id)}
                   onShare={() => void sharePost(post)}
                   onOptions={() => postOptions(post)}
+                  onOpenMedia={(index) =>
+                    setMediaViewer({ postId: post.id, index })
+                  }
+                  onPostLayout={(y, height) =>
+                    recordPostLayout(post.id, y, height)
+                  }
+                  onHashtagPress={openProfileHashtag}
                 />
               ))}
             </View>
@@ -2774,13 +5577,12 @@ export default function ProfileScreen() {
                       { backgroundColor: colors.disabledBackground },
                     ]}
                   >
-                    <Image
-                      source={
-                        room.imageUrl ? { uri: room.imageUrl } : FALLBACK_AVATAR
-                      }
+                    <RoomThumbnail
+                      uri={room.imageUrl}
                       style={styles.roomImage}
-                      resizeMode="cover"
-                      fadeDuration={0}
+                      color={colors.textSecondary}
+                      backgroundColor={colors.disabledBackground}
+                      iconSize={23}
                     />
                   </View>
 
@@ -2985,7 +5787,7 @@ export default function ProfileScreen() {
                           ? organization.websiteUrl!
                           : `https://${organization.websiteUrl}`;
 
-                        void Linking.openURL(url);
+                        void openExternalUrl(url, "[1Go Profile]");
                       }}
                       style={[
                         styles.organizationWebsite,
@@ -3062,14 +5864,26 @@ export default function ProfileScreen() {
                 </View>
               </View>
 
-              <Text
-                style={[
-                  styles.aboutCardDescription,
-                  { color: colors.textSecondary },
-                ]}
-              >
-                {bio || "No introduction added yet."}
-              </Text>
+              {bio ? (
+                <ProfileRichText
+                  value={bio}
+                  colors={colors}
+                  onHashtagPress={openProfileHashtag}
+                  style={[
+                    styles.aboutCardDescription,
+                    { color: colors.textSecondary },
+                  ]}
+                />
+              ) : (
+                <Text
+                  style={[
+                    styles.aboutCardDescription,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  No introduction added yet.
+                </Text>
+              )}
 
               {quote ? (
                 <View
@@ -3246,297 +6060,67 @@ export default function ProfileScreen() {
         ) : null}
       </ScrollView>
 
-      <Modal
+      <CommentSheet
         visible={commentModalPostId !== null}
-        animationType="slide"
-        transparent
-        statusBarTranslucent={Platform.OS === "android"}
-        navigationBarTranslucent={Platform.OS === "android"}
-        onRequestClose={closeComments}
-      >
-        <KeyboardAvoidingView
-          style={styles.commentModalRoot}
-          behavior={Platform.OS === "ios" ? "padding" : "height"}
-          keyboardVerticalOffset={0}
-        >
-          <Pressable
-            style={styles.commentModalBackdrop}
-            onPress={closeComments}
-          />
+        subtitle={data ? getProfileDisplayName(data.profile) : null}
+        comments={postComments}
+        targetCommentId={commentJumpTargetId}
+        onTargetCommentHandled={() => setCommentJumpTargetId(null)}
+        loading={commentLoading}
+        submitting={commentSubmitting}
+        commentText={commentText}
+        replyTarget={replyTarget}
+        editingCommentId={editingCommentId}
+        currentUserId={currentUserId}
+        colors={colors}
+        commentKeyboardVisible={commentKeyboardVisible}
+        bottomInset={insets.bottom}
+        inputRef={commentInputRef}
+        onClose={closeComments}
+        onChangeText={setCommentText}
+        onSubmit={(attachments) => submitComment(attachments)}
+        onReply={(comment) => {
+          setEditingCommentId(null);
+          setReplyTarget(comment);
+          setCommentText("");
+          focusCommentComposer();
+        }}
+        onCancelReply={() => {
+          setEditingCommentId(null);
+          setReplyTarget(null);
+          setCommentText("");
+        }}
+        onLike={(comment, type) =>
+          void toggleCommentLike(comment, type ?? "like")
+        }
+        onShowLikes={(comment) =>
+          setReactionTarget({ kind: "comment", id: comment.id })
+        }
+        onOptions={commentOptions}
+        onOpenProfile={openCommentAuthorProfile}
+        isBlocked={isCommentLikerBlocked}
+        onHashtagPress={openProfileHashtag}
+      />
 
-          <View
-            style={[
-              styles.commentSheet,
-              {
-                backgroundColor: colors.surface,
-                // Allow the sheet to shrink with the available space when the
-                // keyboard opens, without moving its original top limit.
-                minHeight: 0,
-                paddingBottom: commentKeyboardVisible
-                  ? 4
-                  : Math.max(insets.bottom, 8),
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.commentSheetHandle,
-                { backgroundColor: colors.border },
-              ]}
-            />
-
-            <View
-              style={[
-                styles.commentSheetHeader,
-                { borderBottomColor: colors.divider },
-              ]}
-            >
-              <View style={styles.commentSheetTitleWrap}>
-                <Text
-                  style={[
-                    styles.commentSheetTitle,
-                    { color: colors.textPrimary },
-                  ]}
-                >
-                  Comments
-                </Text>
-                <Text
-                  style={[
-                    styles.commentSheetSubtitle,
-                    { color: colors.textSecondary },
-                  ]}
-                >
-                  Continue the conversation
-                </Text>
-              </View>
-
-              <Pressable onPress={closeComments} hitSlop={10}>
-                <Ionicons name="close" size={24} color={colors.textSecondary} />
-              </Pressable>
-            </View>
-
-            <ScrollView
-              style={styles.commentList}
-              contentContainerStyle={styles.commentListContent}
-              showsVerticalScrollIndicator={false}
-              keyboardShouldPersistTaps="handled"
-              keyboardDismissMode={
-                Platform.OS === "ios" ? "interactive" : "on-drag"
-              }
-            >
-              {commentLoading ? (
-                <View style={styles.commentLoadingState}>
-                  <ActivityIndicator color={colors.primary} />
-                  <Text
-                    style={[
-                      styles.commentStateText,
-                      { color: colors.textSecondary },
-                    ]}
-                  >
-                    Loading comments…
-                  </Text>
-                </View>
-              ) : commentTree.length ? (
-                commentTree.map((node) => (
-                  <CommentNodeView
-                    key={node.id}
-                    node={node}
-                    depth={0}
-                    colors={colors}
-                    currentUserId={currentUserId}
-                    onReply={(comment) => {
-                      setEditingCommentId(null);
-                      setReplyTarget(comment);
-                      setCommentText("");
-                      focusCommentComposer();
-                    }}
-                    onLike={(comment) => void toggleCommentLike(comment)}
-                    onOptions={commentOptions}
-                  />
-                ))
-              ) : (
-                <View style={styles.commentEmptyState}>
-                  <View
-                    style={[
-                      styles.commentEmptyIcon,
-                      { backgroundColor: colors.background },
-                    ]}
-                  >
-                    <Ionicons
-                      name="chatbubble-ellipses-outline"
-                      size={25}
-                      color={colors.textSecondary}
-                    />
-                  </View>
-                  <Text
-                    style={[
-                      styles.commentEmptyTitle,
-                      { color: colors.textPrimary },
-                    ]}
-                  >
-                    No comments yet
-                  </Text>
-                  <Text
-                    style={[
-                      styles.commentStateText,
-                      { color: colors.textSecondary },
-                    ]}
-                  >
-                    Start the conversation.
-                  </Text>
-                </View>
-              )}
-            </ScrollView>
-
-            {editingCommentId ? (
-              <View
-                style={[
-                  styles.replyingBar,
-                  {
-                    backgroundColor: colors.background,
-                    borderTopColor: colors.divider,
-                  },
-                ]}
-              >
-                <View style={styles.replyingBarTextWrap}>
-                  <Ionicons
-                    name="create-outline"
-                    size={15}
-                    color={colors.primary}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.replyingBarText,
-                      { color: colors.textSecondary },
-                    ]}
-                  >
-                    Editing your comment
-                  </Text>
-                </View>
-                <Pressable
-                  onPress={() => {
-                    setEditingCommentId(null);
-                    setCommentText("");
-                  }}
-                  hitSlop={8}
-                >
-                  <Ionicons
-                    name="close-circle-outline"
-                    size={20}
-                    color={colors.textSecondary}
-                  />
-                </Pressable>
-              </View>
-            ) : null}
-
-            {!editingCommentId && replyTarget ? (
-              <View
-                style={[
-                  styles.replyingBar,
-                  {
-                    backgroundColor: colors.background,
-                    borderTopColor: colors.divider,
-                  },
-                ]}
-              >
-                <View style={styles.replyingBarTextWrap}>
-                  <Ionicons
-                    name="return-down-forward-outline"
-                    size={15}
-                    color={colors.primary}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.replyingBarText,
-                      { color: colors.textSecondary },
-                    ]}
-                  >
-                    Replying to {replyTarget.authorName}
-                  </Text>
-                </View>
-                <Pressable onPress={() => setReplyTarget(null)} hitSlop={8}>
-                  <Ionicons
-                    name="close-circle-outline"
-                    size={20}
-                    color={colors.textSecondary}
-                  />
-                </Pressable>
-              </View>
-            ) : null}
-
-            <View
-              style={[
-                styles.commentComposer,
-                {
-                  backgroundColor: colors.surface,
-                  borderTopColor: colors.divider,
-                },
-              ]}
-            >
-              <TextInput
-                ref={commentInputRef}
-                value={commentText}
-                onChangeText={setCommentText}
-                placeholder={
-                  editingCommentId
-                    ? "Edit your comment…"
-                    : replyTarget
-                      ? "Write a reply…"
-                      : "Write a comment…"
-                }
-                placeholderTextColor={colors.textSecondary}
-                multiline
-                blurOnSubmit={false}
-                returnKeyType="default"
-                textAlignVertical="top"
-                maxLength={1000}
-                style={[
-                  styles.commentInput,
-                  {
-                    color: colors.textPrimary,
-                    backgroundColor: colors.background,
-                    borderColor: colors.border,
-                  },
-                ]}
-              />
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={
-                  editingCommentId
-                    ? "Save comment edit"
-                    : replyTarget
-                      ? "Send reply"
-                      : "Send comment"
-                }
-                disabled={!commentText.trim() || commentSubmitting}
-                onPress={() => void submitComment()}
-                style={[
-                  styles.commentSend,
-                  {
-                    backgroundColor:
-                      commentText.trim() && !commentSubmitting
-                        ? colors.primary
-                        : colors.disabledBackground,
-                  },
-                ]}
-              >
-                {commentSubmitting ? (
-                  <ActivityIndicator color="#FFFFFF" size="small" />
-                ) : (
-                  <Ionicons
-                    name={editingCommentId ? "checkmark" : "send"}
-                    size={18}
-                    color={commentText.trim() ? "#FFFFFF" : colors.disabledText}
-                  />
-                )}
-              </Pressable>
-            </View>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+      <ReactionPeopleSheet
+        visible={reactionTarget !== null}
+        kind={reactionTarget?.kind ?? "post"}
+        targetId={reactionTarget?.id ?? null}
+        reactionCounts={
+          reactionTarget?.kind === "comment"
+            ? (postComments.find((comment) => comment.id === reactionTarget.id)
+                ?.reactionCounts ?? emptyReactionCounts())
+            : ((data?.posts ?? []).find(
+                (post) => post.id === reactionTarget?.id,
+              )?.reactionCounts ?? emptyReactionCounts())
+        }
+        colors={colors}
+        bottomInset={insets.bottom}
+        onClose={() => setReactionTarget(null)}
+        onOpenProfile={openCommentAuthorProfile}
+        isBlocked={isCommentLikerBlocked}
+        resolveAvatar={(path) => resolvePrivateUrl(STORAGE_BUCKET, path)}
+      />
 
       <Modal
         visible={actionSheet !== null}
@@ -3616,6 +6200,27 @@ export default function ProfileScreen() {
 
             {actionSheet?.kind === "post-options" ? (
               <View style={styles.profileActionSheetOptions}>
+                <ProfileActionOption
+                  icon={
+                    actionSheet.post.savedByMe ? "bookmark" : "bookmark-outline"
+                  }
+                  title={
+                    actionSheet.post.savedByMe
+                      ? "Remove saved post"
+                      : "Save post"
+                  }
+                  description={
+                    actionSheet.post.savedByMe
+                      ? "Remove this post from your saved items."
+                      : "Keep this post in your private saved items."
+                  }
+                  colors={colors}
+                  onPress={() => {
+                    const post = actionSheet.post;
+                    setActionSheet(null);
+                    void toggleSavedPost(post);
+                  }}
+                />
                 <ProfileActionOption
                   icon="eye-off-outline"
                   title="Hide post"
@@ -3882,15 +6487,12 @@ export default function ProfileScreen() {
                         { borderBottomColor: colors.divider },
                       ]}
                     >
-                      <Image
-                        source={
-                          room.imageUrl
-                            ? { uri: room.imageUrl }
-                            : FALLBACK_AVATAR
-                        }
+                      <RoomThumbnail
+                        uri={room.imageUrl}
                         style={styles.shareDestinationAvatar}
-                        resizeMode="cover"
-                        fadeDuration={0}
+                        color={colors.textSecondary}
+                        backgroundColor={colors.disabledBackground}
+                        iconSize={21}
                       />
                       <View style={styles.shareDestinationTextWrap}>
                         <Text
@@ -3962,15 +6564,31 @@ export default function ProfileScreen() {
                         { borderBottomColor: colors.divider },
                       ]}
                     >
-                      <Image
-                        source={
-                          target.avatarUrl
-                            ? { uri: target.avatarUrl }
-                            : FALLBACK_AVATAR
-                        }
-                        style={styles.shareDestinationAvatar}
-                        fadeDuration={0}
-                      />
+                      {target.avatarUrl ? (
+                        <Image
+                          source={{ uri: target.avatarUrl }}
+                          style={styles.shareDestinationAvatar}
+                          fadeDuration={0}
+                        />
+                      ) : (
+                        <View
+                          style={[
+                            styles.shareDestinationAvatar,
+                            {
+                              backgroundColor: colors.disabledBackground,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              borderRadius: 999,
+                            },
+                          ]}
+                        >
+                          <Ionicons
+                            name="person-outline"
+                            size={20}
+                            color={colors.textSecondary}
+                          />
+                        </View>
+                      )}
                       <View style={styles.shareDestinationTextWrap}>
                         <Text
                           numberOfLines={1}
@@ -4559,6 +7177,233 @@ export default function ProfileScreen() {
         </View>
       </Modal>
 
+      <ProfilePostMediaViewer
+        visible={mediaViewer !== null}
+        post={
+          data.posts.find((post) => post.id === mediaViewer?.postId) ?? null
+        }
+        initialIndex={mediaViewer?.index ?? 0}
+        colors={colors}
+        onClose={() => setMediaViewer(null)}
+        onShareMedia={shareProfileMedia}
+        onVideoOptions={(item) => {
+          Alert.alert(
+            "Video options",
+            "Choose what you want to do with this video.",
+            [
+              {
+                text: "Share video",
+                onPress: () =>
+                  void shareProfileMedia(item.url, item.mediaType, item.path),
+              },
+              {
+                text: "Copy video link",
+                onPress: () => {
+                  void Clipboard.setStringAsync(item.url).then(() =>
+                    Alert.alert(
+                      "Link copied",
+                      "The video link has been copied.",
+                    ),
+                  );
+                },
+              },
+              { text: "Cancel", style: "cancel" },
+            ],
+          );
+        }}
+      />
+
+      <Modal
+        visible={likesModalPostId !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setLikesModalPostId(null)}
+      >
+        <View style={styles.modalRoot}>
+          <Pressable
+            style={styles.modalBackdrop}
+            onPress={() => setLikesModalPostId(null)}
+            accessibilityRole="button"
+            accessibilityLabel="Close likes list"
+          />
+          <View
+            style={[
+              styles.editSheet,
+              { backgroundColor: colors.surface, maxHeight: "82%" },
+            ]}
+          >
+            <View style={styles.sheetHeader}>
+              <View>
+                <Text
+                  style={[styles.sheetTitle, { color: colors.textPrimary }]}
+                >
+                  People who liked this post
+                </Text>
+                <Text
+                  style={[
+                    styles.peopleCountHint,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  {(
+                    data.posts.find((post) => post.id === likesModalPostId)
+                      ?.likes ?? 0
+                  ).toLocaleString()}{" "}
+                  likes
+                </Text>
+              </View>
+              <Pressable onPress={() => setLikesModalPostId(null)} hitSlop={10}>
+                <Ionicons name="close" size={24} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+            {profileLikePeople.length ? (
+              <ScrollView
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={{ paddingBottom: 18 }}
+                onScroll={(event) => {
+                  const { contentOffset, contentSize, layoutMeasurement } =
+                    event.nativeEvent;
+                  const nearBottom =
+                    contentOffset.y + layoutMeasurement.height >=
+                    contentSize.height - 100;
+                  if (
+                    nearBottom &&
+                    profileLikesHasMore &&
+                    !profileLikesLoading &&
+                    likesModalPostId
+                  ) {
+                    void loadProfileLikesPage(
+                      likesModalPostId,
+                      profileLikesOffset,
+                    );
+                  }
+                }}
+                scrollEventThrottle={250}
+              >
+                {profileLikePeople.map((person) => (
+                  <Pressable
+                    key={person.id}
+                    disabled={
+                      person.id === currentUserId ||
+                      blockedUserIdsRef.current.has(person.id)
+                    }
+                    onPress={() => {
+                      setLikesModalPostId(null);
+                      openCommentAuthorProfile(person.id);
+                    }}
+                    style={[
+                      styles.personRow,
+                      { borderBottomColor: colors.divider },
+                    ]}
+                  >
+                    {person.avatarUrl ? (
+                      <Image
+                        source={{ uri: person.avatarUrl }}
+                        style={styles.personAvatar}
+                      />
+                    ) : (
+                      <View
+                        style={[
+                          styles.personAvatar,
+                          {
+                            backgroundColor: colors.disabledBackground,
+                            alignItems: "center",
+                            justifyContent: "center",
+                          },
+                        ]}
+                      >
+                        <Ionicons
+                          name="person-outline"
+                          size={21}
+                          color={colors.textSecondary}
+                        />
+                      </View>
+                    )}
+                    <View style={styles.personInfo}>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.personName,
+                          { color: colors.textPrimary },
+                        ]}
+                      >
+                        {person.name}
+                      </Text>
+                      {person.username ? (
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.personUsername,
+                            { color: colors.textSecondary },
+                          ]}
+                        >
+                          @{person.username}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <Ionicons name="heart" size={18} color="#E05272" />
+                  </Pressable>
+                ))}
+                {profileLikesLoading ? (
+                  <View style={styles.peopleLoading}>
+                    <ActivityIndicator color={colors.primary} />
+                  </View>
+                ) : profileLikesHasMore ? (
+                  <Pressable
+                    onPress={() =>
+                      likesModalPostId &&
+                      void loadProfileLikesPage(
+                        likesModalPostId,
+                        profileLikesOffset,
+                      )
+                    }
+                    style={{ paddingVertical: 15, alignItems: "center" }}
+                  >
+                    <Text style={{ color: colors.primary, fontWeight: "700" }}>
+                      Load more
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </ScrollView>
+            ) : profileLikesLoading ? (
+              <View style={styles.peopleLoading}>
+                <ActivityIndicator color={colors.primary} />
+                <Text
+                  style={[
+                    styles.peopleLoadingText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Loading likes…
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.peopleEmpty}>
+                <Ionicons
+                  name="heart-outline"
+                  size={40}
+                  color={colors.textSecondary}
+                />
+                <Text
+                  style={[styles.emptyTitle, { color: colors.textPrimary }]}
+                >
+                  No public likes to show
+                </Text>
+                <Text
+                  style={[
+                    styles.emptyDescription,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  The total likes count includes people who chose not to show
+                  their identity.
+                </Text>
+              </View>
+            )}
+          </View>
+        </View>
+      </Modal>
+
       <Modal
         visible={peopleModal !== null}
         transparent
@@ -4634,15 +7479,13 @@ export default function ProfileScreen() {
                 {peopleList.map((person) => (
                   <Pressable
                     key={person.id}
+                    disabled={
+                      person.id === currentUserId ||
+                      blockedUserIdsRef.current.has(person.id)
+                    }
                     onPress={() => {
                       setPeopleModal(null);
-
-                      router.push({
-                        pathname: "/(app)/profile/[id]",
-                        params: {
-                          id: person.id,
-                        },
-                      } as any);
+                      openCommentAuthorProfile(person.id);
                     }}
                     style={[
                       styles.personRow,
@@ -4651,16 +7494,29 @@ export default function ProfileScreen() {
                       },
                     ]}
                   >
-                    <Image
-                      source={
-                        person.avatarUrl
-                          ? {
-                              uri: person.avatarUrl,
-                            }
-                          : FALLBACK_AVATAR
-                      }
-                      style={styles.personAvatar}
-                    />
+                    {person.avatarUrl ? (
+                      <Image
+                        source={{ uri: person.avatarUrl }}
+                        style={styles.personAvatar}
+                      />
+                    ) : (
+                      <View
+                        style={[
+                          styles.personAvatar,
+                          {
+                            backgroundColor: colors.disabledBackground,
+                            alignItems: "center",
+                            justifyContent: "center",
+                          },
+                        ]}
+                      >
+                        <Ionicons
+                          name="person-outline"
+                          size={21}
+                          color={colors.textSecondary}
+                        />
+                      </View>
+                    )}
 
                     <View style={styles.personInfo}>
                       <Text
@@ -4799,33 +7655,95 @@ function PostVideo({ uri, colors }: { uri: string; colors: ThemeColors }) {
 function CommentNodeView({
   node,
   depth,
+  ancestorTop,
+  targetCommentId,
+  onTargetCommentLayout,
   colors,
   currentUserId,
   onReply,
   onLike,
+  onShowLikes,
+  onPreviewImage,
   onOptions,
+  onOpenProfile,
+  isBlocked,
+  onHashtagPress,
 }: {
   node: CommentNode;
   depth: number;
+  ancestorTop: number;
+  targetCommentId: string | null;
+  onTargetCommentLayout: (commentId: string, y: number) => void;
   colors: ThemeColors;
   currentUserId: string | null;
   onReply: (comment: CommentItem) => void;
-  onLike: (comment: CommentItem) => void;
+  onLike: (comment: CommentItem, selectedType?: ReactionType) => void;
+  onShowLikes: (comment: CommentItem) => void;
+  onPreviewImage: (media: CommentMediaItem) => void;
   onOptions: (comment: CommentItem) => void;
+  onOpenProfile: (userId: string) => void;
+  isBlocked: (userId: string) => boolean;
+  onHashtagPress: (tag: string) => void;
 }) {
   const indentation = Math.min(72, depth * 18);
+  const profileBlocked = isBlocked(node.authorId);
+  const [reactionPickerVisible, setReactionPickerVisible] = useState(false);
+  const localTopRef = useRef(0);
+  const hasLocalLayoutRef = useRef(false);
+  const [absoluteTop, setAbsoluteTop] = useState(ancestorTop);
+
+  useEffect(() => {
+    const nextTop = ancestorTop + localTopRef.current;
+    setAbsoluteTop(nextTop);
+    if (hasLocalLayoutRef.current && node.id === targetCommentId) {
+      onTargetCommentLayout(node.id, nextTop);
+    }
+  }, [ancestorTop, node.id, onTargetCommentLayout, targetCommentId]);
 
   return (
     <View
+      onLayout={(event) => {
+        localTopRef.current = event.nativeEvent.layout.y;
+        hasLocalLayoutRef.current = true;
+        const nextTop = ancestorTop + localTopRef.current;
+        setAbsoluteTop(nextTop);
+        if (node.id === targetCommentId) {
+          onTargetCommentLayout(node.id, nextTop);
+        }
+      }}
       style={{ paddingLeft: indentation, paddingRight: 2, marginBottom: 14 }}
     >
-      <Pressable onLongPress={() => onLike(node)} style={styles.commentRow}>
-        <Image
-          source={node.avatarUrl ? { uri: node.avatarUrl } : FALLBACK_AVATAR}
-          style={styles.commentAvatar}
-          resizeMode="cover"
-          fadeDuration={0}
-        />
+      <Pressable style={styles.commentRow}>
+        <Pressable
+          disabled={profileBlocked}
+          onPress={() => onOpenProfile(node.authorId)}
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${node.authorName}'s profile`}
+        >
+          {node.avatarUrl ? (
+            <Image
+              source={{ uri: node.avatarUrl }}
+              style={styles.commentAvatar}
+              resizeMode="cover"
+              fadeDuration={0}
+            />
+          ) : (
+            <View
+              style={[
+                styles.commentAvatar,
+                styles.defaultCommentAvatar,
+                { backgroundColor: colors.background },
+              ]}
+            >
+              <Ionicons
+                name="person-outline"
+                size={18}
+                color={colors.textSecondary}
+              />
+            </View>
+          )}
+        </Pressable>
+
         <View
           style={[
             styles.commentBubble,
@@ -4833,12 +7751,18 @@ function CommentNodeView({
           ]}
         >
           <View style={styles.commentAuthorRow}>
-            <Text
-              numberOfLines={1}
-              style={[styles.commentAuthor, { color: colors.textPrimary }]}
+            <Pressable
+              disabled={profileBlocked}
+              onPress={() => onOpenProfile(node.authorId)}
+              accessibilityRole="button"
             >
-              {node.authorName}
-            </Text>
+              <Text
+                numberOfLines={1}
+                style={[styles.commentAuthor, { color: colors.textPrimary }]}
+              >
+                {node.authorName}
+              </Text>
+            </Pressable>
             {node.authorUsername ? (
               <Text
                 numberOfLines={1}
@@ -4852,42 +7776,149 @@ function CommentNodeView({
             ) : null}
           </View>
 
-          <Text style={[styles.commentBody, { color: colors.textPrimary }]}>
-            {node.body}
-          </Text>
+          <ProfileRichText
+            value={node.body}
+            colors={colors}
+            onHashtagPress={onHashtagPress}
+            style={[styles.commentBody, { color: colors.textPrimary }]}
+          />
+
+          {node.mediaItems?.length ? (
+            <View style={{ marginTop: 7, gap: 6 }}>
+              {node.mediaItems.map((media) =>
+                media.mediaType === "audio" ? (
+                  <AudioClipPlayer
+                    key={media.id}
+                    uri={media.url}
+                    colors={colors}
+                    compact
+                  />
+                ) : (
+                  <Pressable
+                    key={media.id}
+                    onPress={() => onPreviewImage(media)}
+                    accessibilityRole="button"
+                    accessibilityLabel="Preview comment image"
+                    style={{
+                      width: 190,
+                      height: 150,
+                      borderRadius: 10,
+                      overflow: "hidden",
+                      backgroundColor: colors.disabledBackground,
+                    }}
+                  >
+                    <Image
+                      source={{ uri: media.url }}
+                      style={{ width: "100%", height: "100%" }}
+                      resizeMode="cover"
+                      fadeDuration={0}
+                    />
+                    <View
+                      pointerEvents="none"
+                      style={{
+                        position: "absolute",
+                        right: 7,
+                        bottom: 7,
+                        width: 27,
+                        height: 27,
+                        borderRadius: 14,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        backgroundColor: "rgba(0,0,0,0.55)",
+                      }}
+                    >
+                      <Ionicons
+                        name="expand-outline"
+                        size={15}
+                        color="#FFFFFF"
+                      />
+                    </View>
+                  </Pressable>
+                ),
+              )}
+            </View>
+          ) : null}
+
+          {reactionPickerVisible ? (
+            <View
+              style={{ alignSelf: "flex-end", marginTop: 7, maxWidth: "100%" }}
+            >
+              <ReactionPicker
+                colors={colors}
+                onSelect={(type) => {
+                  setReactionPickerVisible(false);
+                  onLike(node, type);
+                }}
+              />
+            </View>
+          ) : null}
 
           <View style={styles.commentBottomRow}>
             <Text style={[styles.commentTime, { color: colors.textSecondary }]}>
-              {new Date(node.createdAt).toLocaleDateString([], {
-                day: "numeric",
-                month: "short",
-              })}
+              {formatCommentTime(node.createdAt)}
             </Text>
             <View style={{ flex: 1 }} />
-            <Pressable
-              onPress={() => onLike(node)}
-              hitSlop={6}
+
+            {/* Keep Like + count + Reply + menu on one baseline. Reaction stack sits below Like. */}
+            <View
               style={{
-                flexDirection: "row",
+                flexDirection: "column",
                 alignItems: "center",
                 marginRight: 10,
               }}
             >
-              <Ionicons
-                name={node.likedByMe ? "heart" : "heart-outline"}
-                size={14}
-                color={node.likedByMe ? colors.primary : colors.textSecondary}
-              />
-              <Text
-                style={{
-                  marginLeft: 4,
-                  fontSize: 12,
-                  color: node.likedByMe ? colors.primary : colors.textSecondary,
-                }}
-              >
-                {node.likes}
-              </Text>
-            </Pressable>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <View style={{ width: 17, alignItems: "center" }}>
+                  <Pressable
+                    onPress={() => onLike(node, "like")}
+                    onLongPress={() => setReactionPickerVisible(true)}
+                    delayLongPress={260}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel="React to comment; hold for more reactions"
+                  >
+                    <Ionicons
+                      name={node.likedByMe ? "heart" : "heart-outline"}
+                      size={17}
+                      color={
+                        node.likedByMe ? colors.primary : colors.textSecondary
+                      }
+                    />
+                  </Pressable>
+                </View>
+                <Pressable
+                  onPress={() => onShowLikes(node)}
+                  disabled={node.likes <= 0}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${node.likes} people reacted to this comment. View reactions`}
+                >
+                  <Text
+                    style={{
+                      marginLeft: 5,
+                      fontSize: 12,
+                      color:
+                        node.likes > 0
+                          ? colors.textSecondary
+                          : colors.disabledText,
+                    }}
+                  >
+                    {formatCompactCount(node.likes)}
+                  </Text>
+                </Pressable>
+              </View>
+              {node.likes > 0 ? (
+                <View style={{ width: 17, alignItems: "center", marginTop: 3 }}>
+                  <ReactionSummary
+                    counts={node.reactionCounts}
+                    colors={colors}
+                    iconSize={9}
+                    badgeSize={15}
+                  />
+                </View>
+              ) : null}
+            </View>
+
             <Pressable
               onPress={() => onReply(node)}
               hitSlop={6}
@@ -4918,19 +7949,437 @@ function CommentNodeView({
           </View>
         </View>
       </Pressable>
+
       {node.children.map((child) => (
         <CommentNodeView
           key={child.id}
           node={child}
           depth={depth + 1}
+          ancestorTop={absoluteTop}
+          targetCommentId={targetCommentId}
+          onTargetCommentLayout={onTargetCommentLayout}
           colors={colors}
           currentUserId={currentUserId}
           onReply={onReply}
           onLike={onLike}
+          onShowLikes={onShowLikes}
+          onPreviewImage={onPreviewImage}
           onOptions={onOptions}
+          onOpenProfile={onOpenProfile}
+          isBlocked={isBlocked}
+          onHashtagPress={onHashtagPress}
         />
       ))}
     </View>
+  );
+}
+
+function ProfileRichText({
+  value,
+  style,
+  colors,
+  onHashtagPress,
+  numberOfLines,
+}: {
+  value: string;
+  style: any;
+  colors: ThemeColors;
+  onHashtagPress: (tag: string) => void;
+  numberOfLines?: number;
+}) {
+  const pattern =
+    /(https?:\/\/[^\s<>]+|www\.[^\s<>]+|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?:\/[^\s<>]*)?|#[A-Za-z0-9_]+|@[A-Za-z0-9_]{2,30})/gi;
+  const parts = value.split(pattern);
+  let partCursor = 0;
+  return (
+    <Text style={style} numberOfLines={numberOfLines}>
+      {parts.map((part, index) => {
+        if (!part) return null;
+        const partPosition = value.indexOf(part, partCursor);
+        partCursor =
+          partPosition >= 0 ? partPosition + part.length : partCursor;
+        if (/^@[A-Za-z0-9_]{2,30}$/.test(part)) {
+          const previous = partPosition > 0 ? value[partPosition - 1] : "";
+          if (/[A-Za-z0-9._%+-]/.test(previous))
+            return <Text key={`${index}-plain`}>{part}</Text>;
+          return (
+            <Text
+              key={`${index}-${part}`}
+              style={{ color: colors.primary, fontWeight: "700" }}
+            >
+              {part}
+            </Text>
+          );
+        }
+        if (/^#[A-Za-z0-9_]+$/.test(part)) {
+          return (
+            <Text
+              key={`${index}-${part}`}
+              style={{ color: colors.primary, textDecorationLine: "underline" }}
+              onPress={() => onHashtagPress(part.slice(1))}
+            >
+              {part}
+            </Text>
+          );
+        }
+        if (
+          /^(https?:\/\/|www\.)/i.test(part) ||
+          /^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/i.test(part)
+        ) {
+          const trailing = part.match(/[.,!?;:)]*$/)?.[0] ?? "";
+          const visible = trailing ? part.slice(0, -trailing.length) : part;
+          return (
+            <Text key={`${index}-${part}`}>
+              <Text
+                style={{
+                  color: colors.primary,
+                  textDecorationLine: "underline",
+                }}
+                onPress={() => {
+                  const url = /^https?:\/\//i.test(visible)
+                    ? visible
+                    : `https://${visible}`;
+                  void openExternalUrl(url, "[1Go Profile]");
+                }}
+              >
+                {visible}
+              </Text>
+              {trailing}
+            </Text>
+          );
+        }
+        return <Text key={`${index}-text`}>{part}</Text>;
+      })}
+    </Text>
+  );
+}
+
+function AdaptiveProfileMediaTile({
+  item,
+  index,
+  total,
+  colors,
+  onPress,
+  moreCount = 0,
+}: {
+  item: ProfilePostMediaItem;
+  index: number;
+  total: number;
+  colors: ThemeColors;
+  onPress: (index: number) => void;
+  moreCount?: number;
+}) {
+  const isVideo = Boolean(item.mediaType?.toLowerCase().includes("video"));
+  const isAudio = Boolean(item.mediaType?.toLowerCase().includes("audio"));
+  const [aspectRatio, setAspectRatio] = useState(
+    isAudio ? 2.35 : isVideo ? 16 / 9 : 4 / 5,
+  );
+  return (
+    <Pressable
+      onPress={() => onPress(index)}
+      accessibilityRole="button"
+      accessibilityLabel={
+        isAudio
+          ? `Play voice note ${index + 1}`
+          : isVideo
+            ? `Play video ${index + 1}`
+            : `Preview photo ${index + 1}`
+      }
+      style={{
+        width: total === 1 || (total === 3 && index === 2) ? "100%" : "49.7%",
+        aspectRatio,
+        maxHeight: total === 1 || (total === 3 && index === 2) ? 390 : 230,
+        minHeight: total === 1 ? 140 : 90,
+        position: "relative",
+        overflow: "hidden",
+        backgroundColor: isAudio ? colors.surface : "#17191E",
+        borderColor: isAudio ? colors.border : "transparent",
+        borderWidth: isAudio ? StyleSheet.hairlineWidth : 0,
+      }}
+    >
+      {isVideo ? (
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: "#17191E",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Ionicons name="play-circle" size={38} color="#FFFFFF" />
+        </View>
+      ) : isAudio ? (
+        <View
+          style={{
+            flex: 1,
+            alignItems: "center",
+            justifyContent: "center",
+            paddingHorizontal: 8,
+          }}
+        >
+          <View
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: 17,
+              backgroundColor: colors.primary,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Ionicons name="mic" size={18} color="#FFFFFF" />
+          </View>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: colors.textPrimary,
+              fontSize: 11,
+              fontWeight: "700",
+              marginTop: 5,
+            }}
+          >
+            Voice note
+          </Text>
+        </View>
+      ) : (
+        <Image
+          source={{ uri: item.url }}
+          style={{ width: "100%", height: "100%" }}
+          resizeMode="contain"
+          fadeDuration={0}
+          onLoad={(event) => {
+            const imageWidth = event.nativeEvent.source?.width ?? 0;
+            const imageHeight = event.nativeEvent.source?.height ?? 0;
+            if (imageWidth > 0 && imageHeight > 0) {
+              setAspectRatio(
+                Math.max(0.55, Math.min(2.1, imageWidth / imageHeight)),
+              );
+            }
+          }}
+        />
+      )}
+      {moreCount > 0 ? (
+        <View
+          pointerEvents="none"
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          style={[styles.moreMediaOverlay, { zIndex: 3, elevation: 3 }]}
+        >
+          <Text style={styles.moreMediaText}>+{moreCount}</Text>
+        </View>
+      ) : null}
+    </Pressable>
+  );
+}
+
+function ProfilePostMediaGrid({
+  items,
+  colors,
+  onPress,
+}: {
+  items: ProfilePostMediaItem[];
+  colors: ThemeColors;
+  onPress: (index: number) => void;
+}) {
+  if (!items.length) return null;
+  const visibleItems = items.slice(0, 4);
+  const hiddenItemCount = Math.max(0, items.length - visibleItems.length);
+  const lastVisibleIndex = visibleItems.length - 1;
+  return (
+    <View
+      style={{
+        marginTop: 10,
+        width: "100%",
+        flexDirection: "row",
+        flexWrap: "wrap",
+        justifyContent: "space-between",
+        rowGap: 2,
+        backgroundColor: colors.background,
+      }}
+    >
+      {visibleItems.map((item, index) => (
+        <AdaptiveProfileMediaTile
+          key={item.id || `${item.path}-${index}`}
+          item={item}
+          index={index}
+          total={items.length}
+          colors={colors}
+          onPress={onPress}
+          moreCount={index === lastVisibleIndex ? hiddenItemCount : 0}
+        />
+      ))}
+    </View>
+  );
+}
+
+function ProfileViewerVideo({ uri }: { uri: string }) {
+  const player = useVideoPlayer(uri);
+  return (
+    <VideoView
+      player={player}
+      style={{ width: "100%", height: "100%" }}
+      contentFit="contain"
+      nativeControls
+    />
+  );
+}
+
+function ProfilePostMediaViewer({
+  visible,
+  post,
+  initialIndex,
+  colors,
+  onClose,
+  onShareMedia,
+  onVideoOptions,
+}: {
+  visible: boolean;
+  post: PostItem | null;
+  initialIndex: number;
+  colors: ThemeColors;
+  onClose: () => void;
+  onShareMedia: (
+    uri: string,
+    mediaType: string | null,
+    path: string | null,
+  ) => void;
+  onVideoOptions: (item: ProfilePostMediaItem) => void;
+}) {
+  const { width, height } = useWindowDimensions();
+  const scrollRef = useRef<ScrollView | null>(null);
+  const [activeIndex, setActiveIndex] = useState(initialIndex);
+  const media = post?.mediaItems ?? [];
+  const active = media[activeIndex] ?? null;
+  useEffect(() => {
+    if (!visible) return;
+    setActiveIndex(initialIndex);
+    requestAnimationFrame(() =>
+      scrollRef.current?.scrollTo({ x: width * initialIndex, animated: false }),
+    );
+  }, [visible, initialIndex, post?.id, width]);
+  if (!visible || !post) return null;
+  return (
+    <Modal
+      visible={visible}
+      animationType="fade"
+      presentationStyle="fullScreen"
+      onRequestClose={onClose}
+      statusBarTranslucent
+    >
+      <View style={{ flex: 1, backgroundColor: "#08090C" }}>
+        <View
+          style={{
+            height: 58,
+            paddingHorizontal: 16,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <Pressable onPress={onClose} hitSlop={10}>
+            <Ionicons name="close" size={27} color="#FFFFFF" />
+          </Pressable>
+          <Text style={{ color: "#FFFFFF", fontWeight: "700" }}>
+            {activeIndex + 1} / {media.length}
+          </Text>
+          {active?.mediaType?.toLowerCase().includes("video") ? (
+            <Pressable
+              onPress={() => onVideoOptions(active)}
+              hitSlop={10}
+              accessibilityLabel="Video options"
+            >
+              <Ionicons name="ellipsis-vertical" size={24} color="#FFFFFF" />
+            </Pressable>
+          ) : active?.mediaType?.toLowerCase().includes("audio") ? (
+            <View style={{ width: 28, height: 28 }} />
+          ) : (
+            <Pressable
+              onPress={() =>
+                active &&
+                onShareMedia(active.url, active.mediaType, active.path)
+              }
+              hitSlop={10}
+              accessibilityLabel="Share picture"
+            >
+              <Ionicons name="share-outline" size={23} color="#FFFFFF" />
+            </Pressable>
+          )}
+        </View>
+        <ScrollView
+          ref={scrollRef}
+          horizontal
+          pagingEnabled
+          showsHorizontalScrollIndicator={false}
+          onMomentumScrollEnd={(event) =>
+            setActiveIndex(
+              Math.max(
+                0,
+                Math.min(
+                  media.length - 1,
+                  Math.round(event.nativeEvent.contentOffset.x / width),
+                ),
+              ),
+            )
+          }
+          style={{ flex: 1 }}
+        >
+          {media.map((item, index) => (
+            <View
+              key={item.id}
+              style={{
+                width,
+                height: height - 110,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              {item.mediaType?.toLowerCase().includes("video") ? (
+                index === activeIndex ? (
+                  <ProfileViewerVideo uri={item.url} />
+                ) : (
+                  <Ionicons
+                    name="play-circle-outline"
+                    size={54}
+                    color="#FFFFFF"
+                  />
+                )
+              ) : item.mediaType?.toLowerCase().includes("audio") ? (
+                index === activeIndex ? (
+                  <View
+                    style={{
+                      width: Math.max(280, width - 40),
+                      paddingHorizontal: 8,
+                    }}
+                  >
+                    <AudioClipPlayer uri={item.url} colors={colors} />
+                  </View>
+                ) : (
+                  <Ionicons
+                    name="mic-circle-outline"
+                    size={64}
+                    color="#FFFFFF"
+                  />
+                )
+              ) : (
+                <Image
+                  source={{ uri: item.url }}
+                  style={{ width, height: height - 130 }}
+                  resizeMode="contain"
+                />
+              )}
+            </View>
+          ))}
+        </ScrollView>
+        <View style={{ padding: 14, alignItems: "center" }}>
+          <Text
+            numberOfLines={1}
+            style={{ color: "#FFFFFF", fontWeight: "700" }}
+          >
+            {post.body || "Post media"}
+          </Text>
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -5083,23 +8532,70 @@ function PostCard({
   post,
   profile,
   avatarUrl,
+  onOpenProfile,
   colors,
   onLike,
+  onShowLikes,
   onComment,
   onShare,
   onOptions,
+  onOpenMedia,
+  onPostLayout,
+  onHashtagPress,
 }: {
   post: PostItem;
   profile: ProfileRecord;
   avatarUrl: string | null;
+  onOpenProfile: () => void;
   colors: ThemeColors;
-  onLike: () => void;
+  onLike: (selectedType?: ReactionType) => void;
+  onShowLikes: () => void;
   onComment: () => void;
   onShare: () => void;
   onOptions: () => void;
+  onOpenMedia: (index: number) => void;
+  onPostLayout: (y: number, height: number) => void;
+  onHashtagPress: (tag: string) => void;
 }) {
+  const [postTextExpanded, setPostTextExpanded] = useState(false);
+  const [reactionPickerVisible, setReactionPickerVisible] = useState(false);
+  const showPostTextToggle =
+    post.body.trim().length > 70 || post.body.includes("\n");
+
+  useEffect(() => {
+    setPostTextExpanded(false);
+  }, [post.id, post.body]);
+
+  const togglePostTextExpanded = () => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setPostTextExpanded((expanded) => !expanded);
+  };
+
+  const mediaItems = post.mediaItems?.length
+    ? post.mediaItems
+    : post.mediaUrl
+      ? [
+          {
+            id: post.id,
+            url: post.mediaUrl,
+            path: post.mediaPath,
+            mediaType: post.mediaType,
+            sortOrder: 0,
+          },
+        ]
+      : [];
+  const firstIsAudio = Boolean(
+    mediaItems[0]?.mediaType?.toLowerCase().includes("audio"),
+  );
+
   return (
     <View
+      onLayout={(event) =>
+        onPostLayout(
+          event.nativeEvent.layout.y,
+          event.nativeEvent.layout.height,
+        )
+      }
       style={[
         styles.postCard,
         {
@@ -5108,22 +8604,64 @@ function PostCard({
         },
       ]}
     >
-      <View style={styles.postHeader}>
-        <Image
-          source={avatarUrl ? { uri: avatarUrl } : FALLBACK_AVATAR}
-          style={styles.postAvatar}
-        />
+      <View style={[styles.postHeader, { paddingHorizontal: 14 }]}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${getProfileDisplayName(profile)}`}
+          onPress={onOpenProfile}
+          style={[
+            styles.postAvatar,
+            {
+              backgroundColor: colors.disabledBackground,
+              borderColor: colors.border,
+              alignItems: "center",
+              justifyContent: "center",
+              overflow: "hidden",
+            },
+          ]}
+        >
+          {avatarUrl ? (
+            <Image
+              source={{ uri: avatarUrl }}
+              style={{ width: "100%", height: "100%" }}
+              resizeMode="cover"
+              fadeDuration={0}
+            />
+          ) : (
+            <Ionicons
+              name="person-outline"
+              size={22}
+              color={colors.textSecondary}
+            />
+          )}
+        </Pressable>
 
-        <View style={styles.postHeaderInfo}>
-          <Text style={[styles.postName, { color: colors.textPrimary }]}>
+        <Pressable
+          onPress={onOpenProfile}
+          style={styles.postHeaderInfo}
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${getProfileDisplayName(profile)}`}
+        >
+          <Text
+            numberOfLines={1}
+            style={[styles.postName, { color: colors.textPrimary }]}
+          >
             {getProfileDisplayName(profile)}
           </Text>
-
           <Text style={[styles.postMeta, { color: colors.textSecondary }]}>
-            @{getUsername(profile)} • {formatPostTime(post.createdAt)}
+            @{getUsername(profile)} · {formatPostTime(post.createdAt)}
           </Text>
-        </View>
-        <Pressable onPress={onOptions} hitSlop={10} style={{ padding: 4 }}>
+          <TaggedPeopleLine taggedPeople={post.taggedPeople} colors={colors} />
+        </Pressable>
+
+        {/* Keep the profile's existing post-options menu and its own action sheet. */}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Post options"
+          onPress={onOptions}
+          hitSlop={10}
+          style={styles.postMenu}
+        >
           <Ionicons
             name="ellipsis-horizontal"
             size={20}
@@ -5132,85 +8670,218 @@ function PostCard({
         </Pressable>
       </View>
 
-      {post.mediaUrl && post.mediaType?.toLowerCase().startsWith("video") ? (
-        <PostVideo uri={post.mediaUrl} colors={colors} />
-      ) : post.mediaUrl ? (
-        <Image
-          source={{ uri: post.mediaUrl }}
-          style={styles.postMedia}
-          resizeMode="cover"
-        />
+      {post.body ? (
+        <View style={{ paddingHorizontal: 14, position: "relative" }}>
+          <ProfileRichText
+            value={post.body}
+            colors={colors}
+            onHashtagPress={onHashtagPress}
+            numberOfLines={postTextExpanded ? undefined : 2}
+            style={[styles.postBody, { color: colors.textPrimary }]}
+          />
+          {showPostTextToggle ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                postTextExpanded ? "Show less post text" : "Read more post text"
+              }
+              onPress={togglePostTextExpanded}
+              hitSlop={8}
+              style={{
+                alignSelf: "flex-start",
+                marginTop: -2,
+                marginBottom: 8,
+                paddingVertical: 6,
+                paddingHorizontal: 2,
+                minHeight: 30,
+                justifyContent: "center",
+                position: "relative",
+                zIndex: 5,
+                elevation: 2,
+              }}
+            >
+              <Text
+                style={{
+                  color: colors.primary,
+                  fontSize: 12.5,
+                  lineHeight: 17,
+                  fontWeight: "700",
+                }}
+              >
+                {postTextExpanded ? "See less" : "Read more"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       ) : null}
 
-      {post.body ? (
-        <Text style={[styles.postBody, { color: colors.textPrimary }]}>
-          {post.body}
-        </Text>
-      ) : null}
+      {mediaItems.length === 1 && firstIsAudio ? (
+        <View style={{ paddingHorizontal: 14, paddingTop: 10 }}>
+          <AudioClipPlayer uri={mediaItems[0].url} colors={colors} />
+        </View>
+      ) : (
+        <ProfilePostMediaGrid
+          items={mediaItems}
+          colors={colors}
+          onPress={onOpenMedia}
+        />
+      )}
 
       {post.roomId ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={
-            post.isRoomMember
-              ? "Open room associated with this post"
-              : "Join room associated with this post"
-          }
-          onPress={() => router.push(`/(app)/room-chat/${post.roomId}`)}
-          style={({ pressed }) => [
-            styles.postRoomAction,
-            {
-              backgroundColor: colors.primary,
-              opacity: pressed ? 0.9 : 1,
-            },
-          ]}
-        >
-          <Ionicons name="chatbubbles-outline" size={17} color="#FFFFFF" />
-          <Text style={styles.postRoomActionText}>
-            {post.isRoomMember ? "Open Room" : "Join Room"}
-          </Text>
-        </Pressable>
+        <View style={{ paddingHorizontal: 14, paddingTop: 11 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              post.isRoomMember
+                ? "Open room associated with this post"
+                : "Join room associated with this post"
+            }
+            onPress={() => router.push(`/(app)/room-chat/${post.roomId}`)}
+            style={({ pressed }) => [
+              styles.postRoomAction,
+              { backgroundColor: colors.primary, opacity: pressed ? 0.9 : 1 },
+            ]}
+          >
+            <Ionicons name="chatbubbles-outline" size={17} color="#FFFFFF" />
+            <Text style={styles.postRoomActionText}>
+              {post.isRoomMember ? "Open Room" : "Join Room"}
+            </Text>
+          </Pressable>
+        </View>
       ) : null}
 
-      <View style={styles.postFooter}>
-        <Pressable onPress={onLike} style={styles.postAction} hitSlop={6}>
-          <Ionicons
-            name={post.likedByMe ? "heart" : "heart-outline"}
-            size={20}
-            color={post.likedByMe ? colors.primary : colors.textSecondary}
-          />
-          <Text
-            style={[styles.postMetricText, { color: colors.textSecondary }]}
-          >
-            {post.likes}
-          </Text>
-        </Pressable>
+      <View style={[styles.postEngagementContainer, { paddingHorizontal: 14 }]}>
+        {reactionPickerVisible ? (
+          <View style={styles.postReactionPicker}>
+            <ReactionPicker
+              colors={colors}
+              onSelect={(type) => {
+                setReactionPickerVisible(false);
+                onLike(type);
+              }}
+            />
+          </View>
+        ) : null}
 
-        <Pressable onPress={onComment} style={styles.postAction} hitSlop={6}>
-          <Ionicons
-            name="chatbubble-outline"
-            size={19}
-            color={colors.textSecondary}
-          />
-          <Text
-            style={[styles.postMetricText, { color: colors.textSecondary }]}
-          >
-            {post.comments}
-          </Text>
-        </Pressable>
+        <View style={styles.engagementActionsRow}>
+          <View style={styles.engagementActionGroup}>
+            <View style={styles.engagementActionItem}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="React to post; hold for more reactions"
+                onPress={() => onLike("like")}
+                onLongPress={() => setReactionPickerVisible(true)}
+                delayLongPress={260}
+                hitSlop={6}
+                style={({ pressed }) => [
+                  styles.engagementActionButton,
+                  { opacity: pressed ? 0.6 : 1 },
+                ]}
+              >
+                <Ionicons
+                  name={post.likedByMe ? "heart" : "heart-outline"}
+                  size={20}
+                  color={post.likedByMe ? colors.primary : colors.textSecondary}
+                />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`View all ${post.likes} reactions`}
+                onPress={onShowLikes}
+                hitSlop={6}
+                style={styles.engagementActionCountButton}
+              >
+                <Text
+                  style={[
+                    styles.engagementActionCount,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  {formatCompactCount(post.likes)}
+                </Text>
+              </Pressable>
+            </View>
 
-        <Pressable onPress={onShare} style={styles.postAction} hitSlop={6}>
-          <Ionicons
-            name="share-social-outline"
-            size={19}
-            color={colors.textSecondary}
-          />
-          <Text
-            style={[styles.postMetricText, { color: colors.textSecondary }]}
-          >
-            {post.shares}
-          </Text>
-        </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Comments${post.comments ? `, ${post.comments}` : ""}`}
+              onPress={onComment}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.engagementActionButton,
+                { opacity: pressed ? 0.6 : 1 },
+              ]}
+            >
+              <Ionicons
+                name="chatbubble-outline"
+                size={19}
+                color={colors.textSecondary}
+              />
+              <Text
+                style={[
+                  styles.engagementActionCount,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                {formatCompactCount(post.comments)}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Share post${post.shares ? `, ${post.shares}` : ""}`}
+              onPress={onShare}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.engagementActionButton,
+                { opacity: pressed ? 0.6 : 1 },
+              ]}
+            >
+              <Ionicons
+                name="share-social-outline"
+                size={19}
+                color={colors.textSecondary}
+              />
+              <Text
+                style={[
+                  styles.engagementActionCount,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                {formatCompactCount(post.shares)}
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.postViews}>
+            <Ionicons
+              name="eye-outline"
+              size={15}
+              color={colors.textSecondary}
+            />
+            <Text
+              style={[styles.postViewCount, { color: colors.textSecondary }]}
+            >
+              {formatCompactCount(post.viewCount)}
+            </Text>
+          </View>
+        </View>
+
+        {post.likes > 0 ? (
+          <View style={styles.engagementMetaRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`View all ${post.likes} reactions`}
+              onPress={onShowLikes}
+              hitSlop={6}
+              style={styles.postReactionSummaryButton}
+            >
+              <View style={styles.postReactionSummarySlot}>
+                <ReactionSummary counts={post.reactionCounts} colors={colors} />
+              </View>
+            </Pressable>
+          </View>
+        ) : null}
       </View>
     </View>
   );
@@ -5614,9 +9285,8 @@ const styles = StyleSheet.create({
   },
 
   postCard: {
-    paddingHorizontal: 18,
-    paddingTop: 16,
-    paddingBottom: 9,
+    paddingTop: 14,
+    paddingBottom: 3,
     borderBottomWidth: 1,
   },
 
@@ -5626,9 +9296,11 @@ const styles = StyleSheet.create({
   },
 
   postAvatar: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 45,
+    height: 45,
+    borderRadius: 22.5,
+    borderWidth: 1,
+    overflow: "hidden",
   },
 
   postHeaderInfo: {
@@ -5643,15 +9315,89 @@ const styles = StyleSheet.create({
   },
 
   postMeta: {
-    marginTop: 2,
-    fontSize: 11.5,
+    marginTop: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: "500",
   },
 
+  postMenu: {
+    width: 36,
+    height: 36,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  postEngagementContainer: {
+    paddingTop: 2,
+    paddingBottom: 7,
+    position: "relative",
+  },
+  postReactionPicker: {
+    position: "absolute",
+    left: 0,
+    bottom: 52,
+    zIndex: 30,
+    maxWidth: "96%",
+  },
+  engagementActionsRow: {
+    minHeight: 46,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  engagementActionGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-start",
+    columnGap: 18,
+  },
+  engagementActionItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    columnGap: 5,
+  },
+  engagementActionButton: {
+    height: 42,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-start",
+    columnGap: 5,
+  },
+  engagementActionCountButton: {
+    height: 42,
+    justifyContent: "center",
+  },
+  engagementActionCount: {
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+  engagementMetaRow: {
+    minHeight: 20,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingTop: 1,
+    paddingLeft: 1,
+  },
+  postReactionSummaryButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    minHeight: 20,
+  },
+  postReactionSummarySlot: {
+    width: 48,
+    minHeight: 20,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  postViews: { flexDirection: "row", alignItems: "center", columnGap: 5 },
+  postViewCount: { fontSize: 12.5, fontWeight: "600" },
+
   postBody: {
-    marginTop: 12,
+    marginTop: 11,
+    marginBottom: 11,
     fontSize: 15,
     lineHeight: 21,
-    fontWeight: "500",
+    fontWeight: "600",
   },
 
   postRoomAction: {
@@ -5659,8 +9405,6 @@ const styles = StyleSheet.create({
     alignSelf: "flex-start",
     paddingHorizontal: 17,
     borderRadius: 22,
-    marginTop: 11,
-    marginBottom: 8,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -5674,9 +9418,22 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
 
+  moreMediaOverlay: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "rgba(0,0,0,0.58)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  moreMediaText: {
+    color: "#FFFFFF",
+    fontSize: 26,
+    lineHeight: 32,
+    fontWeight: "900",
+  },
+
   postMedia: {
     width: "100%",
-    height: 260,
+    height: 230,
     marginTop: 12,
     borderRadius: 15,
     overflow: "hidden",
@@ -5781,11 +9538,7 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
 
-  commentModalRoot: {
-    flex: 1,
-    justifyContent: "flex-end",
-  },
-
+  commentModalRoot: { flex: 1, justifyContent: "flex-end" },
   commentModalBackdrop: {
     position: "absolute",
     top: 0,
@@ -5794,7 +9547,6 @@ const styles = StyleSheet.create({
     left: 0,
     backgroundColor: "rgba(0,0,0,0.42)",
   },
-
   commentSheet: {
     flex: 1,
     maxHeight: "88%",
@@ -5804,7 +9556,6 @@ const styles = StyleSheet.create({
     borderTopRightRadius: 22,
     overflow: "hidden",
   },
-
   commentSheetHandle: {
     width: 42,
     height: 4,
@@ -5813,7 +9564,6 @@ const styles = StyleSheet.create({
     marginTop: 9,
     marginBottom: 5,
   },
-
   commentSheetHeader: {
     minHeight: 62,
     paddingHorizontal: 18,
@@ -5822,43 +9572,22 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     borderBottomWidth: 1,
   },
-
-  commentSheetTitleWrap: {
-    flex: 1,
-    minWidth: 0,
-    marginRight: 14,
-  },
-
-  commentSheetTitle: {
-    fontSize: 18,
-    lineHeight: 24,
-    fontWeight: "900",
-  },
-
+  commentSheetTitleWrap: { flex: 1, minWidth: 0, marginRight: 14 },
+  commentSheetTitle: { fontSize: 18, lineHeight: 24, fontWeight: "900" },
   commentSheetSubtitle: {
     marginTop: 2,
     fontSize: 12,
     lineHeight: 17,
     fontWeight: "500",
   },
-
-  commentList: {
-    flex: 1,
-    minHeight: 0,
-  },
-
+  commentList: { flex: 1, minHeight: 0 },
   commentListContent: {
     flexGrow: 1,
     paddingHorizontal: 14,
     paddingTop: 10,
     paddingBottom: 12,
   },
-
-  commentRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-  },
-
+  commentRow: { flexDirection: "row", alignItems: "flex-start" },
   commentAvatar: {
     width: 34,
     height: 34,
@@ -5867,7 +9596,7 @@ const styles = StyleSheet.create({
     borderColor: "rgba(148,163,184,0.22)",
     marginTop: 1,
   },
-
+  defaultCommentAvatar: { alignItems: "center", justifyContent: "center" },
   commentBubble: {
     flex: 1,
     minWidth: 0,
@@ -5878,20 +9607,13 @@ const styles = StyleSheet.create({
     paddingTop: 9,
     paddingBottom: 8,
   },
-
-  commentAuthorRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    minWidth: 0,
-  },
-
+  commentAuthorRow: { flexDirection: "row", alignItems: "center", minWidth: 0 },
   commentAuthor: {
     flexShrink: 1,
     fontSize: 12.5,
     lineHeight: 17,
     fontWeight: "800",
   },
-
   commentUsername: {
     flexShrink: 1,
     marginLeft: 6,
@@ -5899,46 +9621,31 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     fontWeight: "500",
   },
-
   commentBody: {
     marginTop: 4,
     fontSize: 13.5,
     lineHeight: 19,
     fontWeight: "500",
   },
-
   commentBottomRow: {
     marginTop: 7,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-
-  commentTime: {
-    fontSize: 10.8,
-    lineHeight: 15,
-    fontWeight: "500",
-  },
-
-  commentReplyButton: {
-    flexDirection: "row",
-    alignItems: "center",
-  },
-
+  commentTime: { fontSize: 10.8, lineHeight: 15, fontWeight: "500" },
+  commentReplyButton: { flexDirection: "row", alignItems: "center" },
   commentReplyText: {
     marginLeft: 4,
     fontSize: 11.5,
     lineHeight: 16,
     fontWeight: "800",
   },
-
   commentLoadingState: {
-    flex: 1,
-    minHeight: 140,
+    minHeight: 190,
     alignItems: "center",
     justifyContent: "center",
   },
-
   commentStateText: {
     marginTop: 5,
     fontSize: 12,
@@ -5946,15 +9653,11 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     textAlign: "center",
   },
-
   commentEmptyState: {
-    flex: 1,
-    minHeight: 140,
+    minHeight: 190,
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 20,
   },
-
   commentEmptyIcon: {
     width: 52,
     height: 52,
@@ -5962,14 +9665,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-
   commentEmptyTitle: {
     marginTop: 10,
     fontSize: 15,
     lineHeight: 20,
     fontWeight: "800",
   },
-
   replyingBar: {
     minHeight: 40,
     paddingHorizontal: 16,
@@ -5978,7 +9679,6 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     borderTopWidth: 1,
   },
-
   replyingBarTextWrap: {
     flex: 1,
     minWidth: 0,
@@ -5986,24 +9686,21 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
   },
-
   replyingBarText: {
     marginLeft: 6,
     fontSize: 11.5,
     lineHeight: 16,
     fontWeight: "700",
   },
-
   commentComposer: {
-    minHeight: 60,
+    minHeight: 74,
     paddingHorizontal: 12,
-    paddingTop: 8,
-    paddingBottom: 8,
+    paddingTop: 9,
+    paddingBottom: 11,
     borderTopWidth: 1,
     flexDirection: "row",
     alignItems: "flex-end",
   },
-
   commentInput: {
     flex: 1,
     minHeight: 44,
@@ -6016,7 +9713,6 @@ const styles = StyleSheet.create({
     lineHeight: 19,
     fontWeight: "500",
   },
-
   commentSend: {
     width: 44,
     height: 44,
@@ -6025,6 +9721,110 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+
+  likesSheet: {
+    maxHeight: "78%",
+    minHeight: 320,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingHorizontal: 16,
+    paddingTop: 9,
+    overflow: "hidden",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: 0,
+    borderColor: "rgba(128,128,128,0.18)",
+  },
+  likesSheetHeader: {
+    minHeight: 58,
+    flexDirection: "row",
+    alignItems: "center",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingBottom: 9,
+  },
+  likesSheetTitle: { fontSize: 16, lineHeight: 21, fontWeight: "800" },
+  likesSheetSubtitle: {
+    marginTop: 2,
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: "500",
+  },
+  reactionSheetClose: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 10,
+  },
+  reactionFilterList: {
+    alignItems: "center",
+    gap: 7,
+    paddingTop: 11,
+    paddingBottom: 11,
+    paddingRight: 3,
+  },
+  reactionFilterChip: {
+    height: 34,
+    minWidth: 48,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    borderRadius: 17,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  reactionFilterAllText: { fontSize: 11.5, lineHeight: 15, fontWeight: "800" },
+  reactionFilterCount: { fontSize: 11.5, lineHeight: 15, fontWeight: "700" },
+  likesListContent: { paddingTop: 2, paddingBottom: 12 },
+  likesPersonRow: {
+    minHeight: 58,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  likesPersonAvatar: { width: 38, height: 38, borderRadius: 19 },
+  likesPersonName: { fontSize: 13, lineHeight: 17, fontWeight: "700" },
+  likesPersonUsername: {
+    marginTop: 1,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: "500",
+  },
+  reactionPersonBadge: {
+    width: 31,
+    height: 31,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 4,
+  },
+  likesLoadingState: {
+    minHeight: 72,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  likesEmptyState: {
+    minHeight: 170,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 28,
+    gap: 9,
+  },
+  likesEmptyText: {
+    textAlign: "center",
+    fontSize: 12.5,
+    lineHeight: 19,
+    fontWeight: "500",
+  },
+  likesLoadMore: {
+    minHeight: 42,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  likesLoadMoreText: { fontSize: 12.5, lineHeight: 17, fontWeight: "800" },
 
   postFooter: {
     minHeight: 46,

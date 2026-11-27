@@ -18,6 +18,7 @@ type NavItem = {
   key: string;
   label: string;
   icon: keyof typeof Ionicons.glyphMap;
+  activeIcon?: keyof typeof Ionicons.glyphMap;
   route?: string;
 };
 
@@ -57,12 +58,14 @@ const NAV_ITEMS: NavItem[] = [
     key: "messages",
     label: "Messages",
     icon: "chatbubbles-outline",
+    activeIcon: "chatbubbles",
     route: "/(app)/(tabs)/messages",
   },
   {
     key: "discover",
     label: "Discover",
     icon: "compass-outline",
+    activeIcon: "compass",
     route: "/(app)/(tabs)/discover",
   },
   {
@@ -74,12 +77,14 @@ const NAV_ITEMS: NavItem[] = [
     key: "for-you",
     label: "For You",
     icon: "home-outline",
+    activeIcon: "home",
     route: "/(app)/(tabs)/for-you",
   },
   {
     key: "profile",
     label: "Profile",
     icon: "person-outline",
+    activeIcon: "person",
     route: "/(app)/(tabs)/profile",
   },
 ];
@@ -212,9 +217,9 @@ export default function AppBottomNav() {
                   style={styles.item}
                 >
                   <Ionicons
-                    name={item.icon}
+                    name={active ? (item.activeIcon ?? item.icon) : item.icon}
                     size={19}
-                    color={active ? colors.primary : colors.textSecondary}
+                    color={active ? colors.primary : colors.textPrimary}
                   />
 
                   <Text

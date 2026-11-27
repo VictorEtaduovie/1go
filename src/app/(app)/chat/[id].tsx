@@ -36,9 +36,11 @@ import {
 } from "expo-camera";
 import * as Clipboard from "expo-clipboard";
 import * as FileSystem from "expo-file-system/legacy";
+import { File } from "expo-file-system";
 import * as IntentLauncher from "expo-intent-launcher";
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
+import * as ImageManipulator from "expo-image-manipulator";
 import * as Location from "expo-location";
 import * as Sharing from "expo-sharing";
 import {
@@ -59,6 +61,15 @@ import {
 
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
+import ChatWallpaper from "@/components/chat/ChatWallpaper";
+
+// Message bubbles can use a custom per-chat accent colour for `primary`.
+// All other values continue to come from the active light/dark theme.
+type MessageBubbleColors = Omit<ThemeColors, "primary"> & {
+  primary: string;
+};
+
+type TimeFormatPreference = "12h" | "24h";
 
 type Profile = {
   id: string;
@@ -101,6 +112,7 @@ type Message = {
   body: string | null;
   media_url: string | null;
   created_at: string;
+  delivered_at: string | null;
   read_at: string | null;
   meta: PrivateMeta;
   sender?: Profile | null;
@@ -181,7 +193,6 @@ const MAX_MESSAGES = 300;
 const CACHE_LIMIT = 20;
 const META_MARKER = "\u20631GO_PRIVATE_META:";
 const META_SEPARATOR = "\u2063";
-const FALLBACK_AVATAR = require("@/assets/images/icon.png");
 const PROFILE_STORAGE_BUCKET = "profile-media";
 const PROFILE_SIGNED_URL_SECONDS = 60 * 60;
 
@@ -347,10 +358,11 @@ function displayBody(message: Message) {
   return message.body || "";
 }
 
-function formatTime(value: string) {
+function formatTime(value: string, timeFormat: TimeFormatPreference) {
   return new Date(value).toLocaleTimeString([], {
-    hour: "2-digit",
+    hour: timeFormat === "24h" ? "2-digit" : "numeric",
     minute: "2-digit",
+    hour12: timeFormat === "12h",
   });
 }
 
@@ -443,6 +455,152 @@ function getSafeAttachmentName(fileName: string, mimeType: string) {
   return `${cleaned}${knownExtension ? `.${knownExtension}` : ".bin"}`;
 }
 
+const CHAT_IMAGE_MAX_DIMENSION = 2048;
+const CHAT_IMAGE_QUALITY = 0.88;
+const CHAT_VIDEO_MAX_DIMENSION = 1280;
+const CHAT_VIDEO_BITRATE = 2_000_000;
+
+function inferImageMimeType(uri: string, suppliedMimeType?: string | null) {
+  const supplied = suppliedMimeType?.trim().toLowerCase();
+  if (supplied?.startsWith("image/")) return supplied;
+
+  const cleanUri = uri.split(/[?#]/, 1)[0].toLowerCase();
+  if (cleanUri.endsWith(".png")) return "image/png";
+  if (cleanUri.endsWith(".webp")) return "image/webp";
+  if (cleanUri.endsWith(".gif")) return "image/gif";
+  if (cleanUri.endsWith(".heic")) return "image/heic";
+  if (cleanUri.endsWith(".heif")) return "image/heif";
+  return "image/jpeg";
+}
+
+function imageExtensionForMimeType(mimeType: string) {
+  const normalized = mimeType.toLowerCase();
+  if (normalized.includes("png")) return "png";
+  if (normalized.includes("webp")) return "webp";
+  if (normalized.includes("gif")) return "gif";
+  return "jpg";
+}
+
+/**
+ * Applies the established 1Go image policy to chat photos and chat wallpapers:
+ * 2048 px maximum on the longest edge, JPEG/WebP quality 88%, lossless PNG,
+ * animated GIF passthrough, and the original-file fallback on processing errors.
+ */
+async function optimizeChatImageForUpload(
+  asset: MediaAsset,
+): Promise<MediaAsset> {
+  const originalMimeType = inferImageMimeType(asset.uri, asset.mimeType);
+
+  // Keep animated GIFs intact; a still-image encoder would remove animation.
+  if (originalMimeType.includes("gif")) {
+    return { ...asset, mimeType: originalMimeType };
+  }
+
+  const longestEdge = Math.max(asset.width || 0, asset.height || 0);
+  const actions: ImageManipulator.Action[] = [];
+  if (longestEdge > CHAT_IMAGE_MAX_DIMENSION) {
+    if ((asset.width || 0) >= (asset.height || 0)) {
+      actions.push({ resize: { width: CHAT_IMAGE_MAX_DIMENSION } });
+    } else {
+      actions.push({ resize: { height: CHAT_IMAGE_MAX_DIMENSION } });
+    }
+  }
+
+  const format = originalMimeType.includes("png")
+    ? ImageManipulator.SaveFormat.PNG
+    : originalMimeType.includes("webp")
+      ? ImageManipulator.SaveFormat.WEBP
+      : ImageManipulator.SaveFormat.JPEG;
+
+  try {
+    const optimized = await ImageManipulator.manipulateAsync(
+      asset.uri,
+      actions,
+      {
+        format,
+        compress:
+          format === ImageManipulator.SaveFormat.PNG ? 1 : CHAT_IMAGE_QUALITY,
+      },
+    );
+
+    const mimeType =
+      format === ImageManipulator.SaveFormat.PNG
+        ? "image/png"
+        : format === ImageManipulator.SaveFormat.WEBP
+          ? "image/webp"
+          : "image/jpeg";
+
+    return {
+      ...asset,
+      uri: optimized.uri,
+      mimeType,
+      width: optimized.width,
+      height: optimized.height,
+    };
+  } catch (error) {
+    console.warn(
+      "[1Go Media] Chat image optimization failed; using original:",
+      error,
+    );
+    return { ...asset, mimeType: originalMimeType };
+  }
+}
+
+function inferVideoMimeType(uri: string, suppliedMimeType?: string | null) {
+  const supplied = suppliedMimeType?.trim().toLowerCase();
+  if (supplied?.includes("quicktime")) return "video/quicktime";
+  if (supplied?.includes("webm")) return "video/webm";
+  if (supplied?.startsWith("video/")) return "video/mp4";
+  const cleanUri = uri.split(/[?#]/, 1)[0].toLowerCase();
+  if (cleanUri.endsWith(".mov")) return "video/quicktime";
+  if (cleanUri.endsWith(".webm")) return "video/webm";
+  return "video/mp4";
+}
+
+/**
+ * Compresses picked and camera-recorded chat videos on both Android and iOS.
+ * The output is capped at a 1280 px longest edge (720p landscape equivalent)
+ * using H.264/AAC encoding at a target video bitrate of 2 Mbps. Metadata is
+ * stripped for privacy. If native compression fails, the original is retained
+ * so a compression problem does not prevent the user from sending the video.
+ */
+async function optimizeChatVideoForUpload(
+  uri: string,
+  suppliedMimeType?: string | null,
+): Promise<{ uri: string; mimeType: string; compressed: boolean }> {
+  const originalMimeType = inferVideoMimeType(uri, suppliedMimeType);
+
+  try {
+    // Load the native compressor only when video compression is requested.
+    // This prevents a missing NitroModules native implementation from
+    // crashing Expo Router while it is importing this chat screen.
+    const { Video: VideoCompressor } = await import("react-native-compressor");
+    const optimizedUri = await VideoCompressor.compress(uri, {
+      compressionMethod: "manual",
+      maxSize: CHAT_VIDEO_MAX_DIMENSION,
+      bitrate: CHAT_VIDEO_BITRATE,
+      minimumFileSizeForCompress: 0,
+      preserveMetadata: false,
+    });
+
+    if (!optimizedUri) {
+      throw new Error("The video compressor returned an empty file path.");
+    }
+
+    return {
+      uri: optimizedUri,
+      mimeType: "video/mp4",
+      compressed: true,
+    };
+  } catch (error) {
+    console.warn(
+      "[1Go Media] Chat video compression failed; using original:",
+      error,
+    );
+    return { uri, mimeType: originalMimeType, compressed: false };
+  }
+}
+
 function formatCallElapsed(totalSeconds: number): string {
   const safeSeconds = Math.max(0, Math.floor(totalSeconds || 0));
   const hours = Math.floor(safeSeconds / 3600);
@@ -515,6 +673,7 @@ function normalizeMessage(row: any, profile?: Profile | null): Message {
     body: decoded.body,
     media_url: row.media_url ?? null,
     created_at: row.created_at,
+    delivered_at: row.delivered_at ?? null,
     read_at: row.read_at ?? null,
     meta: decoded.meta,
     sender: profile ?? null,
@@ -584,21 +743,54 @@ async function signMedia(value: string | null) {
   return data.signedUrl;
 }
 
-async function uploadBinary(uri: string, path: string, contentType: string) {
-  // Fetching the picker/recorder URI works with Android content/file URIs and
-  // avoids FileSystemFile.bytes failures from the newer Expo File API.
-  let arrayBuffer: ArrayBuffer;
-  try {
-    const response = await fetch(uri);
-    arrayBuffer = await response.arrayBuffer();
-  } catch (error: any) {
-    throw new Error(
-      error?.message || "The selected file could not be read from this device.",
-    );
+async function uploadBinary(
+  uri: string,
+  path: string,
+  contentType: string,
+  minimumBytes = 1,
+) {
+  if (!uri) {
+    throw new Error("The selected file has no local URI.");
   }
 
-  if (!arrayBuffer.byteLength) {
-    throw new Error("The selected file appears to be empty or unavailable.");
+  let arrayBuffer: ArrayBuffer | null = null;
+  let fileReadError: unknown = null;
+
+  // Match the working room-chat upload flow: read the actual native file
+  // with Expo's File API before uploading it to Supabase Storage.
+  try {
+    const localFile = new File(uri);
+    arrayBuffer = await localFile.arrayBuffer();
+  } catch (error) {
+    fileReadError = error;
+  }
+
+  // Some Android content:// providers are exposed more reliably through fetch.
+  // Keep this fallback, but never upload an empty response.
+  if (!arrayBuffer?.byteLength) {
+    try {
+      const response = await fetch(uri);
+      if (!response.ok) {
+        throw new Error(`Local file read failed (${response.status}).`);
+      }
+      const fallbackBuffer = await response.arrayBuffer();
+      if (fallbackBuffer.byteLength) arrayBuffer = fallbackBuffer;
+    } catch (fallbackError: any) {
+      if (!arrayBuffer?.byteLength) {
+        const reason =
+          fallbackError?.message ||
+          (fileReadError instanceof Error ? fileReadError.message : "");
+        throw new Error(
+          reason || "The selected file could not be read from this device.",
+        );
+      }
+    }
+  }
+
+  if (!arrayBuffer?.byteLength || arrayBuffer.byteLength < minimumBytes) {
+    throw new Error(
+      `The selected file is empty or incomplete (${arrayBuffer?.byteLength || 0} bytes).`,
+    );
   }
 
   const { error } = await supabase.storage
@@ -616,35 +808,134 @@ function AudioBubble({
   uri,
   own,
   colors,
+  fallbackDuration = 0,
 }: {
   uri: string;
   own: boolean;
-  colors: ThemeColors;
+  colors: MessageBubbleColors;
+  fallbackDuration?: number;
 }) {
   const player = useAudioPlayer(uri || null, {
-    updateInterval: 250,
+    updateInterval: 100,
     downloadFirst: true,
   });
   const status = useAudioPlayerStatus(player);
-  const duration = status.duration || 0;
-  const current = Math.min(
-    status.currentTime || 0,
+
+  const duration = Math.max(
+    Number(status.duration || 0),
+    Number(fallbackDuration || 0),
+  );
+  const currentTime = Math.min(
+    Math.max(0, Number(status.currentTime || 0)),
     duration || Number.MAX_SAFE_INTEGER,
   );
-  const progress = duration > 0 ? Math.min(1, current / duration) : 0;
-  const fmt = (seconds: number) => {
-    const total = Math.max(0, Math.floor(seconds));
-    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubTime, setScrubTime] = useState(0);
+  const trackRef = useRef<View | null>(null);
+  const trackPageX = useRef(0);
+  const trackWidth = useRef(0);
+  const durationRef = useRef(duration);
+  const playingRef = useRef(Boolean(status.playing));
+  const wasPlayingBeforeScrub = useRef(false);
+
+  durationRef.current = duration;
+  playingRef.current = Boolean(status.playing);
+
+  const displayedTime = isScrubbing ? scrubTime : currentTime;
+  const progress =
+    duration > 0 ? Math.max(0, Math.min(1, displayedTime / duration)) : 0;
+
+  const formatSeconds = (value: number) => {
+    const safe = Math.max(0, Math.floor(Number(value) || 0));
+    return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, "0")}`;
   };
+
+  const getTimeFromPageX = useCallback((pageX: number) => {
+    const width = trackWidth.current;
+    const totalDuration = durationRef.current;
+    if (width <= 0 || totalDuration <= 0) return 0;
+    const relativeX = Math.max(0, Math.min(width, pageX - trackPageX.current));
+    return (relativeX / width) * totalDuration;
+  }, []);
+
+  const updateScrubPreview = useCallback(
+    (pageX: number) => {
+      setScrubTime(getTimeFromPageX(pageX));
+    },
+    [getTimeFromPageX],
+  );
+
+  const finishScrubbing = useCallback(
+    (pageX: number) => {
+      const nextTime = getTimeFromPageX(pageX);
+      setScrubTime(nextTime);
+      setIsScrubbing(false);
+      if (durationRef.current <= 0) return;
+
+      void player
+        .seekTo(nextTime)
+        .then(() => {
+          if (wasPlayingBeforeScrub.current) player.play();
+        })
+        .catch((error) => {
+          console.warn("[1Go Audio] Could not seek private voice note:", error);
+        });
+    },
+    [getTimeFromPageX, player],
+  );
+
+  const seekResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => durationRef.current > 0,
+        onMoveShouldSetPanResponder: () => durationRef.current > 0,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (event) => {
+          wasPlayingBeforeScrub.current = playingRef.current;
+          setIsScrubbing(true);
+          trackRef.current?.measureInWindow((x, _y, width) => {
+            trackPageX.current = x;
+            trackWidth.current = width;
+            updateScrubPreview(event.nativeEvent.pageX);
+          });
+        },
+        onPanResponderMove: (_event, gestureState) => {
+          updateScrubPreview(gestureState.moveX);
+        },
+        onPanResponderRelease: (_event, gestureState) => {
+          finishScrubbing(gestureState.moveX);
+        },
+        onPanResponderTerminate: (_event, gestureState) => {
+          finishScrubbing(gestureState.moveX);
+        },
+      }),
+    [finishScrubbing, updateScrubPreview],
+  );
+
+  const togglePlayback = useCallback(async () => {
+    if (status.playing) {
+      player.pause();
+      return;
+    }
+
+    try {
+      await setAudioModeAsync({
+        playsInSilentMode: true,
+        allowsRecording: false,
+      });
+
+      const hasFinished =
+        Boolean(status.didJustFinish) ||
+        (duration > 0 && currentTime >= duration - 0.15);
+      if (hasFinished) await player.seekTo(0);
+      player.play();
+    } catch (error) {
+      console.warn("[1Go Audio] Could not start private voice note:", error);
+    }
+  }, [currentTime, duration, player, status.didJustFinish, status.playing]);
+
   return (
-    <Pressable
-      onPress={() => {
-        if (status.playing) player.pause();
-        else {
-          if (duration > 0 && current >= duration - 0.25) void player.seekTo(0);
-          player.play();
-        }
-      }}
+    <View
       style={[
         styles.audioBubble,
         {
@@ -653,7 +944,12 @@ function AudioBubble({
         },
       ]}
     >
-      <View
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={
+          status.playing ? "Pause voice note" : "Play voice note"
+        }
+        onPress={() => void togglePlayback()}
         style={[
           styles.audioPlay,
           {
@@ -666,50 +962,106 @@ function AudioBubble({
         <Ionicons
           name={status.playing ? "pause" : "play"}
           size={15}
-          color={own ? "#fff" : colors.primary}
+          color={own ? "#FFFFFF" : colors.primary}
         />
-      </View>
-      <View style={styles.audioContent}>
+      </Pressable>
+
+      <View style={[styles.audioContent, { flex: 1, minWidth: 0 }]}>
         <View style={styles.audioTitleLine}>
           <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
             style={[
               styles.audioTitle,
-              { color: own ? "#fff" : colors.textPrimary },
+              {
+                color: own ? "#FFFFFF" : colors.textPrimary,
+                flex: 1,
+                flexShrink: 1,
+                minWidth: 0,
+              },
             ]}
           >
             Voice message
           </Text>
           <Text
+            numberOfLines={1}
             style={[
               styles.audioTime,
-              { color: own ? "rgba(255,255,255,.8)" : colors.textSecondary },
+              {
+                flexShrink: 0,
+                marginLeft: 6,
+                minWidth: 54,
+                textAlign: "right",
+                color: own ? "rgba(255,255,255,.82)" : colors.textSecondary,
+                fontVariant: ["tabular-nums"],
+              },
             ]}
           >
-            {fmt(status.playing || current > 0 ? current : duration)}
+            {formatSeconds(displayedTime)} / {formatSeconds(duration)}
           </Text>
         </View>
+
         <View
-          style={[
-            styles.audioTrack,
-            {
+          ref={trackRef}
+          onLayout={(event) => {
+            trackWidth.current = event.nativeEvent.layout.width;
+            trackRef.current?.measureInWindow((x, _y, width) => {
+              trackPageX.current = x;
+              trackWidth.current = width;
+            });
+          }}
+          {...seekResponder.panHandlers}
+          accessibilityRole="adjustable"
+          accessibilityLabel="Voice note playback position"
+          accessibilityValue={{
+            min: 0,
+            max: Math.round(duration),
+            now: Math.round(displayedTime),
+            text: `${formatSeconds(displayedTime)} of ${formatSeconds(duration)}`,
+          }}
+          style={{
+            height: 24,
+            marginTop: 1,
+            justifyContent: "center",
+          }}
+        >
+          <View
+            pointerEvents="none"
+            style={{
+              height: 4,
+              borderRadius: 4,
               backgroundColor: own
                 ? "rgba(255,255,255,.25)"
                 : colors.disabledBackground,
-            },
-          ]}
-        >
+              overflow: "visible",
+            }}
+          >
+            <View
+              style={{
+                width: `${progress * 100}%`,
+                height: 4,
+                borderRadius: 4,
+                backgroundColor: own ? "#FFFFFF" : colors.primary,
+              }}
+            />
+          </View>
           <View
-            style={[
-              styles.audioFill,
-              {
-                width: `${Math.max(progress * 100, status.playing ? 4 : 0)}%`,
-                backgroundColor: own ? "#fff" : colors.primary,
-              },
-            ]}
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: `${progress * 100}%`,
+              width: 10,
+              height: 10,
+              marginLeft: -5,
+              borderRadius: 5,
+              backgroundColor: own ? "#FFFFFF" : colors.primary,
+              borderWidth: 2,
+              borderColor: own ? colors.primary : colors.surface,
+            }}
           />
         </View>
       </View>
-    </Pressable>
+    </View>
   );
 }
 
@@ -720,7 +1072,7 @@ function VideoBubble({
 }: {
   uri: string;
   own: boolean;
-  colors: ThemeColors;
+  colors: MessageBubbleColors;
 }) {
   const player = useVideoPlayer(uri);
   return (
@@ -760,6 +1112,8 @@ const MessageBubble = memo(function MessageBubble({
   item,
   own,
   colors,
+  themePrimaryColor,
+  timeFormat,
   mediaUrl,
   onLongPress,
   onReply,
@@ -769,7 +1123,9 @@ const MessageBubble = memo(function MessageBubble({
 }: {
   item: Message;
   own: boolean;
-  colors: ThemeColors;
+  colors: MessageBubbleColors;
+  themePrimaryColor: string;
+  timeFormat: TimeFormatPreference;
   mediaUrl: string | null;
   onLongPress: (item: Message) => void;
   onReply: (item: Message) => void;
@@ -971,7 +1327,17 @@ const MessageBubble = memo(function MessageBubble({
           </Pressable>
         ) : item.message_type === "audio" ? (
           mediaUrl ? (
-            <AudioBubble uri={mediaUrl} own={own} colors={colors} />
+            <AudioBubble
+              uri={mediaUrl}
+              own={own}
+              colors={colors}
+              fallbackDuration={Number(
+                item.meta.payload?.audioDurationSeconds ??
+                  item.meta.payload?.durationSeconds ??
+                  item.meta.payload?.duration ??
+                  0,
+              )}
+            />
           ) : (
             <View
               style={[
@@ -1200,19 +1566,17 @@ const MessageBubble = memo(function MessageBubble({
               },
             ]}
           >
-            {formatTime(item.created_at)}
+            {formatTime(item.created_at, timeFormat)}
           </Text>
           {own ? (
             <Ionicons
-              name={item.read_at ? "checkmark-done" : "checkmark"}
-              size={14}
-              color={
-                item.read_at
-                  ? "#8EE8FF"
-                  : own
-                    ? "rgba(255,255,255,.72)"
-                    : colors.textSecondary
+              name={
+                item.read_at || item.delivered_at
+                  ? "checkmark-done-outline"
+                  : "checkmark-outline"
               }
+              size={15}
+              color={item.read_at ? themePrimaryColor : colors.textSecondary}
             />
           ) : null}
         </View>
@@ -1258,6 +1622,7 @@ export default function PrivateChatScreen() {
   const { width: screenWidth } = useWindowDimensions();
   const { id } = useLocalSearchParams<{ id: string }>();
   const chatId = Array.isArray(id) ? id[0] : id;
+  const [timeFormat, setTimeFormat] = useState<TimeFormatPreference>("12h");
 
   const [chat, setChat] = useState<Chat | null>(null);
   const [otherPerson, setOtherPerson] = useState<Profile | null>(null);
@@ -1267,10 +1632,33 @@ export default function PrivateChatScreen() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
   const [messageText, setMessageText] = useState("");
+  const [otherActivity, setOtherActivity] = useState<
+    "typing" | "recording" | null
+  >(null);
+  const otherActivityTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const [viewEyeVisible, setViewEyeVisible] = useState(false);
+  const viewEyeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const viewEyeOpacity = useRef(new Animated.Value(0)).current;
+  const viewEyeOffsetY = useRef(new Animated.Value(-3)).current;
+  const viewEyePupilX = useRef(new Animated.Value(0)).current;
+  const viewEyeScaleY = useRef(new Animated.Value(1)).current;
+  const chatScreenFocusedRef = useRef(false);
+  const viewAnnouncementSentForFocusRef = useRef(false);
+  const typingIdleTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const recordingActivityHeartbeatRef = useRef<ReturnType<
+    typeof setInterval
+  > | null>(null);
+  const outgoingActivityRef = useRef<"idle" | "typing" | "recording">("idle");
+  const lastActivityBroadcastAtRef = useRef(0);
   const [sending, setSending] = useState(false);
   const [recording, setRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const recordingStartedAt = useRef<number | null>(null);
+  const recorderActionInProgress = useRef(false);
   const [cameraVisible, setCameraVisible] = useState(false);
   const [cameraMode, setCameraMode] = useState<"photo" | "video">("photo");
   const [cameraFacing, setCameraFacing] = useState<"front" | "back">("back");
@@ -1350,8 +1738,12 @@ export default function PrivateChatScreen() {
   const [blockedByThem, setBlockedByThem] = useState(false);
   const [themeVisible, setThemeVisible] = useState(false);
   const [chatAccent, setChatAccent] = useState<string | null>(null);
-  const messageColors = useMemo(
-    () => ({ ...colors, primary: chatAccent || colors.primary }),
+  const messageColors = useMemo<MessageBubbleColors>(
+    () =>
+      ({
+        ...colors,
+        primary: chatAccent ?? colors.primary,
+      }) as MessageBubbleColors,
     [colors, chatAccent],
   );
   const [chatBackgroundColor, setChatBackgroundColor] = useState<string | null>(
@@ -1377,8 +1769,249 @@ export default function PrivateChatScreen() {
     useMicrophonePermissions();
 
   const currentUserRef = useRef<string | null>(null);
-  const messageMapRef = useRef(new Map<string, Message>());
+  const messageEventsDuringLoadRef = useRef(new Map<string, Message>());
+  const initialMessagesLoadedRef = useRef(false);
   const channelRef = useRef<any>(null);
+
+  const publishChatViewed = useCallback(() => {
+    const channel = channelRef.current;
+    const userId = currentUserRef.current;
+    if (
+      !chatId ||
+      !userId ||
+      !channel ||
+      !chatScreenFocusedRef.current ||
+      viewAnnouncementSentForFocusRef.current
+    ) {
+      return;
+    }
+
+    viewAnnouncementSentForFocusRef.current = true;
+    void channel
+      .send({
+        type: "broadcast",
+        event: "private_chat_viewed",
+        payload: { user_id: userId, sent_at: Date.now() },
+      })
+      .then((result: unknown) => {
+        if (result === "error" || result === "timed out") {
+          console.warn("[1Go] Private chat view broadcast failed:", result);
+        }
+      })
+      .catch((error: unknown) => {
+        console.warn("[1Go] Private chat view broadcast failed:", error);
+      });
+  }, [chatId]);
+
+  const publishPrivateReadReceipt = useCallback(
+    (messageIds: string[], readAt: string) => {
+      const channel = channelRef.current;
+      const userId = currentUserRef.current;
+      const uniqueIds = Array.from(new Set(messageIds.filter(Boolean)));
+      if (!channel || !userId || !uniqueIds.length) return;
+
+      void channel
+        .send({
+          type: "broadcast",
+          event: "private_message_read_receipt",
+          payload: {
+            user_id: userId,
+            message_ids: uniqueIds,
+            read_at: readAt,
+            sent_at: Date.now(),
+          },
+        })
+        .then((result: unknown) => {
+          if (result === "error" || result === "timed out") {
+            console.warn(
+              "[1Go] Private read-receipt broadcast failed:",
+              result,
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          console.warn("[1Go] Private read-receipt broadcast failed:", error);
+        });
+    },
+    [],
+  );
+
+  const showPeerViewedEye = useCallback(() => {
+    if (viewEyeTimeoutRef.current) {
+      clearTimeout(viewEyeTimeoutRef.current);
+      viewEyeTimeoutRef.current = null;
+    }
+
+    viewEyeOpacity.stopAnimation();
+    viewEyeOffsetY.stopAnimation();
+    viewEyePupilX.stopAnimation();
+    viewEyeScaleY.stopAnimation();
+    viewEyeOpacity.setValue(0);
+    viewEyeOffsetY.setValue(-3);
+    viewEyePupilX.setValue(0);
+    viewEyeScaleY.setValue(1);
+    setViewEyeVisible(true);
+
+    Animated.parallel([
+      Animated.timing(viewEyeOpacity, {
+        toValue: 1,
+        duration: 125,
+        useNativeDriver: true,
+      }),
+      Animated.timing(viewEyeOffsetY, {
+        toValue: 0,
+        duration: 145,
+        useNativeDriver: true,
+      }),
+    ]).start();
+
+    Animated.sequence([
+      Animated.delay(90),
+      Animated.timing(viewEyePupilX, {
+        toValue: -4,
+        duration: 145,
+        useNativeDriver: true,
+      }),
+      Animated.timing(viewEyePupilX, {
+        toValue: 4,
+        duration: 225,
+        useNativeDriver: true,
+      }),
+      Animated.timing(viewEyePupilX, {
+        toValue: 0,
+        duration: 140,
+        useNativeDriver: true,
+      }),
+      Animated.delay(75),
+      Animated.timing(viewEyeScaleY, {
+        toValue: 0.12,
+        duration: 65,
+        useNativeDriver: true,
+      }),
+      Animated.timing(viewEyeScaleY, {
+        toValue: 1,
+        duration: 105,
+        useNativeDriver: true,
+      }),
+      Animated.delay(75),
+      Animated.timing(viewEyeScaleY, {
+        toValue: 0.12,
+        duration: 55,
+        useNativeDriver: true,
+      }),
+      Animated.timing(viewEyeScaleY, {
+        toValue: 1,
+        duration: 95,
+        useNativeDriver: true,
+      }),
+    ]).start();
+
+    viewEyeTimeoutRef.current = setTimeout(() => {
+      viewEyeTimeoutRef.current = null;
+      Animated.parallel([
+        Animated.timing(viewEyeOpacity, {
+          toValue: 0,
+          duration: 175,
+          useNativeDriver: true,
+        }),
+        Animated.timing(viewEyeOffsetY, {
+          toValue: -3,
+          duration: 175,
+          useNativeDriver: true,
+        }),
+      ]).start(({ finished }) => {
+        if (finished) setViewEyeVisible(false);
+      });
+    }, 1450);
+  }, [viewEyeOffsetY, viewEyeOpacity, viewEyePupilX, viewEyeScaleY]);
+
+  const publishChatActivity = useCallback(
+    (activity: "idle" | "typing" | "recording", force = false) => {
+      const userId = currentUserRef.current;
+      const channel = channelRef.current;
+      if (!chatId || !userId || !channel) return;
+
+      if (activity === "idle" && outgoingActivityRef.current === "idle") {
+        return;
+      }
+
+      const now = Date.now();
+      if (
+        !force &&
+        activity === outgoingActivityRef.current &&
+        now - lastActivityBroadcastAtRef.current < 1800
+      ) {
+        return;
+      }
+
+      outgoingActivityRef.current = activity;
+      lastActivityBroadcastAtRef.current = now;
+      void channel
+        .send({
+          type: "broadcast",
+          event: "private_chat_activity",
+          payload: {
+            user_id: userId,
+            activity,
+            sent_at: now,
+          },
+        })
+        .then((result: unknown) => {
+          if (result === "error" || result === "timed out") {
+            console.warn(
+              "[1Go] Private chat activity broadcast failed:",
+              result,
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          console.warn("[1Go] Private chat activity broadcast failed:", error);
+        });
+    },
+    [chatId],
+  );
+
+  const handleComposerTextChange = useCallback(
+    (value: string) => {
+      setMessageText(value);
+      if (typingIdleTimeoutRef.current) {
+        clearTimeout(typingIdleTimeoutRef.current);
+        typingIdleTimeoutRef.current = null;
+      }
+
+      if (!value.trim()) {
+        publishChatActivity("idle", true);
+        return;
+      }
+
+      publishChatActivity("typing");
+      typingIdleTimeoutRef.current = setTimeout(() => {
+        typingIdleTimeoutRef.current = null;
+        publishChatActivity("idle", true);
+      }, 2400);
+    },
+    [publishChatActivity],
+  );
+
+  const updateMessagesAndCache = useCallback(
+    (updater: (current: Message[]) => Message[]) => {
+      setMessages((current) => {
+        const next = updater(current);
+        if (chatId) {
+          const cached = cache.get(chatId);
+          if (cached) {
+            cache.set(chatId, {
+              ...cached,
+              messages: next,
+              savedAt: Date.now(),
+            });
+          }
+        }
+        return next;
+      });
+    },
+    [chatId],
+  );
 
   useEffect(() => {
     if (!activeCall) {
@@ -1462,28 +2095,56 @@ export default function PrivateChatScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      let active = true;
+      chatScreenFocusedRef.current = true;
+      viewAnnouncementSentForFocusRef.current = false;
+      publishChatViewed();
+      void (async () => {
+        try {
+          const { data, error } = await supabase.auth.getUser();
+          if (error) throw error;
+          if (active) {
+            setTimeFormat(
+              data.user?.user_metadata?.time_format === "24h" ? "24h" : "12h",
+            );
+          }
+        } catch (error) {
+          console.warn(
+            "[1Go] Private chat time format preference unavailable:",
+            error,
+          );
+        }
+      })();
+
       const sub = BackHandler.addEventListener("hardwareBackPress", () => {
         handleBack();
         return true;
       });
-      return () => sub.remove();
-    }, [handleBack]),
+      return () => {
+        active = false;
+        chatScreenFocusedRef.current = false;
+        viewAnnouncementSentForFocusRef.current = false;
+        sub.remove();
+      };
+    }, [handleBack, publishChatViewed]),
   );
 
-  const mergeMessages = useCallback((incoming: Message[]) => {
-    setMessages((current) => {
-      const map = new Map(current.map((item) => [item.id, item]));
-      for (const item of incoming) map.set(item.id, item);
-      const next = [...map.values()]
-        .sort(
-          (a, b) =>
-            new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
-        )
-        .slice(-MAX_MESSAGES);
-      messageMapRef.current = new Map(next.map((item) => [item.id, item]));
-      return next;
-    });
-  }, []);
+  const mergeMessages = useCallback(
+    (incoming: Message[]) => {
+      updateMessagesAndCache((current) => {
+        const map = new Map(current.map((item) => [item.id, item]));
+        for (const item of incoming) map.set(item.id, item);
+        return [...map.values()]
+          .sort(
+            (a, b) =>
+              new Date(a.created_at).getTime() -
+              new Date(b.created_at).getTime(),
+          )
+          .slice(-MAX_MESSAGES);
+      });
+    },
+    [updateMessagesAndCache],
+  );
 
   const hydrateMedia = useCallback(async (items: Message[]) => {
     const mediaItems = items.filter(
@@ -1509,12 +2170,14 @@ export default function PrivateChatScreen() {
   const loadChat = useCallback(
     async (background = false) => {
       if (!chatId) return;
+      initialMessagesLoadedRef.current = false;
+      messageEventsDuringLoadRef.current.clear();
       const cached = cache.get(chatId);
       if (cached) {
         setChat(cached.chat);
         setOtherPerson(cached.otherPerson);
         setOtherAvatarUrl(cached.otherAvatarUrl);
-        setMessages(cached.messages);
+        updateMessagesAndCache(() => cached.messages);
         setLoading(false);
       } else if (!background) {
         setLoading(true);
@@ -1633,11 +2296,39 @@ export default function PrivateChatScreen() {
           })
           .filter((item) => !hiddenForMeRef.current.has(item.id));
 
+        const mergedById = new Map(normalized.map((item) => [item.id, item]));
+        for (const [
+          eventId,
+          eventMessage,
+        ] of messageEventsDuringLoadRef.current) {
+          if (hiddenForMeRef.current.has(eventId)) {
+            mergedById.delete(eventId);
+            continue;
+          }
+          const eventSender =
+            eventMessage.sender ??
+            memberProfiles.find(
+              (profile) => profile.id === eventMessage.sender_id,
+            ) ??
+            null;
+          mergedById.set(eventId, { ...eventMessage, sender: eventSender });
+        }
+        initialMessagesLoadedRef.current = true;
+        messageEventsDuringLoadRef.current.clear();
+        const visibleMessages = [...mergedById.values()]
+          .filter((item) => !hiddenForMeRef.current.has(item.id))
+          .sort(
+            (a, b) =>
+              new Date(a.created_at).getTime() -
+              new Date(b.created_at).getTime(),
+          )
+          .slice(-MAX_MESSAGES);
+
         const visibleCache = {
           chat: chatValue,
           otherPerson: other,
           otherAvatarUrl: resolvedOtherAvatar,
-          messages: normalized,
+          messages: visibleMessages,
           savedAt: Date.now(),
         };
         cache.set(chatId, visibleCache);
@@ -1648,20 +2339,17 @@ export default function PrivateChatScreen() {
         setOtherPerson(other);
         setOtherAvatarUrl(resolvedOtherAvatar);
         setCurrentProfile(me);
-        setMessages(normalized);
-        messageMapRef.current = new Map(
-          normalized.map((item) => [item.id, item]),
-        );
+        updateMessagesAndCache(() => visibleMessages);
         setLoading(false);
         void (async () => {
           if (!other) return;
           const signed = await resolveProfileImage(profileAvatar(other));
           if (signed) setOtherAvatarUrl(signed);
         })();
-        void hydrateMedia(normalized.slice(-80));
+        void hydrateMedia(visibleMessages.slice(-80));
         void (async () => {
           try {
-            const messageIds = normalized.map((item) => item.id);
+            const messageIds = visibleMessages.map((item) => item.id);
             if (!messageIds.length) return;
             const { data: reactionRows } = await (supabase as any)
               .from("private_message_reactions")
@@ -1679,7 +2367,7 @@ export default function PrivateChatScreen() {
             }
             setMessageReactions(reactionMap);
             if (Object.keys(reactionMap).length) {
-              setMessages((current) =>
+              updateMessagesAndCache((current) =>
                 current.map((item: Message) => {
                   const messageReactionMap = reactionMap[item.id];
                   if (!messageReactionMap) return item;
@@ -1701,7 +2389,7 @@ export default function PrivateChatScreen() {
           }
         })();
 
-        const unreadIds = normalized
+        const unreadIds = visibleMessages
           .filter(
             (item) => item.sender_id !== authenticatedUserId && !item.read_at,
           )
@@ -1709,24 +2397,39 @@ export default function PrivateChatScreen() {
         if (unreadIds.length) {
           void (async () => {
             try {
-              await (supabase as any).rpc("mark_private_messages_read", {
-                p_chat_id: chatId,
-              });
-            } catch {
-              // Read receipts never block first paint of the chat.
+              const { error: readReceiptError } = await (supabase as any).rpc(
+                "mark_private_messages_read",
+                { p_chat_id: chatId },
+              );
+
+              if (readReceiptError) {
+                console.warn(
+                  "[1Go] Could not persist private read state:",
+                  readReceiptError,
+                );
+                return;
+              }
+
+              const readAt = new Date().toISOString();
+              updateMessagesAndCache((current) =>
+                current.map((item) =>
+                  unreadIds.includes(item.id)
+                    ? {
+                        ...item,
+                        delivered_at: item.delivered_at || readAt,
+                        read_at: item.read_at || readAt,
+                      }
+                    : item,
+                ),
+              );
+              publishPrivateReadReceipt(unreadIds, readAt);
+            } catch (error) {
+              console.warn(
+                "[1Go] Could not persist private read state:",
+                error,
+              );
             }
           })();
-
-          const readAt = new Date().toISOString();
-          setMessages((current) => {
-            const next = current.map((item) =>
-              unreadIds.includes(item.id) ? { ...item, read_at: readAt } : item,
-            );
-            messageMapRef.current = new Map(
-              next.map((item) => [item.id, item]),
-            );
-            return next;
-          });
         }
       } catch (error: any) {
         console.error("[1Go] Private chat load failed:", error);
@@ -1738,10 +2441,19 @@ export default function PrivateChatScreen() {
             { label: "Back to Messages", onPress: handleBack },
           );
       } finally {
+        initialMessagesLoadedRef.current = true;
+        messageEventsDuringLoadRef.current.clear();
         if (!cached || !background) setLoading(false);
       }
     },
-    [chatId, handleBack, hydrateMedia, showNotice],
+    [
+      chatId,
+      handleBack,
+      hydrateMedia,
+      publishPrivateReadReceipt,
+      showNotice,
+      updateMessagesAndCache,
+    ],
   );
 
   useEffect(() => {
@@ -1785,6 +2497,105 @@ export default function PrivateChatScreen() {
     const channel = supabase
       .channel(`private-chat-${chatId}`)
       .on(
+        "broadcast",
+        { event: "private_chat_viewed" },
+        ({ payload }: { payload?: any }) => {
+          const senderId = payload?.user_id;
+          if (
+            !senderId ||
+            senderId === currentUserRef.current ||
+            (otherPerson?.id && senderId !== otherPerson.id)
+          ) {
+            return;
+          }
+          showPeerViewedEye();
+          const readAt = new Date().toISOString();
+          updateMessagesAndCache((current) =>
+            current.map((message) =>
+              message.sender_id === currentUserRef.current && !message.read_at
+                ? {
+                    ...message,
+                    delivered_at: message.delivered_at || readAt,
+                    read_at: readAt,
+                  }
+                : message,
+            ),
+          );
+        },
+      )
+      .on(
+        "broadcast",
+        { event: "private_message_read_receipt" },
+        ({ payload }: { payload?: any }) => {
+          const readerId = payload?.user_id;
+          if (
+            !readerId ||
+            readerId === currentUserRef.current ||
+            (otherPerson?.id && readerId !== otherPerson.id)
+          ) {
+            return;
+          }
+          const ids = Array.isArray(payload?.message_ids)
+            ? new Set(
+                payload.message_ids.filter(
+                  (id: unknown) => typeof id === "string",
+                ),
+              )
+            : new Set<string>();
+          if (!ids.size) return;
+          const readAt =
+            typeof payload?.read_at === "string" && payload.read_at
+              ? payload.read_at
+              : new Date().toISOString();
+          updateMessagesAndCache((current) =>
+            current.map((message) =>
+              ids.has(message.id) &&
+              message.sender_id === currentUserRef.current
+                ? {
+                    ...message,
+                    delivered_at: message.delivered_at || readAt,
+                    read_at: message.read_at || readAt,
+                  }
+                : message,
+            ),
+          );
+        },
+      )
+      .on(
+        "broadcast",
+        { event: "private_chat_activity" },
+        ({ payload }: { payload?: any }) => {
+          const senderId = payload?.user_id;
+          const activity = payload?.activity;
+          if (
+            !senderId ||
+            senderId === currentUserRef.current ||
+            (otherPerson?.id && senderId !== otherPerson.id)
+          ) {
+            return;
+          }
+
+          if (otherActivityTimeoutRef.current) {
+            clearTimeout(otherActivityTimeoutRef.current);
+            otherActivityTimeoutRef.current = null;
+          }
+
+          if (activity === "idle") {
+            setOtherActivity(null);
+            return;
+          }
+
+          if (activity !== "typing" && activity !== "recording") return;
+          setOtherActivity(activity);
+          // A missed stop event (for example, if the sender disconnects) must
+          // never leave a stale typing/recording indicator on screen.
+          otherActivityTimeoutRef.current = setTimeout(() => {
+            otherActivityTimeoutRef.current = null;
+            setOtherActivity(null);
+          }, 7000);
+        },
+      )
+      .on(
         "postgres_changes",
         {
           event: "INSERT",
@@ -1792,17 +2603,30 @@ export default function PrivateChatScreen() {
           table: "private_messages",
           filter: `chat_id=eq.${chatId}`,
         },
-        async (payload) => {
+        (payload) => {
           const row: any = payload.new;
           if (hiddenForMeRef.current.has(row.id)) return;
           const profile =
             row.sender_id === currentUserRef.current
               ? currentProfile
               : otherPerson;
-          let item = normalizeMessage(row, profile);
-          setMessages((current) => {
-            const existing = current.find((message) => message.id === item.id);
-            if (existing) return current;
+          const item = normalizeMessage(row, profile);
+          if (!initialMessagesLoadedRef.current) {
+            messageEventsDuringLoadRef.current.set(item.id, item);
+          }
+          updateMessagesAndCache((current) => {
+            const existingIndex = current.findIndex(
+              (message) => message.id === item.id,
+            );
+            if (existingIndex >= 0) {
+              const next = [...current];
+              next[existingIndex] = {
+                ...item,
+                sender: item.sender ?? current[existingIndex].sender,
+              };
+              return next;
+            }
+
             const optimisticIndex = current.findIndex(
               (message) =>
                 message.optimistic &&
@@ -1812,28 +2636,63 @@ export default function PrivateChatScreen() {
             );
             if (optimisticIndex >= 0) {
               const next = [...current];
-              next[optimisticIndex] = item;
+              next[optimisticIndex] = {
+                ...item,
+                sender: item.sender ?? current[optimisticIndex].sender,
+              };
               return next;
             }
-            const next = [...current, item]
+
+            return [...current, item]
               .sort(
                 (a, b) =>
                   new Date(a.created_at).getTime() -
                   new Date(b.created_at).getTime(),
               )
               .slice(-MAX_MESSAGES);
-            messageMapRef.current = new Map(
-              next.map((message) => [message.id, message]),
-            );
-            return next;
           });
-          await hydrateMedia([item]);
-          if (row.sender_id !== currentUserRef.current) {
-            const readAt = new Date().toISOString();
-            await supabase
-              .from("private_messages")
-              .update({ read_at: readAt })
-              .eq("id", row.id);
+
+          // Painting and caching the message happen before any secondary work.
+          void hydrateMedia([item]);
+          if (
+            currentUserRef.current &&
+            row.sender_id !== currentUserRef.current
+          ) {
+            void (async () => {
+              try {
+                const { error: readReceiptError } = await (supabase as any).rpc(
+                  "mark_private_messages_read",
+                  { p_chat_id: chatId },
+                );
+
+                if (readReceiptError) {
+                  console.warn(
+                    "[1Go] Could not mark incoming private message as read:",
+                    readReceiptError,
+                  );
+                  return;
+                }
+
+                const readAt = new Date().toISOString();
+                updateMessagesAndCache((current) =>
+                  current.map((message) =>
+                    message.sender_id !== currentUserRef.current
+                      ? {
+                          ...message,
+                          delivered_at: message.delivered_at || readAt,
+                          read_at: message.read_at || readAt,
+                        }
+                      : message,
+                  ),
+                );
+                publishPrivateReadReceipt([row.id], readAt);
+              } catch (error) {
+                console.warn(
+                  "[1Go] Could not mark incoming private message as read:",
+                  error,
+                );
+              }
+            })();
           }
           requestAnimationFrame(() =>
             listRef.current?.scrollToEnd({ animated: true }),
@@ -1855,13 +2714,27 @@ export default function PrivateChatScreen() {
               ? currentProfile
               : otherPerson,
           );
-          setMessages((current) => {
-            const next = current.map((message) =>
-              message.id === item.id ? item : message,
+          if (!initialMessagesLoadedRef.current) {
+            messageEventsDuringLoadRef.current.set(item.id, item);
+          }
+          updateMessagesAndCache((current) => {
+            const existingIndex = current.findIndex(
+              (message) => message.id === item.id,
             );
-            messageMapRef.current = new Map(
-              next.map((message) => [message.id, message]),
-            );
+            if (existingIndex < 0) {
+              return [...current, item]
+                .sort(
+                  (a, b) =>
+                    new Date(a.created_at).getTime() -
+                    new Date(b.created_at).getTime(),
+                )
+                .slice(-MAX_MESSAGES);
+            }
+            const next = [...current];
+            next[existingIndex] = {
+              ...item,
+              sender: item.sender ?? current[existingIndex].sender,
+            };
             return next;
           });
           if (item.meta.deleted)
@@ -1892,7 +2765,7 @@ export default function PrivateChatScreen() {
                 [row.emoji]: [...new Set([...emojiUsers, row.user_id])],
               },
             };
-            setMessages((items) =>
+            updateMessagesAndCache((items) =>
               items.map((item) =>
                 item.id === row.message_id
                   ? {
@@ -1930,7 +2803,7 @@ export default function PrivateChatScreen() {
               ...current,
               [row.message_id]: nextEmojiMap,
             };
-            setMessages((items) =>
+            updateMessagesAndCache((items) =>
               items.map((item) =>
                 item.id === row.message_id
                   ? {
@@ -1944,13 +2817,65 @@ export default function PrivateChatScreen() {
           });
         },
       )
-      .subscribe();
+      .subscribe((status, error) => {
+        if (status === "SUBSCRIBED") {
+          console.log(`[1Go] Private chat realtime connected: ${chatId}`);
+          publishChatViewed();
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          console.error(
+            `[1Go] Private chat realtime ${status.toLowerCase()}: ${chatId}`,
+            error,
+          );
+        }
+      });
     channelRef.current = channel;
     return () => {
       supabase.removeChannel(channel);
       channelRef.current = null;
     };
-  }, [chatId, currentProfile, hydrateMedia, otherPerson]);
+  }, [
+    chatId,
+    currentProfile,
+    hydrateMedia,
+    otherPerson,
+    publishChatViewed,
+    publishPrivateReadReceipt,
+    showPeerViewedEye,
+    updateMessagesAndCache,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (otherActivityTimeoutRef.current) {
+        clearTimeout(otherActivityTimeoutRef.current);
+        otherActivityTimeoutRef.current = null;
+      }
+      if (viewEyeTimeoutRef.current) {
+        clearTimeout(viewEyeTimeoutRef.current);
+        viewEyeTimeoutRef.current = null;
+      }
+      if (typingIdleTimeoutRef.current) {
+        clearTimeout(typingIdleTimeoutRef.current);
+        typingIdleTimeoutRef.current = null;
+      }
+      if (recordingActivityHeartbeatRef.current) {
+        clearInterval(recordingActivityHeartbeatRef.current);
+        recordingActivityHeartbeatRef.current = null;
+      }
+      const channel = channelRef.current;
+      const userId = currentUserRef.current;
+      if (channel && userId && outgoingActivityRef.current !== "idle") {
+        void channel
+          .send({
+            type: "broadcast",
+            event: "private_chat_activity",
+            payload: { user_id: userId, activity: "idle", sent_at: Date.now() },
+          })
+          .catch(() => undefined);
+        outgoingActivityRef.current = "idle";
+      }
+    };
+  }, [chatId]);
 
   const findActiveCall = useCallback(async () => {
     if (!currentUserId) return null;
@@ -2406,26 +3331,13 @@ export default function PrivateChatScreen() {
     scrollToMessage(searchMatches[index].id);
   }, [searchIndex, searchMatches, scrollToMessage]);
 
-  const refreshCache = useCallback(
-    (nextMessages: Message[]) => {
-      if (!chatId) return;
-      const cached = cache.get(chatId);
-      if (cached)
-        cache.set(chatId, {
-          ...cached,
-          messages: nextMessages,
-          savedAt: Date.now(),
-        });
-    },
-    [chatId],
-  );
-
   const persistMessage = useCallback(
     async (params: {
       type: string;
       body: string | null;
       mediaUrl?: string | null;
       meta?: PrivateMeta;
+      optimisticId?: string;
     }) => {
       if (!chatId || !currentUserId) throw new Error("Chat is not ready.");
       const storedBody = encodeBody(params.body || "", params.meta || {});
@@ -2439,34 +3351,42 @@ export default function PrivateChatScreen() {
           media_url: params.mediaUrl ?? null,
         })
         .select(
-          "id, chat_id, sender_id, message_type, message_body, media_url, created_at, read_at",
+          "id, chat_id, sender_id, message_type, message_body, media_url, created_at, delivered_at, read_at",
         )
         .single();
       if (error) throw error;
       const item = normalizeMessage(data, currentProfile);
-      setMessages((current) => {
+      updateMessagesAndCache((current) => {
         const exists = current.some((message) => message.id === item.id);
-        const next = exists
-          ? current
-          : [...current.filter((message) => !message.optimistic), item]
-              .sort(
-                (a, b) =>
-                  new Date(a.created_at).getTime() -
-                  new Date(b.created_at).getTime(),
-              )
-              .slice(-MAX_MESSAGES);
-        messageMapRef.current = new Map(
-          next.map((message) => [message.id, message]),
-        );
-        refreshCache(next);
-        return next;
+        if (exists) return current;
+        return [
+          ...current.filter((message) => message.id !== params.optimisticId),
+          item,
+        ]
+          .sort(
+            (a, b) =>
+              new Date(a.created_at).getTime() -
+              new Date(b.created_at).getTime(),
+          )
+          .slice(-MAX_MESSAGES);
       });
-      if (item.message_type === "audio" || item.meta.kind === "document") {
+      if (
+        item.message_type === "image" ||
+        item.message_type === "audio" ||
+        item.message_type === "video" ||
+        item.meta.kind === "document"
+      ) {
         void hydrateMedia([item]);
       }
       return item;
     },
-    [chatId, currentProfile, currentUserId, hydrateMedia, refreshCache],
+    [
+      chatId,
+      currentProfile,
+      currentUserId,
+      hydrateMedia,
+      updateMessagesAndCache,
+    ],
   );
 
   const sendText = useCallback(async () => {
@@ -2474,6 +3394,11 @@ export default function PrivateChatScreen() {
     if (!body || !chatId || !currentUserId || sending) return;
     setSending(true);
     setMessageText("");
+    if (typingIdleTimeoutRef.current) {
+      clearTimeout(typingIdleTimeoutRef.current);
+      typingIdleTimeoutRef.current = null;
+    }
+    publishChatActivity("idle", true);
     const replySnapshot = replyingTo
       ? {
           id: replyingTo.id,
@@ -2493,7 +3418,9 @@ export default function PrivateChatScreen() {
       }),
       optimistic: true,
     };
-    setMessages((current) => [...current, optimistic]);
+    updateMessagesAndCache((current) =>
+      [...current, optimistic].slice(-MAX_MESSAGES),
+    );
     setReplyingTo(null);
     requestAnimationFrame(() =>
       listRef.current?.scrollToEnd({ animated: true }),
@@ -2505,10 +3432,11 @@ export default function PrivateChatScreen() {
         meta: replySnapshot
           ? { replyToId: replySnapshot.id, replyToSnapshot: replySnapshot }
           : {},
+        optimisticId: optimistic.id,
       });
     } catch (error) {
       console.error("[1Go] Send text failed:", error);
-      setMessages((current) =>
+      updateMessagesAndCache((current) =>
         current.filter((message) => message.id !== optimistic.id),
       );
       setMessageText(body);
@@ -2522,12 +3450,17 @@ export default function PrivateChatScreen() {
     currentUserId,
     messageText,
     persistMessage,
+    publishChatActivity,
     replyingTo,
     sending,
     showNotice,
+    updateMessagesAndCache,
   ]);
 
   const startRecording = useCallback(async () => {
+    if (recorderActionInProgress.current || recording) return;
+    recorderActionInProgress.current = true;
+
     try {
       const permission = await AudioModule.requestRecordingPermissionsAsync();
       if (!permission.granted) {
@@ -2538,46 +3471,118 @@ export default function PrivateChatScreen() {
         );
         return;
       }
+
       await setAudioModeAsync({
         playsInSilentMode: true,
         allowsRecording: true,
       });
-      await audioRecorder.prepareToRecordAsync();
+
+      // Avoid preparing an Android recorder twice. If the native session is
+      // already prepared, reuse it exactly as the working room flow does.
+      const statusBeforePrepare = audioRecorder.getStatus();
+      if (!statusBeforePrepare?.canRecord) {
+        try {
+          await audioRecorder.prepareToRecordAsync();
+        } catch (prepareError) {
+          const statusAfterPrepare = audioRecorder.getStatus();
+          if (!statusAfterPrepare?.canRecord) throw prepareError;
+        }
+      }
+
       audioRecorder.record();
       recordingStartedAt.current = Date.now();
-      setRecording(true);
       setRecordingSeconds(0);
-    } catch (error) {
+      setRecording(true);
+      if (typingIdleTimeoutRef.current) {
+        clearTimeout(typingIdleTimeoutRef.current);
+        typingIdleTimeoutRef.current = null;
+      }
+      publishChatActivity("recording", true);
+      if (recordingActivityHeartbeatRef.current) {
+        clearInterval(recordingActivityHeartbeatRef.current);
+      }
+      recordingActivityHeartbeatRef.current = setInterval(() => {
+        publishChatActivity("recording", true);
+      }, 2500);
+    } catch (error: any) {
       console.error("[1Go] Start recording failed:", error);
+      recordingStartedAt.current = null;
+      setRecording(false);
+      setRecordingSeconds(0);
+      await setAudioModeAsync({
+        playsInSilentMode: true,
+        allowsRecording: false,
+      }).catch(() => undefined);
       showNotice(
         "Recording unavailable",
-        "The microphone could not be started.",
+        error?.message || "The microphone could not be started.",
         "danger",
       );
+    } finally {
+      recorderActionInProgress.current = false;
     }
-  }, [audioRecorder, showNotice]);
+  }, [audioRecorder, recording, publishChatActivity, showNotice]);
 
   const stopRecording = useCallback(
     async (cancel = false) => {
-      if (!recording) return;
+      if (!recording || recorderActionInProgress.current) return;
+      recorderActionInProgress.current = true;
+
+      let uploadedPath: string | null = null;
+      let optimisticId: string | null = null;
       try {
+        const durationSeconds = Math.max(
+          1,
+          Math.round(
+            recordingStartedAt.current
+              ? (Date.now() - recordingStartedAt.current) / 1000
+              : recordingSeconds,
+          ),
+        );
+
         await audioRecorder.stop();
         const uri = audioRecorder.uri;
-        const duration = Math.max(
-          1,
-          recordingStartedAt.current
-            ? Math.floor((Date.now() - recordingStartedAt.current) / 1000)
-            : recordingSeconds,
-        );
+
         recordingStartedAt.current = null;
         setRecording(false);
         setRecordingSeconds(0);
-        if (cancel || !uri) return;
+        if (recordingActivityHeartbeatRef.current) {
+          clearInterval(recordingActivityHeartbeatRef.current);
+          recordingActivityHeartbeatRef.current = null;
+        }
+        publishChatActivity("idle", true);
+
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: false,
+        });
+
+        if (cancel) return;
+        if (!uri) {
+          throw new Error("The recorded voice note file could not be found.");
+        }
+
         const senderId = currentUserRef.current;
-        if (!senderId) throw new Error("Your account session is not ready.");
-        const ext = uri.toLowerCase().includes("m4a") ? "m4a" : "caf";
-        const path = `${chatId}/${senderId}/audio-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-        const stored = await uploadBinary(uri, path, "audio/m4a");
+        if (!senderId || !chatId) {
+          throw new Error("Your account session is not ready.");
+        }
+
+        // Validate the native recording before placing an optimistic message.
+        const localFile = new File(uri);
+        const fileSize = Number(localFile.size || 0);
+        if (!fileSize || fileSize < 1000) {
+          throw new Error(
+            `The recorded audio file is empty or incomplete (${fileSize} bytes). Please record again.`,
+          );
+        }
+
+        const arrayBuffer = await localFile.arrayBuffer();
+        if (arrayBuffer.byteLength < 1000) {
+          throw new Error(
+            `The recorded audio data is incomplete (${arrayBuffer.byteLength} bytes). Please record again.`,
+          );
+        }
+
         const replySnapshot = replyingTo
           ? {
               id: replyingTo.id,
@@ -2586,36 +3591,132 @@ export default function PrivateChatScreen() {
               type: replyingTo.message_type,
             }
           : null;
-        await persistMessage({
+        const audioMeta: PrivateMeta = {
+          replyToId: replySnapshot?.id ?? null,
+          replyToSnapshot: replySnapshot,
+          payload: {
+            audioDurationSeconds: durationSeconds,
+            audioDurationMs: durationSeconds * 1000,
+            mimeType: "audio/mp4",
+          },
+        };
+        const optimisticBase = makeOptimisticMessage({
+          chatId,
+          senderId,
           type: "audio",
           body: null,
-          mediaUrl: stored,
-          meta: {
-            replyToId: replySnapshot?.id ?? null,
-            replyToSnapshot: replySnapshot,
-          },
+          mediaUrl: uri,
+          sender: currentProfile,
+          replyTo: replySnapshot,
         });
+        const optimistic: Message = {
+          ...optimisticBase,
+          rawBody: encodeBody("", audioMeta),
+          meta: audioMeta,
+          optimistic: true,
+        };
+        optimisticId = optimistic.id;
+        updateMessagesAndCache((current) =>
+          [...current, optimistic].slice(-MAX_MESSAGES),
+        );
+        setMediaUrls((current) => ({ ...current, [optimistic.id]: uri }));
+        requestAnimationFrame(() =>
+          listRef.current?.scrollToEnd({ animated: true }),
+        );
+
+        const path = `${chatId}/${senderId}/audio-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 8)}.m4a`;
+
+        const { error: uploadError } = await supabase.storage
+          .from(STORAGE_BUCKET)
+          .upload(path, arrayBuffer, {
+            contentType: "audio/mp4",
+            cacheControl: "3600",
+            upsert: false,
+          });
+        if (uploadError) throw uploadError;
+        uploadedPath = path;
+
+        const saved = await persistMessage({
+          type: "audio",
+          body: null,
+          mediaUrl: path,
+          meta: audioMeta,
+          optimisticId,
+        });
+
+        uploadedPath = null;
+        updateMessagesAndCache((current) =>
+          current.filter((message) => message.id !== optimisticId),
+        );
         setReplyingTo(null);
+
+        // Keep the local recording playable while its signed URL resolves.
+        if (saved?.id) {
+          setMediaUrls((current) => {
+            const next = { ...current };
+            if (optimisticId) delete next[optimisticId];
+            next[saved.id] = uri;
+            return next;
+          });
+          void hydrateMedia([saved]);
+        }
+
         requestAnimationFrame(() =>
           listRef.current?.scrollToEnd({ animated: true }),
         );
       } catch (error: any) {
+        if (optimisticId) {
+          updateMessagesAndCache((current) =>
+            current.filter((message) => message.id !== optimisticId),
+          );
+          setMediaUrls((current) => {
+            const next = { ...current };
+            delete next[optimisticId!];
+            return next;
+          });
+        }
+        if (uploadedPath) {
+          await supabase.storage
+            .from(STORAGE_BUCKET)
+            .remove([uploadedPath])
+            .catch(() => undefined);
+        }
         console.error("[1Go] Send audio failed:", error);
         showNotice(
           "Voice message failed",
           error?.message || "Please try again.",
           "danger",
         );
+      } finally {
+        recordingStartedAt.current = null;
+        setRecording(false);
+        setRecordingSeconds(0);
+        if (recordingActivityHeartbeatRef.current) {
+          clearInterval(recordingActivityHeartbeatRef.current);
+          recordingActivityHeartbeatRef.current = null;
+        }
+        publishChatActivity("idle", true);
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: false,
+        }).catch(() => undefined);
+        recorderActionInProgress.current = false;
       }
     },
     [
       audioRecorder,
       chatId,
+      currentProfile,
+      hydrateMedia,
       persistMessage,
+      publishChatActivity,
       recording,
       recordingSeconds,
       replyingTo,
       showNotice,
+      updateMessagesAndCache,
     ],
   );
 
@@ -2646,25 +3747,27 @@ export default function PrivateChatScreen() {
         optimistic: true,
       };
 
-      setMessages((current) => [...current, optimistic]);
+      updateMessagesAndCache((current) =>
+        [...current, optimistic].slice(-MAX_MESSAGES),
+      );
       requestAnimationFrame(() =>
         listRef.current?.scrollToEnd({ animated: true }),
       );
 
       try {
-        const ext =
-          (asset.mimeType || "image/jpeg")
-            .split("/")[1]
-            ?.replace("jpeg", "jpg") || "jpg";
+        const optimizedAsset = await optimizeChatImageForUpload(asset);
+        const imageMimeType = optimizedAsset.mimeType || "image/jpeg";
+        const ext = imageExtensionForMimeType(imageMimeType);
 
         const path = `${chatId}/${senderId}/image-${Date.now()}-${Math.random()
           .toString(36)
           .slice(2, 8)}.${ext}`;
 
         const stored = await uploadBinary(
-          asset.uri,
+          optimizedAsset.uri,
           path,
-          asset.mimeType || "image/jpeg",
+          imageMimeType,
+          1000,
         );
 
         const item = await persistMessage({
@@ -2681,15 +3784,16 @@ export default function PrivateChatScreen() {
                 },
               }
             : {},
+          optimisticId: optimistic.id,
         });
 
-        setMessages((current) =>
+        updateMessagesAndCache((current) =>
           current.filter((message) => message.id !== optimistic.id),
         );
 
         setMediaUrls((current) => ({
           ...current,
-          [item.id]: asset.uri,
+          [item.id]: optimizedAsset.uri,
         }));
 
         void hydrateMedia([item]);
@@ -2699,13 +3803,20 @@ export default function PrivateChatScreen() {
           listRef.current?.scrollToEnd({ animated: true }),
         );
       } catch (error) {
-        setMessages((current) =>
+        updateMessagesAndCache((current) =>
           current.filter((message) => message.id !== optimistic.id),
         );
         throw error;
       }
     },
-    [chatId, currentProfile, hydrateMedia, persistMessage, replyingTo],
+    [
+      chatId,
+      currentProfile,
+      hydrateMedia,
+      persistMessage,
+      replyingTo,
+      updateMessagesAndCache,
+    ],
   );
 
   const sendVideoAsset = useCallback(
@@ -2735,23 +3846,43 @@ export default function PrivateChatScreen() {
         optimistic: true,
       };
 
-      setMessages((current) => [...current, optimistic]);
+      updateMessagesAndCache((current) =>
+        [...current, optimistic].slice(-MAX_MESSAGES),
+      );
       requestAnimationFrame(() =>
         listRef.current?.scrollToEnd({ animated: true }),
       );
 
       try {
-        const contentType =
-          asset.mimeType && asset.mimeType.includes("quicktime")
-            ? "video/quicktime"
-            : "video/mp4";
-        const ext = contentType === "video/quicktime" ? "mov" : "mp4";
+        const optimizedVideo = await optimizeChatVideoForUpload(
+          asset.uri,
+          asset.mimeType,
+        );
+        if (!optimizedVideo.compressed) {
+          showNotice(
+            "Video compression unavailable",
+            "The original video will be sent. Use a 1Go development build that includes the video-compression native module to enable optimized uploads.",
+            "warning",
+          );
+        }
+
+        const contentType = optimizedVideo.mimeType;
+        const ext = contentType.includes("quicktime")
+          ? "mov"
+          : contentType.includes("webm")
+            ? "webm"
+            : "mp4";
 
         const path = `${chatId}/${senderId}/video-${Date.now()}-${Math.random()
           .toString(36)
           .slice(2, 8)}.${ext}`;
 
-        const stored = await uploadBinary(asset.uri, path, contentType);
+        const stored = await uploadBinary(
+          optimizedVideo.uri,
+          path,
+          contentType,
+          1000,
+        );
 
         const item = await persistMessage({
           type: "video",
@@ -2767,15 +3898,16 @@ export default function PrivateChatScreen() {
                 },
               }
             : {},
+          optimisticId: optimistic.id,
         });
 
-        setMessages((current) =>
+        updateMessagesAndCache((current) =>
           current.filter((message) => message.id !== optimistic.id),
         );
 
         setMediaUrls((current) => ({
           ...current,
-          [item.id]: asset.uri,
+          [item.id]: optimizedVideo.uri,
         }));
 
         void hydrateMedia([item]);
@@ -2785,13 +3917,21 @@ export default function PrivateChatScreen() {
           listRef.current?.scrollToEnd({ animated: true }),
         );
       } catch (error) {
-        setMessages((current) =>
+        updateMessagesAndCache((current) =>
           current.filter((message) => message.id !== optimistic.id),
         );
         throw error;
       }
     },
-    [chatId, currentProfile, hydrateMedia, persistMessage, replyingTo],
+    [
+      chatId,
+      currentProfile,
+      hydrateMedia,
+      persistMessage,
+      replyingTo,
+      showNotice,
+      updateMessagesAndCache,
+    ],
   );
 
   const sendPendingMedia = useCallback(async () => {
@@ -2853,7 +3993,7 @@ export default function PrivateChatScreen() {
 
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ["images", "videos"] as any,
-        quality: 0.92,
+        quality: 1,
         allowsEditing: false,
         selectionLimit: 1,
       });
@@ -2951,7 +4091,7 @@ export default function PrivateChatScreen() {
 
     try {
       const photo = await cameraRef.current.takePictureAsync({
-        quality: 0.92,
+        quality: 1,
       });
 
       if (!photo?.uri) return;
@@ -3038,21 +4178,146 @@ export default function PrivateChatScreen() {
 
   const pickDocument = useCallback(async () => {
     setAttachmentVisible(false);
-    const result = await DocumentPicker.getDocumentAsync({
-      copyToCacheDirectory: true,
-      multiple: false,
-    });
-    if (result.canceled || !result.assets?.[0]) return;
-    const file = result.assets[0];
+
     try {
+      const result = await DocumentPicker.getDocumentAsync({
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (result.canceled || !result.assets?.[0]) return;
+
+      const file = result.assets[0];
+      const fileName = file.name || `file-${Date.now()}`;
+      const mime = getAttachmentMimeType(fileName, file.mimeType);
+
+      // Images selected from the Android file manager must become image
+      // messages, not generic document cards (which cannot preview images).
+      if (mime.startsWith("image/")) {
+        setSending(true);
+        await sendImageAsset(
+          {
+            uri: file.uri,
+            mimeType: mime,
+            width: undefined,
+            height: undefined,
+            name: fileName,
+          },
+          "",
+        );
+        return;
+      }
+
+      // Route selected videos through the same optimizer and video bubble
+      // used by gallery and camera uploads.
+      if (mime.startsWith("video/")) {
+        setSending(true);
+        await sendVideoAsset(
+          {
+            kind: "video",
+            uri: file.uri,
+            mimeType: mime,
+          },
+          "",
+        );
+        return;
+      }
+
+      // Audio files selected from storage use the audio renderer/player.
+      if (mime.startsWith("audio/")) {
+        setSending(true);
+        const senderId = currentUserRef.current;
+        if (!senderId || !chatId) {
+          throw new Error("Your account session is not ready.");
+        }
+        const safeName = getSafeAttachmentName(fileName, mime);
+        const path = `${chatId}/${senderId}/audio-${Date.now()}-${safeName}`;
+        const replySnapshot = replyingTo
+          ? {
+              id: replyingTo.id,
+              senderName: profileName(replyingTo.sender),
+              body: displayBody(replyingTo),
+              type: replyingTo.message_type,
+            }
+          : null;
+        const audioMeta: PrivateMeta = {
+          replyToId: replySnapshot?.id ?? null,
+          replyToSnapshot: replySnapshot,
+          payload: { mimeType: mime },
+        };
+        const optimisticBase = makeOptimisticMessage({
+          chatId,
+          senderId,
+          type: "audio",
+          body: null,
+          mediaUrl: file.uri,
+          sender: currentProfile,
+          replyTo: replySnapshot,
+        });
+        const optimistic: Message = {
+          ...optimisticBase,
+          rawBody: encodeBody("", audioMeta),
+          meta: audioMeta,
+          optimistic: true,
+        };
+        updateMessagesAndCache((current) =>
+          [...current, optimistic].slice(-MAX_MESSAGES),
+        );
+        setMediaUrls((current) => ({
+          ...current,
+          [optimistic.id]: file.uri,
+        }));
+        requestAnimationFrame(() =>
+          listRef.current?.scrollToEnd({ animated: true }),
+        );
+
+        let stored: string | null = null;
+        try {
+          stored = await uploadBinary(file.uri, path, mime, 1000);
+          const saved = await persistMessage({
+            type: "audio",
+            body: null,
+            mediaUrl: stored,
+            meta: audioMeta,
+            optimisticId: optimistic.id,
+          });
+          updateMessagesAndCache((current) =>
+            current.filter((message) => message.id !== optimistic.id),
+          );
+          if (saved?.id) {
+            setMediaUrls((current) => {
+              const next = { ...current };
+              delete next[optimistic.id];
+              next[saved.id] = file.uri;
+              return next;
+            });
+            void hydrateMedia([saved]);
+          }
+          setReplyingTo(null);
+        } catch (error) {
+          updateMessagesAndCache((current) =>
+            current.filter((message) => message.id !== optimistic.id),
+          );
+          setMediaUrls((current) => {
+            const next = { ...current };
+            delete next[optimistic.id];
+            return next;
+          });
+          if (stored) {
+            await supabase.storage
+              .from(STORAGE_BUCKET)
+              .remove([stored])
+              .catch(() => undefined);
+          }
+          throw error;
+        }
+        return;
+      }
+
+      // Keep existing document handling for PDFs, office files, archives, etc.
       setSending(true);
-      const mime = file.mimeType || "application/octet-stream";
-      const safeName = (file.name || `file-${Date.now()}`).replace(
-        /[^a-zA-Z0-9._-]/g,
-        "_",
-      );
       const senderId = currentUserRef.current;
       if (!senderId) throw new Error("Your account session is not ready.");
+      const safeName = getSafeAttachmentName(fileName, mime);
       const path = `${chatId}/${senderId}/files/${Date.now()}-${safeName}`;
       const stored = await uploadBinary(file.uri, path, mime);
       const signed = await signMedia(stored);
@@ -3064,33 +4329,51 @@ export default function PrivateChatScreen() {
             type: replyingTo.message_type,
           }
         : null;
-      await persistMessage({
-        type: "text",
-        body: file.name || "Document",
-        mediaUrl: stored,
-        meta: {
-          kind: "document",
-          payload: {
-            name: file.name || "Document",
-            mimeType: mime,
-            size: file.size ?? null,
-            url: signed,
+      try {
+        await persistMessage({
+          type: "text",
+          body: fileName,
+          mediaUrl: stored,
+          meta: {
+            kind: "document",
+            payload: {
+              name: fileName,
+              mimeType: mime,
+              size: file.size ?? null,
+              url: signed,
+            },
+            replyToId: replySnapshot?.id ?? null,
+            replyToSnapshot: replySnapshot,
           },
-          replyToId: replySnapshot?.id ?? null,
-          replyToSnapshot: replySnapshot,
-        },
-      });
+        });
+      } catch (error) {
+        await supabase.storage
+          .from(STORAGE_BUCKET)
+          .remove([stored])
+          .catch(() => undefined);
+        throw error;
+      }
       setReplyingTo(null);
     } catch (error: any) {
       showNotice(
-        "Document not sent",
+        "File not sent",
         error?.message || "Please try again.",
         "danger",
       );
     } finally {
       setSending(false);
     }
-  }, [chatId, persistMessage, replyingTo, showNotice]);
+  }, [
+    chatId,
+    currentProfile,
+    hydrateMedia,
+    persistMessage,
+    replyingTo,
+    sendImageAsset,
+    sendVideoAsset,
+    showNotice,
+    updateMessagesAndCache,
+  ]);
 
   const sendLocation = useCallback(async () => {
     setAttachmentVisible(false);
@@ -3435,7 +4718,7 @@ export default function PrivateChatScreen() {
         .eq("id", message.id)
         .eq("sender_id", currentUserId)
         .select(
-          "id, chat_id, sender_id, message_type, message_body, media_url, created_at, read_at",
+          "id, chat_id, sender_id, message_type, message_body, media_url, created_at, delivered_at, read_at",
         )
         .maybeSingle();
       if (error) throw error;
@@ -3445,11 +4728,7 @@ export default function PrivateChatScreen() {
       const nextMessages = messages.map((item) =>
         item.id === updated.id ? updated : item,
       );
-      setMessages(nextMessages);
-      messageMapRef.current = new Map(
-        nextMessages.map((item) => [item.id, item]),
-      );
-      refreshCache(nextMessages);
+      updateMessagesAndCache(() => nextMessages);
       setEditVisible(false);
       setEditingMessage(null);
       showNotice("Message edited", "Your message has been updated.", "success");
@@ -3466,17 +4745,16 @@ export default function PrivateChatScreen() {
     editMessageValue,
     editingMessage,
     messages,
-    refreshCache,
     showNotice,
+    updateMessagesAndCache,
   ]);
 
   const deleteForMe = useCallback(
     (message: Message) => {
       hiddenForMeRef.current.add(message.id);
-      setMessages((current) =>
+      updateMessagesAndCache((current) =>
         current.filter((item) => item.id !== message.id),
       );
-      messageMapRef.current.delete(message.id);
       setMediaUrls((current) => {
         const next = { ...current };
         delete next[message.id];
@@ -3490,7 +4768,7 @@ export default function PrivateChatScreen() {
         "success",
       );
     },
-    [showNotice],
+    [showNotice, updateMessagesAndCache],
   );
 
   const deleteForEveryone = useCallback(
@@ -3536,7 +4814,7 @@ export default function PrivateChatScreen() {
           .eq("id", message.id)
           .eq("sender_id", currentUserId)
           .select(
-            "id, chat_id, sender_id, message_type, message_body, media_url, created_at, read_at",
+            "id, chat_id, sender_id, message_type, message_body, media_url, created_at, delivered_at, read_at",
           )
           .maybeSingle();
 
@@ -3546,10 +4824,9 @@ export default function PrivateChatScreen() {
         }
 
         const updated = normalizeMessage(data, currentProfile);
-        setMessages((current) =>
+        updateMessagesAndCache((current) =>
           current.map((item) => (item.id === updated.id ? updated : item)),
         );
-        messageMapRef.current.set(updated.id, updated);
         setMediaUrls((current) => {
           const next = { ...current };
           delete next[message.id];
@@ -3571,7 +4848,7 @@ export default function PrivateChatScreen() {
         );
       }
     },
-    [currentProfile, currentUserId, showNotice],
+    [currentProfile, currentUserId, showNotice, updateMessagesAndCache],
   );
 
   const deleteMessage = useCallback(
@@ -3637,7 +4914,7 @@ export default function PrivateChatScreen() {
             [message.id]: nextEmojiMap,
           };
 
-          setMessages((items) =>
+          updateMessagesAndCache((items) =>
             items.map((item) =>
               item.id === message.id
                 ? {
@@ -3661,7 +4938,7 @@ export default function PrivateChatScreen() {
         );
       }
     },
-    [chatId, currentUserId, showNotice],
+    [chatId, currentUserId, showNotice, updateMessagesAndCache],
   );
 
   const copyMessage = useCallback(
@@ -3865,18 +5142,28 @@ export default function PrivateChatScreen() {
       }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ["images"] as any,
-        quality: 0.9,
+        quality: 1,
         allowsEditing: true,
         aspect: [9, 16],
         selectionLimit: 1,
       });
       if (result.canceled || !result.assets?.[0]) return;
       const asset = result.assets[0];
-      const path = `${chatId}/${currentUserId}/wallpaper-${Date.now()}.jpg`;
+      const optimizedAsset = await optimizeChatImageForUpload({
+        uri: asset.uri,
+        mimeType: asset.mimeType,
+        width: asset.width,
+        height: asset.height,
+        name: asset.fileName || undefined,
+      });
+      const imageMimeType = optimizedAsset.mimeType || "image/jpeg";
+      const imageExt = imageExtensionForMimeType(imageMimeType);
+      const path = `${chatId}/${currentUserId}/wallpaper-${Date.now()}.${imageExt}`;
       const stored = await uploadBinary(
-        asset.uri,
+        optimizedAsset.uri,
         path,
-        asset.mimeType || "image/jpeg",
+        imageMimeType,
+        1000,
       );
       const signed = await signMedia(stored);
       if (!signed) throw new Error("The wallpaper could not be prepared.");
@@ -4098,6 +5385,8 @@ export default function PrivateChatScreen() {
           item={message}
           own={message.sender_id === currentUserId}
           colors={messageColors}
+          themePrimaryColor={colors.recipient}
+          timeFormat={timeFormat}
           mediaUrl={
             mediaUrls[message.id] ||
             (/^https?:\/\//i.test(message.media_url || "") &&
@@ -4125,6 +5414,7 @@ export default function PrivateChatScreen() {
     [
       messageColors,
       currentUserId,
+      timeFormat,
       mediaUrls,
       openSharedLocation,
       openSharedDocument,
@@ -4218,10 +5508,26 @@ export default function PrivateChatScreen() {
             <Ionicons name="arrow-back" size={22} color={colors.textPrimary} />
           </Pressable>
           <Pressable onPress={openOtherProfile} style={styles.headerIdentity}>
-            <Image
-              source={avatar ? { uri: avatar } : FALLBACK_AVATAR}
-              style={styles.headerAvatar}
-            />
+            {avatar ? (
+              <Image source={{ uri: avatar }} style={styles.headerAvatar} />
+            ) : (
+              <View
+                style={[
+                  styles.headerAvatar,
+                  {
+                    backgroundColor: colors.disabledBackground,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  },
+                ]}
+              >
+                <Ionicons
+                  name="person-outline"
+                  size={21}
+                  color={colors.textSecondary}
+                />
+              </View>
+            )}
             <View style={{ flex: 1 }}>
               <Text
                 numberOfLines={1}
@@ -4229,7 +5535,51 @@ export default function PrivateChatScreen() {
               >
                 {displayName}
               </Text>
-              {profileUsername(otherPerson) ? (
+              {otherActivity ? (
+                <View style={styles.headerActivityRow}>
+                  {otherActivity === "recording" ? (
+                    <Ionicons name="mic" size={12} color={colors.warning} />
+                  ) : (
+                    <View style={styles.headerTypingDots}>
+                      <View
+                        style={[
+                          styles.headerTypingDot,
+                          { backgroundColor: colors.primary },
+                        ]}
+                      />
+                      <View
+                        style={[
+                          styles.headerTypingDot,
+                          { backgroundColor: colors.primary },
+                        ]}
+                      />
+                      <View
+                        style={[
+                          styles.headerTypingDot,
+                          { backgroundColor: colors.primary },
+                        ]}
+                      />
+                    </View>
+                  )}
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.headerStatus,
+                      {
+                        color:
+                          otherActivity === "recording"
+                            ? colors.warning
+                            : colors.primary,
+                        fontWeight: "700",
+                      },
+                    ]}
+                  >
+                    {otherActivity === "recording"
+                      ? "recording audio…"
+                      : "typing…"}
+                  </Text>
+                </View>
+              ) : profileUsername(otherPerson) ? (
                 <Text
                   numberOfLines={1}
                   style={[styles.headerStatus, { color: colors.textSecondary }]}
@@ -4251,6 +5601,40 @@ export default function PrivateChatScreen() {
             />
           </Pressable>
         </View>
+
+        {viewEyeVisible ? (
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.viewEyeIndicator,
+              {
+                opacity: viewEyeOpacity,
+                transform: [{ translateY: viewEyeOffsetY }],
+              },
+            ]}
+          >
+            <Animated.View
+              style={[
+                styles.viewEyeShell,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.primary,
+                  transform: [{ scaleY: viewEyeScaleY }],
+                },
+              ]}
+            >
+              <Animated.View
+                style={[
+                  styles.viewEyePupil,
+                  {
+                    backgroundColor: colors.primary,
+                    transform: [{ translateX: viewEyePupilX }],
+                  },
+                ]}
+              />
+            </Animated.View>
+          </Animated.View>
+        ) : null}
 
         {floatingDate ? (
           <View pointerEvents="none" style={styles.floatingDateWrap}>
@@ -4361,6 +5745,12 @@ export default function PrivateChatScreen() {
             { backgroundColor: chatBackgroundColor || colors.background },
           ]}
         >
+          {!chatWallpaperUrl && !chatBackgroundColor ? (
+            <ChatWallpaper
+              colors={colors}
+              mode={scheme === "dark" ? "dark" : "light"}
+            />
+          ) : null}
           {chatWallpaperUrl ? (
             <>
               <ImageBackground
@@ -4498,7 +5888,14 @@ export default function PrivateChatScreen() {
             </Pressable>
             <TextInput
               value={messageText}
-              onChangeText={setMessageText}
+              onChangeText={handleComposerTextChange}
+              onBlur={() => {
+                if (typingIdleTimeoutRef.current) {
+                  clearTimeout(typingIdleTimeoutRef.current);
+                  typingIdleTimeoutRef.current = null;
+                }
+                publishChatActivity("idle", true);
+              }}
               editable={!recording}
               placeholder={recording ? "Recording voice message…" : "Message"}
               placeholderTextColor={colors.textSecondary}
@@ -5575,16 +6972,29 @@ export default function PrivateChatScreen() {
 
             <View style={styles.callCenter}>
               <View style={styles.callPulse}>
-                <Image
-                  source={
-                    incomingCall?.requester?.profile_photo_url
-                      ? {
-                          uri: incomingCall.requester.profile_photo_url,
-                        }
-                      : FALLBACK_AVATAR
-                  }
-                  style={styles.callAvatar}
-                />
+                {incomingCall?.requester?.profile_photo_url ? (
+                  <Image
+                    source={{ uri: incomingCall.requester.profile_photo_url }}
+                    style={styles.callAvatar}
+                  />
+                ) : (
+                  <View
+                    style={[
+                      styles.callAvatar,
+                      {
+                        backgroundColor: colors.disabledBackground,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="person-outline"
+                      size={52}
+                      color={colors.textSecondary}
+                    />
+                  </View>
+                )}
               </View>
               <Text style={[styles.callName, { color: colors.textPrimary }]}>
                 {profileName(incomingCall?.requester)}
@@ -5677,16 +7087,29 @@ export default function PrivateChatScreen() {
 
             <View style={styles.callCenter}>
               <View style={styles.callPulse}>
-                <Image
-                  source={
-                    activeCall?.peer?.profile_photo_url
-                      ? {
-                          uri: activeCall.peer.profile_photo_url,
-                        }
-                      : FALLBACK_AVATAR
-                  }
-                  style={styles.callAvatar}
-                />
+                {activeCall?.peer?.profile_photo_url ? (
+                  <Image
+                    source={{ uri: activeCall.peer.profile_photo_url }}
+                    style={styles.callAvatar}
+                  />
+                ) : (
+                  <View
+                    style={[
+                      styles.callAvatar,
+                      {
+                        backgroundColor: colors.disabledBackground,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="person-outline"
+                      size={52}
+                      color={colors.textSecondary}
+                    />
+                  </View>
+                )}
               </View>
 
               <Text style={[styles.callName, { color: colors.textPrimary }]}>
@@ -5991,14 +7414,29 @@ export default function PrivateChatScreen() {
                     onPress={() => void forwardMessageToChat(item)}
                     style={styles.forwardTargetRow}
                   >
-                    <Image
-                      source={
-                        item.avatarUrl
-                          ? { uri: item.avatarUrl }
-                          : FALLBACK_AVATAR
-                      }
-                      style={styles.forwardAvatar}
-                    />
+                    {item.avatarUrl ? (
+                      <Image
+                        source={{ uri: item.avatarUrl }}
+                        style={styles.forwardAvatar}
+                      />
+                    ) : (
+                      <View
+                        style={[
+                          styles.forwardAvatar,
+                          {
+                            backgroundColor: colors.disabledBackground,
+                            alignItems: "center",
+                            justifyContent: "center",
+                          },
+                        ]}
+                      >
+                        <Ionicons
+                          name="person-outline"
+                          size={21}
+                          color={colors.textSecondary}
+                        />
+                      </View>
+                    )}
                     <View style={{ flex: 1 }}>
                       <Text
                         style={[
@@ -6305,7 +7743,39 @@ const styles = StyleSheet.create({
   },
   headerName: { fontSize: 15, fontWeight: "800" },
   headerStatus: { fontSize: 11, marginTop: 2 },
-  listWrap: { flex: 1 },
+  headerActivityRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    marginTop: 2,
+  },
+  headerTypingDots: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  headerTypingDot: { width: 4, height: 4, borderRadius: 2 },
+  viewEyeIndicator: {
+    position: "absolute",
+    top: 66,
+    left: 0,
+    right: 0,
+    height: 26,
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 20,
+    elevation: 5,
+  },
+  viewEyeShell: {
+    width: 27,
+    height: 16,
+    borderRadius: 10,
+    borderWidth: 1.25,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  viewEyePupil: { width: 7, height: 7, borderRadius: 4 },
+  listWrap: { flex: 1, position: "relative" },
   messagesContent: {
     paddingHorizontal: 12,
     paddingTop: 10,
@@ -6400,14 +7870,15 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  audioContent: { flex: 1, minWidth: 118, marginLeft: 8 },
+  audioContent: { flex: 1, minWidth: 0, marginLeft: 8 },
   audioTitleLine: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    minWidth: 0,
   },
-  audioTitle: { fontSize: 12.5, fontWeight: "700" },
-  audioTime: { fontSize: 10 },
+  audioTitle: { fontSize: 12.5, fontWeight: "700", flexShrink: 1, minWidth: 0 },
+  audioTime: { fontSize: 10, flexShrink: 0 },
   audioTrack: {
     width: "100%",
     height: 3,

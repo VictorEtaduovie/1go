@@ -22,10 +22,12 @@
     "expo-font": "~57.0.4",
     "expo-glass-effect": "~57.0.3",
     "expo-image": "~57.0.5",
+    "expo-image-manipulator": "~57.0.22",
     "expo-image-picker": "~57.0.20",
     "expo-intent-launcher": "~57.0.1",
     "expo-linking": "~57.0.10",
     "expo-location": "~57.0.20",
+    "expo-media-library": "~57.0.6",
     "expo-navigation-bar": "~57.0.3",
     "expo-router": "~57.0.22",
     "expo-secure-store": "~57.0.4",
@@ -40,7 +42,9 @@
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "react-native": "0.86.3",
+    "react-native-compressor": "^2.0.6",
     "react-native-gesture-handler": "~2.32.0",
+    "react-native-nitro-modules": "^0.37.2",
     "react-native-reanimated": "4.5.1",
     "react-native-safe-area-context": "~5.7.0",
     "react-native-screens": "~4.26.0",
@@ -52,6 +56,7 @@
   "devDependencies": {
     "@types/react": "~19.2.2",
     "expo-module-scripts": "^56.0.3",
+    "supabase": "^3.1.0",
     "typescript": "~6.0.3"
   },
   "scripts": {

@@ -3,6 +3,8 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  KeyboardAvoidingView,
+  Platform,
   ScrollView,
   StyleSheet,
   Switch,
@@ -52,6 +54,36 @@ type FollowRequest = {
   avatar: string | null;
 };
 type Interest = { id: string; name: string; description?: string | null };
+type ManagedOrganizationPrivacy = {
+  id: string;
+  name: string;
+  allow_video_downloads: boolean;
+};
+type MentionTagPrivacyMode = "anyone" | "followers" | "nobody";
+type MessagePrivacyMode = "everyone" | "followers" | "following";
+type TimeFormatPreference = "12h" | "24h";
+
+const mentionTagPrivacyOptions: {
+  value: MentionTagPrivacyMode;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: "anyone",
+    label: "Everyone",
+    description: "Anyone on 1Go can mention or tag you.",
+  },
+  {
+    value: "followers",
+    label: "People who follow me",
+    description: "Only accounts that follow you can mention or tag you.",
+  },
+  {
+    value: "nobody",
+    label: "Nobody",
+    description: "Other accounts cannot mention or tag you.",
+  },
+];
 
 const visibilityOptions: {
   value: VisibilityMode;
@@ -251,6 +283,7 @@ export default function SettingsDetailScreen() {
   const userId = session?.userId ?? null;
 
   const [settings, setSettings] = useState<UserSettings | null>(null);
+  const [timeFormat, setTimeFormat] = useState<TimeFormatPreference>("12h");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [blocked, setBlocked] = useState<BlockedAccount[]>([]);
@@ -261,6 +294,19 @@ export default function SettingsDetailScreen() {
   );
   const [reports, setReports] = useState<any[]>([]);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  // These privacy controls are stored on profiles so the feed, profile pages,
+  // post composer and server-side permission checks all read one source of truth.
+  const [showLikesPublicly, setShowLikesPublicly] = useState(true);
+  const [allowVideoDownloads, setAllowVideoDownloads] = useState(true);
+  const [allowMentionsFrom, setAllowMentionsFrom] =
+    useState<MentionTagPrivacyMode>("anyone");
+  const [allowTagsFrom, setAllowTagsFrom] =
+    useState<MentionTagPrivacyMode>("anyone");
+  const [messagePrivacy, setMessagePrivacy] =
+    useState<MessagePrivacyMode>("everyone");
+  const [managedOrganizations, setManagedOrganizations] = useState<
+    ManagedOrganizationPrivacy[]
+  >([]);
 
   // Password changes are separate from registration and first-time password
   // creation. The current password is verified by Supabase Auth.
@@ -289,6 +335,262 @@ export default function SettingsDetailScreen() {
       );
     }
   }, [userId]);
+
+  const loadTimeFormat = useCallback(async () => {
+    const { data, error } = await supabase.auth.getUser();
+    if (error) throw error;
+    setTimeFormat(
+      data.user?.user_metadata?.time_format === "24h" ? "24h" : "12h",
+    );
+  }, []);
+
+  const loadContentPrivacy = useCallback(async () => {
+    if (!userId) return;
+    const [profileResult, organizationResult] = await Promise.all([
+      (supabase as any)
+        .from("profiles")
+        .select(
+          "show_likes_publicly, allow_video_downloads, allow_mentions_from, allow_tags_from, message_privacy",
+        )
+        .eq("id", userId)
+        .maybeSingle(),
+      (supabase as any)
+        .from("organizations")
+        .select("id, name, allow_video_downloads")
+        .eq("owner_id", userId)
+        .order("name", { ascending: true }),
+    ]);
+
+    if (profileResult.error || organizationResult.error) {
+      const error = profileResult.error || organizationResult.error;
+      console.error("[1Go Settings] Content privacy load failed:", error);
+      Alert.alert(
+        "Privacy controls unavailable",
+        "Apply the 1Go For You support, voice/media, mentions/tags, and settings/notification SQL migrations, then reopen these settings.",
+      );
+      return;
+    }
+
+    // Public like identity and video downloads are ON by default. Persisted
+    // account choices override the default. Organization owners receive the
+    // corresponding download control for each organization they own.
+    setShowLikesPublicly(profileResult.data?.show_likes_publicly !== false);
+    setAllowVideoDownloads(profileResult.data?.allow_video_downloads !== false);
+    setAllowMentionsFrom(
+      profileResult.data?.allow_mentions_from === "followers" ||
+        profileResult.data?.allow_mentions_from === "nobody"
+        ? profileResult.data.allow_mentions_from
+        : "anyone",
+    );
+    setAllowTagsFrom(
+      profileResult.data?.allow_tags_from === "followers" ||
+        profileResult.data?.allow_tags_from === "nobody"
+        ? profileResult.data.allow_tags_from
+        : "anyone",
+    );
+    setMessagePrivacy(
+      profileResult.data?.message_privacy === "followers" ||
+        profileResult.data?.message_privacy === "following"
+        ? profileResult.data.message_privacy
+        : "everyone",
+    );
+    setManagedOrganizations(
+      ((organizationResult.data ?? []) as any[]).map((organization) => ({
+        id: String(organization.id),
+        name: String(organization.name || "Organization"),
+        allow_video_downloads: organization.allow_video_downloads !== false,
+      })),
+    );
+  }, [userId]);
+
+  const updateProfileInteractionPrivacy = useCallback(
+    async (
+      field: "allow_mentions_from" | "allow_tags_from",
+      value: MentionTagPrivacyMode,
+    ) => {
+      if (!userId) return;
+      const previous =
+        field === "allow_mentions_from" ? allowMentionsFrom : allowTagsFrom;
+      if (field === "allow_mentions_from") setAllowMentionsFrom(value);
+      else setAllowTagsFrom(value);
+      setSaving(true);
+      try {
+        const { error } = await (supabase as any)
+          .from("profiles")
+          .update({ [field]: value })
+          .eq("id", userId);
+        if (error) throw error;
+      } catch (error) {
+        if (field === "allow_mentions_from") setAllowMentionsFrom(previous);
+        else setAllowTagsFrom(previous);
+        Alert.alert(
+          "Could not save privacy setting",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setSaving(false);
+      }
+    },
+    [allowMentionsFrom, allowTagsFrom, userId],
+  );
+
+  const loadMessagePrivacy = useCallback(async () => {
+    if (!userId) return;
+    const [profileResult, legacySettings] = await Promise.all([
+      (supabase as any)
+        .from("profiles")
+        .select("message_privacy, message_privacy_migrated")
+        .eq("id", userId)
+        .maybeSingle(),
+      getOrCreateUserSettings(userId).catch((error) => {
+        console.warn(
+          "[1Go Settings] Could not read legacy message privacy preference:",
+          error,
+        );
+        return null;
+      }),
+    ]);
+    if (profileResult.error) throw profileResult.error;
+
+    const storedValue = profileResult.data?.message_privacy;
+    const isValidStoredValue =
+      storedValue === "everyone" ||
+      storedValue === "followers" ||
+      storedValue === "following";
+    let nextValue: MessagePrivacyMode = isValidStoredValue
+      ? storedValue
+      : "everyone";
+
+    // Carry forward any pre-existing Messages Privacy choice the previous
+    // settings helper stored before this profile-backed setting was introduced.
+    // Import a previous settings-helper choice only once. Without this marker,
+    // a stale legacy value could overwrite a newer profile-backed choice if a
+    // later best-effort mirror write failed.
+    if (profileResult.data?.message_privacy_migrated !== true) {
+      const legacyValue = legacySettings?.message_privacy;
+      const importedValue: MessagePrivacyMode =
+        legacyValue === "followers" ||
+        legacyValue === "following" ||
+        legacyValue === "everyone"
+          ? legacyValue
+          : nextValue;
+      const { error } = await (supabase as any)
+        .from("profiles")
+        .update({
+          message_privacy: importedValue,
+          message_privacy_migrated: true,
+        })
+        .eq("id", userId);
+      if (error) throw error;
+      nextValue = importedValue;
+    }
+    setMessagePrivacy(nextValue);
+  }, [userId]);
+
+  const updateMessagePrivacy = useCallback(
+    async (value: MessagePrivacyMode) => {
+      if (!userId) return;
+      const previous = messagePrivacy;
+      setMessagePrivacy(value);
+      setSaving(true);
+      try {
+        const { error } = await (supabase as any)
+          .from("profiles")
+          .update({ message_privacy: value, message_privacy_migrated: true })
+          .eq("id", userId);
+        if (error) throw error;
+        // Keep the previous settings helper's record in sync for other settings
+        // surfaces that may still read its message_privacy property.
+        try {
+          const saved = await updateUserSettings(userId, {
+            message_privacy: value,
+          } as UserSettingsPatch);
+          setSettings(saved);
+        } catch (legacyError) {
+          console.warn(
+            "[1Go Settings] Legacy message privacy mirror could not be updated:",
+            legacyError,
+          );
+        }
+      } catch (error) {
+        setMessagePrivacy(previous);
+        Alert.alert(
+          "Could not save message privacy",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setSaving(false);
+      }
+    },
+    [messagePrivacy, userId],
+  );
+
+  const updateContentPrivacy = useCallback(
+    async (
+      field: "show_likes_publicly" | "allow_video_downloads",
+      value: boolean,
+    ) => {
+      if (!userId) return;
+      const previous =
+        field === "show_likes_publicly"
+          ? showLikesPublicly
+          : allowVideoDownloads;
+
+      if (field === "show_likes_publicly") setShowLikesPublicly(value);
+      else setAllowVideoDownloads(value);
+
+      setSaving(true);
+      try {
+        const { error } = await (supabase as any)
+          .from("profiles")
+          .update({ [field]: value })
+          .eq("id", userId);
+        if (error) throw error;
+      } catch (error) {
+        if (field === "show_likes_publicly") setShowLikesPublicly(previous);
+        else setAllowVideoDownloads(previous);
+        Alert.alert(
+          "Could not save privacy setting",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setSaving(false);
+      }
+    },
+    [allowVideoDownloads, showLikesPublicly, userId],
+  );
+
+  const updateOrganizationVideoPrivacy = useCallback(
+    async (organizationId: string, value: boolean) => {
+      if (!userId) return;
+      const previous = managedOrganizations;
+      setManagedOrganizations((current) =>
+        current.map((organization) =>
+          organization.id === organizationId
+            ? { ...organization, allow_video_downloads: value }
+            : organization,
+        ),
+      );
+      setSaving(true);
+      try {
+        const { error } = await (supabase as any)
+          .from("organizations")
+          .update({ allow_video_downloads: value })
+          .eq("id", organizationId)
+          .eq("owner_id", userId);
+        if (error) throw error;
+      } catch (error) {
+        setManagedOrganizations(previous);
+        Alert.alert(
+          "Could not save organization setting",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setSaving(false);
+      }
+    },
+    [managedOrganizations, userId],
+  );
 
   const loadBlocked = useCallback(async () => {
     if (!userId) return;
@@ -548,6 +850,9 @@ export default function SettingsDetailScreen() {
       setLoading(true);
       try {
         await loadSettings();
+        if (section === "appearance") await loadTimeFormat();
+        if (section === "profile-visibility") await loadContentPrivacy();
+        if (section === "messages-privacy") await loadMessagePrivacy();
         if (section === "blocked-accounts") await loadBlocked();
         if (section === "follow-requests") await loadRequests();
         if (section === "content-preferences") await loadInterests();
@@ -569,6 +874,9 @@ export default function SettingsDetailScreen() {
   }, [
     section,
     loadSettings,
+    loadTimeFormat,
+    loadContentPrivacy,
+    loadMessagePrivacy,
     loadBlocked,
     loadRequests,
     loadInterests,
@@ -595,6 +903,35 @@ export default function SettingsDetailScreen() {
       }
     },
     [settings, userId],
+  );
+
+  const updateTimeFormat = useCallback(
+    async (value: TimeFormatPreference) => {
+      if (!userId) return;
+      const previous = timeFormat;
+      setTimeFormat(value);
+      setSaving(true);
+      try {
+        const { data, error: userError } = await supabase.auth.getUser();
+        if (userError) throw userError;
+        const { error } = await supabase.auth.updateUser({
+          data: {
+            ...(data.user?.user_metadata ?? {}),
+            time_format: value,
+          },
+        });
+        if (error) throw error;
+      } catch (error) {
+        setTimeFormat(previous);
+        Alert.alert(
+          "Could not save time format",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setSaving(false);
+      }
+    },
+    [timeFormat, userId],
   );
 
   const unblock = async (targetId: string) => {
@@ -705,6 +1042,32 @@ export default function SettingsDetailScreen() {
       </View>
     );
   };
+
+  const renderProfileInteractionPrivacy = (
+    title: string,
+    field: "allow_mentions_from" | "allow_tags_from",
+    value: MentionTagPrivacyMode,
+  ) => (
+    <View style={styles.settingBlock} key={field}>
+      <Text style={[styles.fieldTitle, { color: colors.textPrimary }]}>
+        {title}
+      </Text>
+      <View style={styles.optionGroup}>
+        {mentionTagPrivacyOptions.map((option) => (
+          <OptionRow
+            key={option.value}
+            title={option.label}
+            description={option.description}
+            selected={value === option.value}
+            onPress={() =>
+              void updateProfileInteractionPrivacy(field, option.value)
+            }
+            colors={colors}
+          />
+        ))}
+      </View>
+    </View>
+  );
 
   const renderContent = () => {
     if (!settings) return null;
@@ -860,6 +1223,30 @@ export default function SettingsDetailScreen() {
               />
             ))}
           </View>
+          <Text
+            style={[
+              styles.fieldTitle,
+              { color: colors.textPrimary, marginTop: 16 },
+            ]}
+          >
+            TIME FORMAT
+          </Text>
+          <View style={styles.optionGroup}>
+            <OptionRow
+              title="12-hour"
+              description="Display times like 2:45 PM."
+              selected={timeFormat === "12h"}
+              onPress={() => void updateTimeFormat("12h")}
+              colors={colors}
+            />
+            <OptionRow
+              title="24-hour"
+              description="Display times like 14:45."
+              selected={timeFormat === "24h"}
+              onPress={() => void updateTimeFormat("24h")}
+              colors={colors}
+            />
+          </View>
         </>
       );
     }
@@ -878,6 +1265,74 @@ export default function SettingsDetailScreen() {
           {renderVisibility("Phone number", "phone_visibility")}
           {renderVisibility("Location", "location_visibility")}
           {renderVisibility("Interests", "interests_visibility")}
+          <Text
+            style={[
+              styles.fieldTitle,
+              { color: colors.textPrimary, marginTop: 8 },
+            ]}
+          >
+            CONTENT PRIVACY
+          </Text>
+          <SwitchRow
+            title="Show my likes publicly"
+            subtitle="When on, people who can view a post can see your name and profile picture in its likes list. When off, your likes still count, but your identity is hidden."
+            value={showLikesPublicly}
+            onChange={(value) =>
+              void updateContentPrivacy("show_likes_publicly", value)
+            }
+            colors={colors}
+          />
+          <SwitchRow
+            title="Allow people to download my videos"
+            subtitle="Enabled by default. Turn this off to prevent people from downloading videos you publish. Pictures remain downloadable."
+            value={allowVideoDownloads}
+            onChange={(value) =>
+              void updateContentPrivacy("allow_video_downloads", value)
+            }
+            colors={colors}
+          />
+          <Text
+            style={[
+              styles.fieldTitle,
+              { color: colors.textPrimary, marginTop: 10 },
+            ]}
+          >
+            MENTIONS & TAGS
+          </Text>
+          {renderProfileInteractionPrivacy(
+            "Who can mention you?",
+            "allow_mentions_from",
+            allowMentionsFrom,
+          )}
+          {renderProfileInteractionPrivacy(
+            "Who can tag you in posts?",
+            "allow_tags_from",
+            allowTagsFrom,
+          )}
+          {managedOrganizations.length ? (
+            <>
+              <Text
+                style={[
+                  styles.fieldTitle,
+                  { color: colors.textPrimary, marginTop: 8 },
+                ]}
+              >
+                ORGANIZATION VIDEO PRIVACY
+              </Text>
+              {managedOrganizations.map((organization) => (
+                <SwitchRow
+                  key={organization.id}
+                  title={`Allow downloads — ${organization.name}`}
+                  subtitle="Controls whether people can download videos published by this organization. Enabled by default."
+                  value={organization.allow_video_downloads}
+                  onChange={(value) =>
+                    void updateOrganizationVideoPrivacy(organization.id, value)
+                  }
+                  colors={colors}
+                />
+              ))}
+            </>
+          ) : null}
           <InfoCard colors={colors}>
             <Text style={[styles.infoText, { color: colors.textSecondary }]}>
               Phone number is not currently part of the verified sign-in
@@ -921,10 +1376,8 @@ export default function SettingsDetailScreen() {
                 key={option.value}
                 title={option.label}
                 description={option.description}
-                selected={settings.message_privacy === option.value}
-                onPress={() =>
-                  void saveSettings({ message_privacy: option.value })
-                }
+                selected={messagePrivacy === option.value}
+                onPress={() => void updateMessagePrivacy(option.value)}
                 colors={colors}
               />
             ))}
@@ -957,7 +1410,7 @@ export default function SettingsDetailScreen() {
                 ]}
               >
                 <Ionicons
-                  name="person"
+                  name="person-outline"
                   size={19}
                   color={colors.textSecondary}
                 />
@@ -1028,7 +1481,7 @@ export default function SettingsDetailScreen() {
                 ]}
               >
                 <Ionicons
-                  name="person"
+                  name="person-outline"
                   size={19}
                   color={colors.textSecondary}
                 />
@@ -1096,11 +1549,11 @@ export default function SettingsDetailScreen() {
       return (
         <InfoCard colors={colors}>
           <Text style={[styles.infoText, { color: colors.textSecondary }]}>
-            The four switches on the main Settings screen control in-app
-            notifications for messages, room activity, new followers, and
-            mentions or replies. The database migration applies those choices
-            when notification records are created. Device push delivery is a
-            separate service and is not configured by these switches yet.
+            Mention and tag activity is saved in the shared post activity
+            notification stream and appears in the Notifications screen. This
+            detail page is informational; it does not change per-category
+            notification delivery preferences. Device push delivery is a
+            separate service and is not configured here.
           </Text>
         </InfoCard>
       );
@@ -1534,32 +1987,43 @@ export default function SettingsDetailScreen() {
         </Text>
         <View style={styles.backSpacer} />
       </View>
-      <ScrollView
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={styles.content}
+      <KeyboardAvoidingView
+        style={styles.keyboardAvoiding}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        keyboardVerticalOffset={0}
       >
-        {loading ? (
-          <View style={styles.loading}>
-            <ActivityIndicator color={colors.primary} size="large" />
-            <Text style={[styles.infoText, { color: colors.textSecondary }]}>
-              Loading…
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={
+            Platform.OS === "ios" ? "interactive" : "on-drag"
+          }
+          contentContainerStyle={styles.content}
+        >
+          {loading ? (
+            <View style={styles.loading}>
+              <ActivityIndicator color={colors.primary} size="large" />
+              <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+                Loading…
+              </Text>
+            </View>
+          ) : (
+            renderContent()
+          )}
+          {saving ? (
+            <Text style={[styles.savingText, { color: colors.textSecondary }]}>
+              Saving…
             </Text>
-          </View>
-        ) : (
-          renderContent()
-        )}
-        {saving ? (
-          <Text style={[styles.savingText, { color: colors.textSecondary }]}>
-            Saving…
-          </Text>
-        ) : null}
-      </ScrollView>
+          ) : null}
+        </ScrollView>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   safeArea: { flex: 1 },
+  keyboardAvoiding: { flex: 1 },
   header: {
     minHeight: 62,
     borderBottomWidth: 1,

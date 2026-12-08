@@ -183,8 +183,16 @@ function formatFollowerLabel(value: number | null | undefined) {
   return `${formatCount(value)} follower${Number(value || 0) === 1 ? "" : "s"}`;
 }
 
-function formatPeople(value: number | null | undefined) {
-  return `${formatCount(value)} ${Number(value || 0) === 1 ? "person" : "people"}`;
+function formatPeople(
+  value: number | null | undefined,
+  maximum?: number | null,
+) {
+  const currentNumber = Math.max(0, Number(value ?? 0));
+  const max = Number(maximum ?? 0);
+  const current = Number.isFinite(currentNumber)
+    ? String(Math.floor(currentNumber))
+    : "0";
+  return `${current}/${Number.isFinite(max) && max > 0 ? String(Math.floor(max)) : "∞"}`;
 }
 
 function isHttpUrl(value: string | null | undefined) {
@@ -224,6 +232,44 @@ function isEligibleForLive(room: DiscoverRoom) {
   if (room.room_type === "permanent") return true;
   if (!room.expires_at) return true;
   return new Date(room.expires_at).getTime() > Date.now();
+}
+
+/** A room with a configured limit is joinable only when its live member
+ * count can be verified and is below that limit. A missing/failed count fails
+ * closed so a full room is never advertised as LIVE or recommended. */
+function hasRoomCapacity(
+  room: DiscoverRoom,
+  participantCounts: Map<string, number>,
+) {
+  const maximum = Number(room.max_participants ?? 0);
+  if (!Number.isFinite(maximum) || maximum <= 0) return true;
+  const current = participantCounts.get(room.id);
+  return (
+    typeof current === "number" && Number.isFinite(current) && current < maximum
+  );
+}
+
+async function getRoomParticipantCounts(roomIds: string[]) {
+  const counts = new Map<string, number>();
+  const ids = Array.from(new Set(roomIds.filter(Boolean)));
+  for (let offset = 0; offset < ids.length; offset += 8) {
+    const batch = ids.slice(offset, offset + 8);
+    const results = await Promise.all(
+      batch.map(async (roomId) => {
+        try {
+          const { data, error } = await (supabase as any).rpc(
+            "get_room_participant_count",
+            { p_room_id: roomId },
+          );
+          return [roomId, error ? Number.NaN : Number(data)] as const;
+        } catch {
+          return [roomId, Number.NaN] as const;
+        }
+      }),
+    );
+    results.forEach(([roomId, count]) => counts.set(roomId, count));
+  }
+  return counts;
 }
 
 /**
@@ -369,6 +415,9 @@ export default function DiscoverScreen() {
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [topics, setTopics] = useState<Topic[]>([]);
   const [liveRoomIds, setLiveRoomIds] = useState<Set<string>>(new Set());
+  const [roomParticipantCounts, setRoomParticipantCounts] = useState<
+    Map<string, number>
+  >(new Map());
   const [joinedRoomIds, setJoinedRoomIds] = useState<Set<string>>(new Set());
   const [joinedRoomsCheckFailed, setJoinedRoomsCheckFailed] = useState(false);
   const [categoryScrollOffset, setCategoryScrollOffset] = useState(0);
@@ -417,9 +466,14 @@ export default function DiscoverScreen() {
   const liveRooms = useMemo(
     () =>
       rooms
-        .filter((room) => isEligibleForLive(room) && liveRoomIds.has(room.id))
+        .filter(
+          (room) =>
+            isEligibleForLive(room) &&
+            hasRoomCapacity(room, roomParticipantCounts) &&
+            liveRoomIds.has(room.id),
+        )
         .slice(0, 5),
-    [rooms, liveRoomIds],
+    [rooms, liveRoomIds, roomParticipantCounts],
   );
 
   const roomsForYou = useMemo(() => {
@@ -428,7 +482,11 @@ export default function DiscoverScreen() {
     if (joinedRoomsCheckFailed) return [];
 
     const liveIds = new Set(liveRooms.map((room) => room.id));
-    const availableRooms = rooms.filter((room) => !joinedRoomIds.has(room.id));
+    const availableRooms = rooms.filter(
+      (room) =>
+        !joinedRoomIds.has(room.id) &&
+        hasRoomCapacity(room, roomParticipantCounts),
+    );
     const nonLiveRooms = availableRooms.filter((room) => !liveIds.has(room.id));
     const candidates = nonLiveRooms.length ? nonLiveRooms : availableRooms;
     const recentlyShown = new Set(recentlyShownRoomIdsRef.current);
@@ -465,6 +523,7 @@ export default function DiscoverScreen() {
     joinedRoomsCheckFailed,
     roomCategoryAffinity,
     roomRecommendationSeed,
+    roomParticipantCounts,
   ]);
 
   const peopleToMeet = useMemo(() => {
@@ -661,8 +720,24 @@ export default function DiscoverScreen() {
         resolveOrganizationImages(organizationRows),
       ]);
 
-    const eligibleRoomIds = resolvedRooms
-      .filter(isEligibleForLive)
+    const participantCounts = await getRoomParticipantCounts(
+      resolvedRooms
+        .filter((room) => Number(room.max_participants ?? 0) > 0)
+        .map((room) => room.id),
+    );
+    const roomsWithCounts = resolvedRooms.map((room) => ({
+      ...room,
+      current_participants:
+        participantCounts.get(room.id) !== undefined &&
+        Number.isFinite(participantCounts.get(room.id))
+          ? participantCounts.get(room.id)!
+          : room.current_participants,
+    }));
+    const eligibleRoomIds = roomsWithCounts
+      .filter(
+        (room) =>
+          isEligibleForLive(room) && hasRoomCapacity(room, participantCounts),
+      )
       .map((room) => room.id);
     const strictLiveIds = await getStrictLiveRoomIds(eligibleRoomIds);
 
@@ -784,7 +859,8 @@ export default function DiscoverScreen() {
     setRoomCategoryAffinity(nextCategoryAffinity);
     setJoinedRoomIds(joinedIds);
     setJoinedRoomsCheckFailed(membershipCheckFailed);
-    setRooms(resolvedRooms);
+    setRooms(roomsWithCounts);
+    setRoomParticipantCounts(participantCounts);
     setPeople(
       resolvedPeople
         .filter((person) => person.id)
@@ -920,11 +996,31 @@ export default function DiscoverScreen() {
         p_limit: 100,
       });
       const resolved = await resolveRoomImages(rows);
-      const refreshedLiveIds = await getStrictLiveRoomIds(
-        resolved.filter(isEligibleForLive).map((room) => room.id),
+      const participantCounts = await getRoomParticipantCounts(
+        resolved
+          .filter((room) => Number(room.max_participants ?? 0) > 0)
+          .map((room) => room.id),
       );
-      setLiveRoomIds((current) => new Set([...current, ...refreshedLiveIds]));
-      setRooms(resolved);
+      const resolvedWithCounts = resolved.map((room) => ({
+        ...room,
+        current_participants:
+          participantCounts.get(room.id) !== undefined &&
+          Number.isFinite(participantCounts.get(room.id))
+            ? participantCounts.get(room.id)!
+            : room.current_participants,
+      }));
+      const refreshedLiveIds = await getStrictLiveRoomIds(
+        resolvedWithCounts
+          .filter(
+            (room) =>
+              isEligibleForLive(room) &&
+              hasRoomCapacity(room, participantCounts),
+          )
+          .map((room) => room.id),
+      );
+      setLiveRoomIds(refreshedLiveIds);
+      setRoomParticipantCounts(participantCounts);
+      setRooms(resolvedWithCounts);
     } catch (error: any) {
       console.error("[1Go Discover] Room suggestions refresh failed:", error);
       Alert.alert(
@@ -1156,13 +1252,35 @@ export default function DiscoverScreen() {
             ),
           ]);
 
+        const searchParticipantCounts = await getRoomParticipantCounts(
+          resolvedRooms
+            .filter((room) => Number(room.max_participants ?? 0) > 0)
+            .map((room) => room.id),
+        );
+        const searchRoomsWithCounts = resolvedRooms.map((room) => ({
+          ...room,
+          current_participants:
+            searchParticipantCounts.get(room.id) !== undefined &&
+            Number.isFinite(searchParticipantCounts.get(room.id))
+              ? searchParticipantCounts.get(room.id)!
+              : room.current_participants,
+        }));
         const searchLiveIds = await getStrictLiveRoomIds(
-          resolvedRooms.filter(isEligibleForLive).map((room) => room.id),
+          searchRoomsWithCounts
+            .filter(
+              (room) =>
+                isEligibleForLive(room) &&
+                hasRoomCapacity(room, searchParticipantCounts),
+            )
+            .map((room) => room.id),
         );
         setLiveRoomIds((current) => new Set([...current, ...searchLiveIds]));
+        setRoomParticipantCounts(
+          (current) => new Map([...current, ...searchParticipantCounts]),
+        );
 
         setSearchResults({
-          rooms: resolvedRooms,
+          rooms: searchRoomsWithCounts,
           people: resolvedPeople,
           organizations: resolvedOrganizations,
           topics: topicRows,
@@ -1201,10 +1319,15 @@ export default function DiscoverScreen() {
     const roomsForCategory =
       activeCategory === "live"
         ? searchResults.rooms.filter(
-            (room) => isEligibleForLive(room) && liveRoomIds.has(room.id),
+            (room) =>
+              isEligibleForLive(room) &&
+              hasRoomCapacity(room, roomParticipantCounts) &&
+              liveRoomIds.has(room.id),
           )
         : activeCategory === "all" || activeCategory === "rooms"
-          ? searchResults.rooms
+          ? searchResults.rooms.filter((room) =>
+              hasRoomCapacity(room, roomParticipantCounts),
+            )
           : [];
 
     return {
@@ -1224,7 +1347,13 @@ export default function DiscoverScreen() {
           ? searchResults.topics
           : [],
     };
-  }, [activeCategory, followedPeople, liveRoomIds, searchResults]);
+  }, [
+    activeCategory,
+    followedPeople,
+    liveRoomIds,
+    roomParticipantCounts,
+    searchResults,
+  ]);
 
   const searchTotal =
     scopedSearchResults.rooms.length +
@@ -2179,7 +2308,7 @@ function LiveRoomCard({
           />
           <Text style={[styles.roomPeople, { color: colors.textSecondary }]}>
             {" "}
-            {formatPeople(room.current_participants)}
+            {formatPeople(room.current_participants, room.max_participants)}
           </Text>
         </View>
       </View>
@@ -2226,7 +2355,7 @@ function RoomRow({
         </Text>
         <View style={styles.roomRowMetaLine}>
           <Text style={[styles.roomRowPeople, { color: colors.textSecondary }]}>
-            {formatPeople(room.current_participants)}
+            {formatPeople(room.current_participants, room.max_participants)}
           </Text>
         </View>
       </View>

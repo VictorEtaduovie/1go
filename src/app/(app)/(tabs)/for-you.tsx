@@ -7,6 +7,7 @@ import React, {
 } from "react";
 import {
   ActivityIndicator,
+  Animated,
   Alert,
   BackHandler,
   Image,
@@ -49,6 +50,7 @@ import {
   useAudioRecorder,
   useAudioPlayer,
   useAudioPlayerStatus,
+  useAudioSampleListener,
 } from "expo-audio";
 
 import { useAuth } from "@/features/auth/AuthProvider";
@@ -76,6 +78,7 @@ const LIVE_MIN_UNIQUE_USERS_5M = 3;
 const LIVE_MIN_MESSAGES_1M = 2;
 
 type FeedTab = "forYou" | "following";
+type FeedPostFilter = "all" | "videos";
 
 type Room = {
   id: string;
@@ -95,6 +98,24 @@ type PostMediaItem = {
   mediaType: string | null;
   sortOrder: number;
   durationMs?: number | null;
+};
+
+type EmbeddedOriginalPost = {
+  id: string;
+  authorType: "person" | "organization";
+  authorId: string;
+  name: string;
+  username: string | null;
+  avatarUrl: string | null;
+  verified: boolean;
+  allowVideoDownloads?: boolean;
+  time: string;
+  updatedAt?: string | null;
+  text: string;
+  mediaItems: PostMediaItem[];
+  taggedPeople: TaggedPostPerson[];
+  room: Room | null;
+  topicName: string | null;
 };
 
 type LikePerson = {
@@ -118,14 +139,18 @@ type Post = {
   username: string | null;
   avatarUrl: string | null;
   verified: boolean;
+  allowVideoDownloads?: boolean;
   time: string;
   createdAt: string;
+  updatedAt?: string | null;
   text: string;
   mediaUrl: string | null;
   mediaPath: string | null;
   mediaType: string | null;
   mediaItems: PostMediaItem[];
   taggedPeople?: TaggedPostPerson[];
+  isReshared?: boolean;
+  originalPost?: EmbeddedOriginalPost | null;
   viewCount: number;
   savedByMe: boolean;
   likes: number;
@@ -137,8 +162,115 @@ type Post = {
   room: Room | null;
   roomId: string | null;
   topicId: string | null;
+  topicName?: string | null;
+
   score: number;
 };
+
+function isVideoMediaItem(item: PostMediaItem): boolean {
+  const mediaType = item.mediaType?.toLowerCase().trim();
+  if (mediaType) return mediaType.includes("video");
+
+  // Older media rows may have a missing MIME type. Use a video file extension
+  // as a fallback without treating images or other attachments as videos.
+  return [item.path, item.url].some((value) =>
+    Boolean(value && /\.(mp4|mov|m4v|webm|mkv|3gp|avi)(?:$|[?#])/i.test(value)),
+  );
+}
+
+function postHasOnlyVideoMedia(post: Post): boolean {
+  const ownMediaItems = post.mediaItems?.length
+    ? post.mediaItems
+    : post.mediaUrl
+      ? [
+          {
+            id: post.id,
+            url: post.mediaUrl,
+            path: post.mediaPath,
+            mediaType: post.mediaType,
+            sortOrder: 0,
+          },
+        ]
+      : [];
+  const displayedMediaItems = [
+    ...ownMediaItems,
+    ...(post.originalPost?.mediaItems ?? []),
+  ];
+
+  return (
+    displayedMediaItems.length > 0 &&
+    displayedMediaItems.every(isVideoMediaItem)
+  );
+}
+
+const SHARED_POST_MESSAGE_PREFIX = "\u20631GO_SHARED_POST:";
+
+/** Preserve the complete feed post as a structured chat/room attachment. */
+function buildSharedPostSnapshot(post: Post) {
+  const mediaItems = post.mediaItems?.length
+    ? post.mediaItems
+    : post.mediaUrl
+      ? [
+          {
+            id: post.id,
+            url: post.mediaUrl,
+            path: post.mediaPath,
+            mediaType: post.mediaType,
+            sortOrder: 0,
+          },
+        ]
+      : [];
+
+  const snapshot = {
+    id: post.id,
+    authorType: post.authorType,
+    authorId: post.authorId,
+    name: post.name,
+    username: post.username,
+    avatarUrl: post.avatarUrl,
+    verified: post.verified,
+    allowVideoDownloads: post.allowVideoDownloads,
+    time: post.time,
+    createdAt: post.createdAt,
+    updatedAt: post.updatedAt ?? null,
+    text: post.text,
+    taggedPeople: post.taggedPeople ?? [],
+    mediaItems: mediaItems.map((item) => ({
+      id: item.id,
+      url: item.url,
+      path: item.path,
+      mediaType: item.mediaType,
+      sortOrder: item.sortOrder,
+      durationMs: item.durationMs ?? null,
+    })),
+    room: post.room
+      ? {
+          id: post.room.id,
+          name: post.room.name,
+          description: post.room.description,
+          imageUrl: post.room.imageUrl,
+          people: post.room.people,
+          status: post.room.status,
+          visibility: post.room.visibility,
+          isMember: post.room.isMember,
+        }
+      : null,
+    topicName: post.topicName,
+    viewCount: post.viewCount,
+    likes: post.likes,
+    comments: post.comments,
+    shares: post.shares,
+    likedByMe: post.likedByMe,
+    isReshared: Boolean(post.isReshared),
+    originalPost: post.originalPost ?? null,
+  };
+
+  return snapshot;
+}
+
+function buildSharedPostMessageBody(post: Post): string {
+  return `${SHARED_POST_MESSAGE_PREFIX}${JSON.stringify(buildSharedPostSnapshot(post))}`;
+}
 
 type CommentItem = {
   id: string;
@@ -149,6 +281,8 @@ type CommentItem = {
   avatarUrl: string | null;
   body: string;
   createdAt: string;
+  updatedAt?: string;
+  isEdited?: boolean;
   parentCommentId: string | null;
   likes: number;
   likedByMe: boolean;
@@ -398,6 +532,21 @@ function formatVoiceTime(secondsValue: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+function AudioSampleCapture({
+  player,
+  onSample,
+}: {
+  player: any;
+  onSample: (sample: any) => void;
+}) {
+  const handleSample = useCallback(
+    (sample: any) => onSample(sample),
+    [onSample],
+  );
+  useAudioSampleListener(player, handleSample);
+  return null;
+}
+
 function AudioClipPlayer({
   uri,
   colors,
@@ -413,23 +562,114 @@ function AudioClipPlayer({
   const status = useAudioPlayerStatus(player);
   const duration = Number(status.duration ?? 0);
   const currentTime = Number(status.currentTime ?? 0);
+  const barCount = compact ? 28 : 42;
+  // Start with a quiet neutral waveform. Real bar heights are filled from the
+  // decoded PCM samples while this voice note is playing; no URI-seeded
+  // pseudo-random waveform is presented as if it were the recording.
+  const [waveformHeights, setWaveformHeights] = useState<number[]>(() =>
+    Array.from({ length: barCount }, () => 4),
+  );
+  const [audioSamplingAllowed, setAudioSamplingAllowed] = useState(
+    Platform.OS !== "android",
+  );
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubTime, setScrubTime] = useState(0);
   const railRef = useRef<View | null>(null);
   const railPageX = useRef(0);
   const railWidth = useRef(0);
   const durationRef = useRef(duration);
+  const currentTimeRef = useRef(currentTime);
   const playingRef = useRef(Boolean(status.playing));
   const scrubTimeRef = useRef(0);
   const wasPlayingBeforeScrub = useRef(false);
 
   durationRef.current = duration;
+  currentTimeRef.current = currentTime;
   playingRef.current = Boolean(status.playing);
   scrubTimeRef.current = scrubTime;
+
+  useEffect(() => {
+    let active = true;
+    if (Platform.OS !== "android") {
+      setAudioSamplingAllowed(true);
+      return () => {
+        active = false;
+      };
+    }
+
+    // Audio sampling on Android requires RECORD_AUDIO. Check the existing
+    // permission without prompting; playback must never trigger a microphone
+    // permission dialog. Voice playback itself continues if permission is off.
+    void AudioModule.getRecordingPermissionsAsync()
+      .then((permission) => {
+        if (active) setAudioSamplingAllowed(Boolean(permission.granted));
+      })
+      .catch(() => {
+        if (active) setAudioSamplingAllowed(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setWaveformHeights(Array.from({ length: barCount }, () => 4));
+  }, [barCount, uri]);
+
+  const captureWaveformSample = useCallback(
+    (sample: any) => {
+      const channels = Array.isArray(sample?.channels) ? sample.channels : [];
+      let sumSquares = 0;
+      let peak = 0;
+      let frameCount = 0;
+
+      for (const channel of channels) {
+        const frames = channel?.frames;
+        if (!frames || typeof frames.length !== "number") continue;
+        for (let frameIndex = 0; frameIndex < frames.length; frameIndex += 1) {
+          const value = Number(frames[frameIndex]) || 0;
+          const absolute = Math.abs(value);
+          sumSquares += value * value;
+          if (absolute > peak) peak = absolute;
+          frameCount += 1;
+        }
+      }
+
+      if (!frameCount) return;
+      const rms = Math.sqrt(sumSquares / frameCount);
+      // PCM frames are normalized from -1 to 1. RMS reflects average loudness;
+      // peak preserves short, clear transients without making every bar tall.
+      const level = Math.max(0, Math.min(1, rms * 3.4 + peak * 0.12));
+      const barHeight = Math.round(4 + level * 22);
+      const timestamp = Math.max(
+        0,
+        Number(sample?.timestamp ?? currentTimeRef.current) || 0,
+      );
+      const totalDuration = durationRef.current;
+      if (totalDuration <= 0) return;
+      const barIndex = Math.max(
+        0,
+        Math.min(
+          barCount - 1,
+          Math.floor((timestamp / totalDuration) * barCount),
+        ),
+      );
+
+      setWaveformHeights((current) => {
+        if (barHeight <= (current[barIndex] ?? 4)) return current;
+        const next = current.slice();
+        next[barIndex] = barHeight;
+        return next;
+      });
+    },
+    [barCount],
+  );
 
   const displayedTime = isScrubbing ? scrubTime : currentTime;
   const progress =
     duration > 0 ? Math.max(0, Math.min(1, displayedTime / duration)) : 0;
+  const progressedBars = Math.round(progress * waveformHeights.length);
 
   const getTimeFromPageX = useCallback((pageX: number) => {
     const width = railWidth.current;
@@ -536,6 +776,11 @@ function AudioClipPlayer({
         marginTop: compact ? 5 : 8,
       }}
     >
+      {status.playing &&
+      audioSamplingAllowed &&
+      player.isAudioSamplingSupported ? (
+        <AudioSampleCapture player={player} onSample={captureWaveformSample} />
+      ) : null}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={
@@ -576,7 +821,7 @@ function AudioClipPlayer({
           }}
           {...seekResponder.panHandlers}
           accessibilityRole="adjustable"
-          accessibilityLabel="Voice note playback position"
+          accessibilityLabel="Voice note waveform and playback position"
           accessibilityValue={{
             min: 0,
             max: Math.round(duration),
@@ -584,43 +829,27 @@ function AudioClipPlayer({
             text: `${formatVoiceTime(displayedTime)} of ${formatVoiceTime(duration)}`,
           }}
           style={{
-            height: 24,
+            height: 30,
             marginTop: 1,
-            justifyContent: "center",
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
           }}
         >
-          <View
-            pointerEvents="none"
-            style={{
-              height: 4,
-              borderRadius: 4,
-              backgroundColor: colors.border,
-              overflow: "visible",
-            }}
-          >
+          {waveformHeights.map((barHeight, index) => (
             <View
+              key={`${index}-${barHeight}`}
+              pointerEvents="none"
               style={{
-                width: `${progress * 100}%`,
-                height: 4,
-                borderRadius: 4,
-                backgroundColor: colors.primary,
+                width: compact ? 2 : 2.4,
+                height: barHeight,
+                borderRadius: 2,
+                backgroundColor:
+                  index < progressedBars ? colors.primary : colors.border,
+                opacity: index < progressedBars ? 1 : 0.92,
               }}
             />
-          </View>
-          <View
-            pointerEvents="none"
-            style={{
-              position: "absolute",
-              left: `${progress * 100}%`,
-              width: 10,
-              height: 10,
-              marginLeft: -5,
-              borderRadius: 5,
-              backgroundColor: colors.primary,
-              borderWidth: 2,
-              borderColor: colors.surface,
-            }}
-          />
+          ))}
         </View>
       </View>
 
@@ -789,6 +1018,7 @@ function ReactionPeopleSheet({
   bottomInset,
   onClose,
   onOpenProfile,
+  onViewAvatar,
   isBlocked,
   resolveAvatar,
 }: {
@@ -800,6 +1030,7 @@ function ReactionPeopleSheet({
   bottomInset: number;
   onClose: () => void;
   onOpenProfile: (userId: string) => void;
+  onViewAvatar: (uri: string, name: string) => void;
   isBlocked: (userId: string) => boolean;
   resolveAvatar: (path: string | null) => Promise<string | null>;
 }) {
@@ -1081,43 +1312,64 @@ function ReactionPeopleSheet({
                   (option) => option.type === person.reactionType,
                 )?.label ?? "Like";
               return (
-                <Pressable
+                <View
                   key={person.id}
-                  disabled={isBlocked(person.id)}
-                  onPress={() => {
-                    onClose();
-                    onOpenProfile(person.id);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel={`${person.name}, reacted ${reactionLabel}`}
                   style={[
                     styles.likesPersonRow,
                     { borderBottomColor: colors.divider },
                   ]}
                 >
                   {person.avatarUrl ? (
-                    <Image
-                      source={{ uri: person.avatarUrl }}
-                      style={styles.likesPersonAvatar}
-                      resizeMode="cover"
-                      fadeDuration={0}
-                    />
+                    <Pressable
+                      disabled={isBlocked(person.id)}
+                      onPress={() =>
+                        onViewAvatar(
+                          person.avatarUrl as string,
+                          `${person.name}'s profile picture`,
+                        )
+                      }
+                      accessibilityRole="button"
+                      accessibilityLabel={`View ${person.name}'s profile picture`}
+                    >
+                      <Image
+                        source={{ uri: person.avatarUrl }}
+                        style={styles.likesPersonAvatar}
+                        resizeMode="cover"
+                        fadeDuration={0}
+                      />
+                    </Pressable>
                   ) : (
-                    <View
+                    <Pressable
+                      disabled={isBlocked(person.id)}
+                      onPress={() => {
+                        onClose();
+                        onOpenProfile(person.id);
+                      }}
                       style={[
                         styles.likesPersonAvatar,
                         styles.defaultCommentAvatar,
                         { backgroundColor: colors.background },
                       ]}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open ${person.name}'s profile`}
                     >
                       <Ionicons
                         name="person-outline"
                         size={18}
                         color={colors.textSecondary}
                       />
-                    </View>
+                    </Pressable>
                   )}
-                  <View style={{ flex: 1, minWidth: 0 }}>
+                  <Pressable
+                    disabled={isBlocked(person.id)}
+                    onPress={() => {
+                      onClose();
+                      onOpenProfile(person.id);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${person.name}, reacted ${reactionLabel}. Open profile`}
+                    style={{ flex: 1, minWidth: 0 }}
+                  >
                     <Text
                       numberOfLines={1}
                       style={[
@@ -1138,7 +1390,7 @@ function ReactionPeopleSheet({
                         @{person.username}
                       </Text>
                     ) : null}
-                  </View>
+                  </Pressable>
                   <View
                     style={[
                       styles.reactionPersonBadge,
@@ -1147,7 +1399,7 @@ function ReactionPeopleSheet({
                   >
                     <ReactionEmoji type={person.reactionType} size={22} />
                   </View>
-                </Pressable>
+                </View>
               );
             })}
 
@@ -1203,7 +1455,7 @@ function ReactionPeopleSheet({
     </Modal>
   );
 }
-type ShareDestinationMode = "menu" | "room" | "message";
+type ShareDestinationMode = "menu" | "reshare" | "room" | "message";
 type DirectShareTarget = {
   chatId: string;
   userId: string;
@@ -1238,6 +1490,7 @@ type ProfileRow = {
   profile_photo_url: string | null;
   status?: string | null;
   show_likes_publicly?: boolean | null;
+  allow_video_downloads?: boolean | null;
 };
 
 type OrganizationRow = {
@@ -1247,6 +1500,7 @@ type OrganizationRow = {
   logo_url: string | null;
   is_verified: boolean | null;
   status?: string | null;
+  allow_video_downloads?: boolean | null;
 };
 
 type RawRoom = Record<string, any>;
@@ -1295,12 +1549,14 @@ function RichText({
   colors,
   onHashtagPress,
   numberOfLines,
+  onTextLayout,
 }: {
   value: string;
   style: any;
   colors: ThemeColors;
   onHashtagPress?: (tag: string) => void;
   numberOfLines?: number;
+  onTextLayout?: (event: any) => void;
 }) {
   const tokens =
     value.match(
@@ -1308,7 +1564,11 @@ function RichText({
     ) ?? [];
   if (!tokens.length)
     return (
-      <Text style={style} numberOfLines={numberOfLines}>
+      <Text
+        style={style}
+        numberOfLines={numberOfLines}
+        onTextLayout={onTextLayout}
+      >
         {value}
       </Text>
     );
@@ -1370,9 +1630,103 @@ function RichText({
   });
   if (cursor < value.length) children.push(value.slice(cursor));
   return (
-    <Text style={style} numberOfLines={numberOfLines}>
+    <Text
+      style={style}
+      numberOfLines={numberOfLines}
+      onTextLayout={onTextLayout}
+    >
       {children}
     </Text>
+  );
+}
+
+function ExpandableCommentText({
+  comment,
+  colors,
+  onHashtagPress,
+}: {
+  comment: CommentItem;
+  colors: ThemeColors;
+  onHashtagPress: (tag: string) => void;
+}) {
+  const [visibleLines, setVisibleLines] = useState(4);
+  const [totalLines, setTotalLines] = useState(0);
+  const [textWidth, setTextWidth] = useState(0);
+
+  useEffect(() => {
+    setVisibleLines(4);
+    setTotalLines(0);
+  }, [comment.id, comment.body]);
+
+  const textStyle = [styles.commentBody, { color: colors.textPrimary }];
+  const canExpand = totalLines > 4;
+  const isFullyExpanded = totalLines > 0 && visibleLines >= totalLines;
+
+  return (
+    <View
+      onLayout={(event) => setTextWidth(event.nativeEvent.layout.width)}
+      style={{ position: "relative" }}
+    >
+      <RichText
+        value={comment.body}
+        colors={colors}
+        onHashtagPress={onHashtagPress}
+        style={textStyle}
+        numberOfLines={isFullyExpanded ? undefined : visibleLines}
+      />
+      {textWidth > 0 ? (
+        <Text
+          accessible={false}
+          pointerEvents="none"
+          onTextLayout={(event) => {
+            const nextCount = event.nativeEvent.lines?.length ?? 0;
+            if (nextCount > 0) {
+              setTotalLines((current) =>
+                current === nextCount ? current : nextCount,
+              );
+            }
+          }}
+          style={[
+            styles.commentBody,
+            {
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: textWidth,
+              opacity: 0,
+            },
+          ]}
+        >
+          {comment.body}
+        </Text>
+      ) : null}
+      {canExpand ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            LayoutAnimation.configureNext(
+              LayoutAnimation.Presets.easeInEaseOut,
+            );
+            setVisibleLines((current) =>
+              current >= totalLines ? 4 : Math.min(totalLines, current + 4),
+            );
+          }}
+          hitSlop={5}
+          style={{ alignSelf: "flex-start", paddingTop: 3, paddingBottom: 1 }}
+        >
+          <Text
+            style={{
+              color: colors.primary,
+              fontSize: 12,
+              lineHeight: 16,
+              fontWeight: "700",
+            }}
+          >
+            {isFullyExpanded ? "See less" : "See more"}
+          </Text>
+        </Pressable>
+      ) : null}
+    </View>
   );
 }
 
@@ -1402,6 +1756,12 @@ function TaggedPeopleLine({
       {others > 0 ? ` and ${others} ${others === 1 ? "other" : "others"}` : ""}
     </Text>
   );
+}
+
+function normalizeUsername(value: string | null | undefined): string {
+  return String(value ?? "")
+    .trim()
+    .replace(/^@+/, "");
 }
 
 function parseTaggedPeople(rows: any): TaggedPostPerson[] {
@@ -1614,6 +1974,38 @@ function roomFromRow(
   };
 }
 
+async function loadRoomPeopleCounts(
+  roomIds: string[],
+): Promise<Map<string, number>> {
+  const uniqueRoomIds = [...new Set(roomIds.filter(Boolean))];
+  const results = await Promise.all(
+    uniqueRoomIds.map(async (roomId) => {
+      const { count, error } = await supabase
+        .from("room_members")
+        .select("user_id", { count: "exact", head: true })
+        .eq("room_id", roomId)
+        .eq("status", "active");
+
+      if (error) {
+        console.warn(
+          "[1Go For You] Room participant count unavailable:",
+          roomId,
+          error.message,
+        );
+        return null;
+      }
+
+      return typeof count === "number" ? { roomId, count } : null;
+    }),
+  );
+
+  const counts = new Map<string, number>();
+  results.forEach((result) => {
+    if (result) counts.set(result.roomId, result.count);
+  });
+  return counts;
+}
+
 function buildCommentTree(rows: CommentItem[]) {
   const byId = new Map<string, CommentNode>();
   const roots: CommentNode[] = [];
@@ -1636,53 +2028,292 @@ function PostVideo({
 }: {
   uri: string;
   colors: ThemeColors;
-  onExpand?: () => void;
+  onExpand?: (wasPlaying: boolean) => void;
   isActive: boolean;
 }) {
   const player = useVideoPlayer(uri);
+  const { width: windowWidth } = useWindowDimensions();
+  const [playerStatus, setPlayerStatus] = useState(player.status);
+  const [isPlaying, setIsPlaying] = useState(Boolean(player.playing));
+  const [aspectRatio, setAspectRatio] = useState(16 / 9);
+  const [containerWidth, setContainerWidth] = useState(windowWidth);
+  const [firstFrameRendered, setFirstFrameRendered] = useState(false);
+
+  useEffect(() => {
+    const updateAspectRatio = (track: any) => {
+      const width = Number(track?.size?.width ?? 0);
+      const height = Number(track?.size?.height ?? 0);
+      if (width > 0 && height > 0) {
+        setAspectRatio(Math.max(0.25, Math.min(3.5, width / height)));
+      }
+    };
+    const statusSubscription = player.addListener("statusChange", (event) => {
+      setPlayerStatus(event.status);
+    });
+    const trackSubscription = player.addListener(
+      "videoTrackChange",
+      (event) => {
+        updateAspectRatio(event.videoTrack);
+      },
+    );
+    const playbackSubscription = player.addListener(
+      "playingChange",
+      (event) => {
+        setIsPlaying(Boolean(event.isPlaying));
+      },
+    );
+    updateAspectRatio(player.videoTrack);
+    setPlayerStatus(player.status);
+    setIsPlaying(Boolean(player.playing));
+    return () => {
+      statusSubscription.remove();
+      trackSubscription.remove();
+      playbackSubscription.remove();
+    };
+  }, [player]);
+
   useEffect(() => {
     if (!isActive) player.pause();
   }, [isActive, player]);
+
+  // The outer section uses the full post width; this inner frame is sized to
+  // the video's aspect ratio and centered without stretching the video view.
+  const availableWidth = Math.max(1, containerWidth || windowWidth);
+  const frameHeight = Math.min(440, availableWidth / aspectRatio);
+  const frameWidth = Math.min(availableWidth, frameHeight * aspectRatio);
+
+  const renderPlayButton = () => (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="Play video"
+      onPress={() => player.play()}
+      style={styles.videoPlayOverlay}
+      hitSlop={8}
+    >
+      <Ionicons name="play-circle" size={60} color="#FFFFFF" />
+    </Pressable>
+  );
+
   return (
     <View
+      onLayout={(event) => {
+        const measuredWidth = event.nativeEvent.layout.width;
+        if (measuredWidth > 0) {
+          setContainerWidth((currentWidth) =>
+            Math.abs(currentWidth - measuredWidth) > 0.5
+              ? measuredWidth
+              : currentWidth,
+          );
+        }
+      }}
       style={{
         width: "100%",
-        aspectRatio: 16 / 9,
-        maxHeight: 390,
+        alignSelf: "stretch",
+        height: frameHeight,
+        alignItems: "center",
+        justifyContent: "center",
         backgroundColor: colors.disabledBackground,
         overflow: "hidden",
+      }}
+    >
+      <View
+        style={{
+          width: frameWidth,
+          height: frameHeight,
+          maxWidth: "100%",
+          alignSelf: "center",
+          position: "relative",
+          overflow: "hidden",
+          backgroundColor: colors.disabledBackground,
+        }}
+      >
+        <VideoView
+          player={player}
+          style={styles.postVideo}
+          contentFit="contain"
+          surfaceType={
+            Platform.OS === "android" ? "textureView" : "surfaceView"
+          }
+          nativeControls
+          onFirstFrameRender={() => setFirstFrameRendered(true)}
+        />
+        {playerStatus === "error" ? (
+          <View pointerEvents="none" style={styles.videoLoadingOverlay}>
+            <Ionicons name="alert-circle-outline" size={30} color="#FFFFFF" />
+          </View>
+        ) : playerStatus === "readyToPlay" && !isPlaying ? (
+          renderPlayButton()
+        ) : !firstFrameRendered ? (
+          <View pointerEvents="none" style={styles.videoLoadingOverlay}>
+            <ActivityIndicator size="small" color="#FFFFFF" />
+          </View>
+        ) : !isPlaying ? (
+          renderPlayButton()
+        ) : null}
+        {onExpand ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open video preview"
+            onPress={() => onExpand(isPlaying)}
+            style={styles.videoExpandButton}
+            hitSlop={8}
+          >
+            <Ionicons name="expand-outline" size={18} color="#FFFFFF" />
+          </Pressable>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+function VideoThumbnailTile({ uri }: { uri: string }) {
+  const player = useVideoPlayer(uri);
+  const [playerStatus, setPlayerStatus] = useState(player.status);
+  const [firstFrameRendered, setFirstFrameRendered] = useState(false);
+
+  useEffect(() => {
+    // useVideoPlayer creates this preview player in a paused state. It also
+    // releases the native player automatically when this tile unmounts, so
+    // do not call pause() here or during cleanup: cleanup may run after the
+    // native shared player has already been released.
+    player.muted = true;
+    const statusSubscription = player.addListener("statusChange", (event) => {
+      setPlayerStatus(event.status);
+    });
+    setPlayerStatus(player.status);
+    return () => {
+      statusSubscription.remove();
+    };
+  }, [player]);
+
+  return (
+    <View
+      pointerEvents="none"
+      style={{
+        width: "100%",
+        maxWidth: "100%",
+        height: "100%",
+        alignSelf: "stretch",
+        alignItems: "center",
+        justifyContent: "center",
+        position: "relative",
+        overflow: "hidden",
+        backgroundColor: "#17191E",
       }}
     >
       <VideoView
         player={player}
         style={styles.postVideo}
-        contentFit="contain"
-        nativeControls
+        contentFit="cover"
+        surfaceType={Platform.OS === "android" ? "textureView" : "surfaceView"}
+        nativeControls={false}
+        onFirstFrameRender={() => setFirstFrameRendered(true)}
       />
-      {onExpand ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Open video preview"
-          onPress={onExpand}
-          style={styles.videoExpandButton}
-          hitSlop={8}
-        >
-          <Ionicons name="expand-outline" size={18} color="#FFFFFF" />
-        </Pressable>
-      ) : null}
+      {playerStatus === "error" ? (
+        <View pointerEvents="none" style={styles.videoLoadingOverlay}>
+          <Ionicons name="alert-circle-outline" size={27} color="#FFFFFF" />
+        </View>
+      ) : !firstFrameRendered ? (
+        <View pointerEvents="none" style={styles.videoLoadingOverlay}>
+          <ActivityIndicator size="small" color="#FFFFFF" />
+        </View>
+      ) : (
+        <View pointerEvents="none" style={styles.videoThumbnailPlayOverlay}>
+          <Ionicons name="play-circle" size={40} color="#FFFFFF" />
+        </View>
+      )}
     </View>
   );
 }
 
-function ViewerVideo({ uri }: { uri: string }) {
+function ViewerVideo({
+  uri,
+  allowDownload = false,
+  autoPlay = false,
+}: {
+  uri: string;
+  allowDownload?: boolean;
+  autoPlay?: boolean;
+}) {
   const player = useVideoPlayer(uri);
+  const [playerStatus, setPlayerStatus] = useState(player.status);
+  const [isPlaying, setIsPlaying] = useState(Boolean(player.playing));
+  const [firstFrameRendered, setFirstFrameRendered] = useState(false);
+  const autoPlayAttemptedRef = useRef(false);
+
+  useEffect(() => {
+    const startPlaybackWhenReady = (status: string) => {
+      if (
+        autoPlay &&
+        status === "readyToPlay" &&
+        !autoPlayAttemptedRef.current
+      ) {
+        autoPlayAttemptedRef.current = true;
+        player.play();
+      }
+    };
+
+    const statusSubscription = player.addListener("statusChange", (event) => {
+      setPlayerStatus(event.status);
+      startPlaybackWhenReady(event.status);
+    });
+    const playbackSubscription = player.addListener(
+      "playingChange",
+      (event) => {
+        setIsPlaying(Boolean(event.isPlaying));
+      },
+    );
+
+    setPlayerStatus(player.status);
+    setIsPlaying(Boolean(player.playing));
+    startPlaybackWhenReady(player.status);
+
+    return () => {
+      statusSubscription.remove();
+      playbackSubscription.remove();
+    };
+  }, [player, autoPlay]);
+
   return (
-    <VideoView
-      player={player}
-      style={styles.viewerMedia}
-      contentFit="contain"
-      nativeControls
-    />
+    <View style={styles.viewerVideoFrame}>
+      <VideoView
+        player={player}
+        style={styles.viewerMedia}
+        contentFit="contain"
+        surfaceType={Platform.OS === "android" ? "textureView" : "surfaceView"}
+        nativeControls
+        onFirstFrameRender={() => setFirstFrameRendered(true)}
+      />
+      {playerStatus === "error" ? (
+        <View pointerEvents="none" style={styles.videoLoadingOverlay}>
+          <Ionicons name="alert-circle-outline" size={30} color="#FFFFFF" />
+        </View>
+      ) : playerStatus === "readyToPlay" && !isPlaying ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Play video"
+          onPress={() => player.play()}
+          style={styles.videoPlayOverlay}
+          hitSlop={8}
+        >
+          <Ionicons name="play-circle" size={68} color="#FFFFFF" />
+        </Pressable>
+      ) : !firstFrameRendered && !isPlaying ? (
+        <View pointerEvents="none" style={styles.videoLoadingOverlay}>
+          <ActivityIndicator size="small" color="#FFFFFF" />
+        </View>
+      ) : null}
+      {allowDownload && isPlaying ? (
+        <View
+          pointerEvents="none"
+          accessible
+          accessibilityLabel="Video downloads are allowed"
+          style={styles.mediaDownloadButton}
+        >
+          <Ionicons name="download-outline" size={16} color="#FFFFFF" />
+        </View>
+      ) : null}
+    </View>
   );
 }
 
@@ -1703,8 +2334,9 @@ function AdaptivePostMediaTile({
 }) {
   const isVideo = Boolean(item.mediaType?.toLowerCase().includes("video"));
   const isAudio = Boolean(item.mediaType?.toLowerCase().includes("audio"));
+  const isMultiMedia = total > 1;
   const [aspectRatio, setAspectRatio] = useState(
-    isAudio ? 2.35 : isVideo ? 16 / 9 : 4 / 5,
+    isMultiMedia ? 1 : isAudio ? 2.35 : isVideo ? 16 / 9 : 4 / 5,
   );
   return (
     <Pressable
@@ -1718,10 +2350,10 @@ function AdaptivePostMediaTile({
             : `Preview photo ${index + 1}`
       }
       style={{
-        width: total === 1 || (total === 3 && index === 2) ? "100%" : "49.7%",
+        width: isMultiMedia ? "49.7%" : "100%",
         aspectRatio,
-        maxHeight: total === 1 || (total === 3 && index === 2) ? 390 : 230,
-        minHeight: total === 1 ? 140 : 90,
+        maxHeight: isMultiMedia ? 230 : 390,
+        minHeight: isMultiMedia ? 90 : 140,
         position: "relative",
         overflow: "hidden",
         backgroundColor: isAudio ? colors.surface : "#17191E",
@@ -1730,16 +2362,7 @@ function AdaptivePostMediaTile({
       }}
     >
       {isVideo ? (
-        <View
-          style={{
-            flex: 1,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: "#17191E",
-          }}
-        >
-          <Ionicons name="play-circle" size={38} color="#FFFFFF" />
-        </View>
+        <VideoThumbnailTile uri={item.url} />
       ) : isAudio ? (
         <View
           style={{
@@ -1777,9 +2400,10 @@ function AdaptivePostMediaTile({
         <Image
           source={{ uri: item.url }}
           style={{ width: "100%", height: "100%" }}
-          resizeMode="contain"
+          resizeMode={isMultiMedia ? "cover" : "contain"}
           fadeDuration={0}
           onLoad={(event) => {
+            if (isMultiMedia) return;
             const width = event.nativeEvent.source?.width ?? 0;
             const height = event.nativeEvent.source?.height ?? 0;
             if (width > 0 && height > 0)
@@ -1838,6 +2462,7 @@ function PostMediaViewer({
   visible,
   post,
   initialIndex,
+  autoPlay = false,
   colors,
   onClose,
   onShareMedia,
@@ -1845,6 +2470,7 @@ function PostMediaViewer({
   visible: boolean;
   post: Post | null;
   initialIndex: number;
+  autoPlay?: boolean;
   colors: ThemeColors;
   onClose: () => void;
   onShareMedia: (
@@ -1908,17 +2534,27 @@ function PostMediaViewer({
           ) : isAudio ? (
             <View style={styles.viewerHeaderButton} />
           ) : (
-            <Pressable
-              onPress={() =>
-                activeMedia &&
-                onShareMedia(activeMedia.url, "photo", activeMedia.path)
-              }
-              hitSlop={10}
-              style={styles.viewerHeaderButton}
-              accessibilityLabel="Share picture"
-            >
-              <Ionicons name="share-outline" size={23} color="#FFFFFF" />
-            </Pressable>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <Pressable
+                onPress={() => {}}
+                hitSlop={10}
+                style={styles.viewerHeaderButton}
+                accessibilityLabel="Download image (not available yet)"
+              >
+                <Ionicons name="download-outline" size={22} color="#FFFFFF" />
+              </Pressable>
+              <Pressable
+                onPress={() =>
+                  activeMedia &&
+                  onShareMedia(activeMedia.url, "photo", activeMedia.path)
+                }
+                hitSlop={10}
+                style={styles.viewerHeaderButton}
+                accessibilityLabel="Share picture"
+              >
+                <Ionicons name="share-outline" size={23} color="#FFFFFF" />
+              </Pressable>
+            </View>
           )}
         </View>
         <ScrollView
@@ -1944,7 +2580,11 @@ function PostMediaViewer({
             >
               {item.mediaType?.toLowerCase().includes("video") ? (
                 index === activeIndex ? (
-                  <ViewerVideo uri={item.url} />
+                  <ViewerVideo
+                    uri={item.url}
+                    allowDownload={post.allowVideoDownloads !== false}
+                    autoPlay={autoPlay && index === initialIndex}
+                  />
                 ) : (
                   <View style={styles.viewerInactiveVideo}>
                     <Ionicons
@@ -2148,7 +2788,7 @@ function ShareOption({
 }: {
   icon: React.ComponentProps<typeof Ionicons>["name"];
   title: string;
-  description: string;
+  description?: string;
   colors: ThemeColors;
   disabled?: boolean;
   onPress: () => void;
@@ -2175,14 +2815,16 @@ function ShareOption({
         <Text style={[styles.shareOptionTitle, { color: colors.textPrimary }]}>
           {title}
         </Text>
-        <Text
-          style={[
-            styles.shareOptionDescription,
-            { color: colors.textSecondary },
-          ]}
-        >
-          {description}
-        </Text>
+        {description ? (
+          <Text
+            style={[
+              styles.shareOptionDescription,
+              { color: colors.textSecondary },
+            ]}
+          >
+            {description}
+          </Text>
+        ) : null}
       </View>
       <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
     </Pressable>
@@ -2227,6 +2869,8 @@ function PostCard({
   onShare,
   onOptions,
   onOpenMedia,
+  onOpenOriginalMedia,
+  onViewAvatar,
   onPostLayout,
   onHashtagPress,
   isAuthorBlocked,
@@ -2241,7 +2885,12 @@ function PostCard({
   onComment: () => void;
   onShare: () => void;
   onOptions: () => void;
-  onOpenMedia: (index: number) => void;
+  onOpenMedia: (index: number, autoPlay?: boolean) => void;
+  onOpenOriginalMedia: (
+    originalPost: EmbeddedOriginalPost,
+    index: number,
+  ) => void;
+  onViewAvatar: (uri: string, name: string) => void;
   onPostLayout: (y: number, height: number) => void;
   onHashtagPress: (tag: string) => void;
   isAuthorBlocked: boolean;
@@ -2322,9 +2971,19 @@ function PostCard({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Open ${post.name}`}
+          accessibilityLabel={
+            post.authorType === "person" && post.avatarUrl
+              ? `View ${post.name}'s profile picture`
+              : `Open ${post.name}`
+          }
           disabled={isAuthorBlocked}
-          onPress={openAuthor}
+          onPress={() => {
+            if (post.authorType === "person" && post.avatarUrl) {
+              onViewAvatar(post.avatarUrl, `${post.name}'s profile picture`);
+            } else {
+              openAuthor();
+            }
+          }}
           style={[
             styles.postAvatar,
             { backgroundColor: colors.background, borderColor: colors.border },
@@ -2375,6 +3034,45 @@ function PostCard({
           <Text style={[styles.postMeta, { color: colors.textSecondary }]}>
             {post.username || "1Go"} · {post.time}
           </Text>
+          {post.updatedAt &&
+          post.createdAt &&
+          Date.parse(post.updatedAt) > Date.parse(post.createdAt) ? (
+            <Text
+              style={{
+                color: colors.textSecondary,
+                fontSize: 10,
+                fontWeight: "700",
+                marginTop: 2,
+              }}
+            >
+              Edited
+            </Text>
+          ) : null}
+          {post.isReshared ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                marginTop: 3,
+              }}
+            >
+              <Ionicons
+                name="repeat-outline"
+                size={12}
+                color={colors.textSecondary}
+              />
+              <Text
+                style={{
+                  color: colors.textSecondary,
+                  fontSize: 11,
+                  marginLeft: 4,
+                  fontWeight: "600",
+                }}
+              >
+                Reshared
+              </Text>
+            </View>
+          ) : null}
           <TaggedPeopleLine taggedPeople={post.taggedPeople} colors={colors} />
         </Pressable>
         <Pressable
@@ -2437,6 +3135,257 @@ function PostCard({
           ) : null}
         </View>
       ) : null}
+      {post.originalPost ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Open shared post"
+          onPress={() =>
+            router.push({
+              pathname: "/(app)/(tabs)/for-you",
+              params: { postId: post.originalPost!.id },
+            } as never)
+          }
+          style={{
+            marginHorizontal: horizontalPadding,
+            marginTop: 10,
+            marginBottom: 2,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: colors.border,
+            borderRadius: 14,
+            backgroundColor: colors.background,
+            overflow: "hidden",
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: 12,
+              paddingTop: 12,
+              paddingBottom: 9,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                post.originalPost.avatarUrl
+                  ? `View ${post.originalPost.name}'s profile picture`
+                  : `Open ${post.originalPost.name}`
+              }
+              onPress={() => {
+                if (post.originalPost?.avatarUrl) {
+                  onViewAvatar(
+                    post.originalPost.avatarUrl,
+                    `${post.originalPost.name}'s profile picture`,
+                  );
+                } else if (post.originalPost?.authorType === "organization") {
+                  router.push({
+                    pathname: "/(app)/organization-profile",
+                    params: { id: post.originalPost.authorId },
+                  });
+                } else if (post.originalPost?.authorId === currentUserId) {
+                  router.push("/(app)/(tabs)/profile" as any);
+                } else if (post.originalPost?.authorId) {
+                  router.push({
+                    pathname: "/(app)/profile/[id]",
+                    params: { id: post.originalPost.authorId },
+                  });
+                }
+              }}
+              style={{
+                width: 36,
+                height: 36,
+                borderRadius: 18,
+                overflow: "hidden",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: colors.disabledBackground,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: colors.border,
+              }}
+            >
+              {post.originalPost.avatarUrl ? (
+                <Image
+                  source={{ uri: post.originalPost.avatarUrl }}
+                  style={{ width: "100%", height: "100%" }}
+                  resizeMode="cover"
+                  fadeDuration={0}
+                />
+              ) : (
+                <Ionicons
+                  name={
+                    post.originalPost.authorType === "organization"
+                      ? "business-outline"
+                      : "person-outline"
+                  }
+                  size={18}
+                  color={colors.textSecondary}
+                />
+              )}
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                if (post.originalPost?.authorType === "organization") {
+                  router.push({
+                    pathname: "/(app)/organization-profile",
+                    params: { id: post.originalPost.authorId },
+                  });
+                } else if (post.originalPost?.authorId === currentUserId) {
+                  router.push("/(app)/(tabs)/profile" as any);
+                } else if (post.originalPost?.authorId) {
+                  router.push({
+                    pathname: "/(app)/profile/[id]",
+                    params: { id: post.originalPost.authorId },
+                  });
+                }
+              }}
+              style={{ flex: 1, marginLeft: 9 }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: "700",
+                    flexShrink: 1,
+                  }}
+                >
+                  {post.originalPost.name}
+                </Text>
+                {post.originalPost.verified ? (
+                  <View
+                    style={{
+                      width: 15,
+                      height: 15,
+                      borderRadius: 8,
+                      backgroundColor: colors.primary,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      marginLeft: 4,
+                    }}
+                  >
+                    <Ionicons name="checkmark" size={9} color="#FFFFFF" />
+                  </View>
+                ) : null}
+              </View>
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: colors.textSecondary,
+                  fontSize: 11,
+                  marginTop: 2,
+                }}
+              >
+                {normalizeUsername(post.originalPost.username)
+                  ? `@${normalizeUsername(post.originalPost.username)} · ${post.originalPost.time}`
+                  : post.originalPost.time}
+              </Text>
+            </Pressable>
+          </View>
+          {post.originalPost.taggedPeople.length ? (
+            <View style={{ paddingHorizontal: 12, paddingBottom: 7 }}>
+              <TaggedPeopleLine
+                taggedPeople={post.originalPost.taggedPeople}
+                colors={colors}
+              />
+            </View>
+          ) : null}
+          {post.originalPost.topicName ? (
+            <View style={{ paddingHorizontal: 12, paddingBottom: 8 }}>
+              <Text style={{ color: colors.textSecondary, fontSize: 11.5 }}>
+                {post.originalPost.topicName}
+              </Text>
+            </View>
+          ) : null}
+          {post.originalPost.text ? (
+            <View
+              style={{
+                paddingHorizontal: 12,
+                paddingBottom: post.originalPost.mediaItems.length ? 8 : 12,
+              }}
+            >
+              <RichText
+                value={post.originalPost.text}
+                colors={colors}
+                onHashtagPress={onHashtagPress}
+                style={{
+                  color: colors.textPrimary,
+                  fontSize: 13,
+                  lineHeight: 19,
+                }}
+              />
+            </View>
+          ) : null}
+          {post.originalPost.mediaItems.length ? (
+            post.originalPost.mediaItems.length === 1 &&
+            post.originalPost.mediaItems[0].mediaType
+              ?.toLowerCase()
+              .includes("audio") ? (
+              <View style={{ paddingHorizontal: 10, paddingBottom: 10 }}>
+                <AudioClipPlayer
+                  uri={post.originalPost.mediaItems[0].url}
+                  colors={colors}
+                  compact
+                />
+              </View>
+            ) : post.originalPost.mediaItems.length === 1 &&
+              post.originalPost.mediaItems[0].mediaType
+                ?.toLowerCase()
+                .includes("video") ? (
+              <PostVideo
+                uri={post.originalPost.mediaItems[0].url}
+                colors={colors}
+                isActive={isActiveForVideo}
+              />
+            ) : (
+              <PostMediaGrid
+                items={post.originalPost.mediaItems}
+                colors={colors}
+                onPress={(index) =>
+                  onOpenOriginalMedia(post.originalPost!, index)
+                }
+              />
+            )
+          ) : null}
+          {post.originalPost.room ? (
+            <View
+              style={{
+                paddingHorizontal: 12,
+                paddingTop: 10,
+                paddingBottom: 12,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Open ${post.originalPost.room.name}`}
+                onPress={() =>
+                  router.push(`/(app)/room-chat/${post.originalPost!.room!.id}`)
+                }
+                style={({ pressed }) => [
+                  styles.roomAction,
+                  {
+                    backgroundColor: colors.primary,
+                    opacity: pressed ? 0.9 : 1,
+                  },
+                ]}
+              >
+                <Ionicons
+                  name="chatbubbles-outline"
+                  size={17}
+                  color="#FFFFFF"
+                />
+                <Text style={styles.roomActionText}>
+                  {post.originalPost.room.isMember ||
+                  post.originalPost.room.status !== "active"
+                    ? "Open Room"
+                    : "Join Room"}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </Pressable>
+      ) : null}
       {mediaItems.length ? (
         firstIsAudio && mediaItems.length === 1 ? (
           <View
@@ -2448,7 +3397,7 @@ function PostCard({
           <PostVideo
             uri={mediaItems[0].url}
             colors={colors}
-            onExpand={() => onOpenMedia(0)}
+            onExpand={(wasPlaying) => onOpenMedia(0, wasPlaying)}
             isActive={isActiveForVideo}
           />
         ) : (
@@ -2635,6 +3584,7 @@ function CommentNodeView({
   onPreviewImage,
   onOptions,
   onOpenProfile,
+  onViewAvatar,
   isBlocked,
   onHashtagPress,
 }: {
@@ -2651,6 +3601,7 @@ function CommentNodeView({
   onPreviewImage: (media: CommentMediaItem) => void;
   onOptions: (comment: CommentItem) => void;
   onOpenProfile: (userId: string) => void;
+  onViewAvatar: (uri: string, name: string) => void;
   isBlocked: (userId: string) => boolean;
   onHashtagPress: (tag: string) => void;
 }) {
@@ -2685,9 +3636,22 @@ function CommentNodeView({
       <Pressable style={styles.commentRow}>
         <Pressable
           disabled={profileBlocked}
-          onPress={() => onOpenProfile(node.authorId)}
+          onPress={() => {
+            if (node.avatarUrl) {
+              onViewAvatar(
+                node.avatarUrl,
+                `${node.authorName}'s profile picture`,
+              );
+            } else {
+              onOpenProfile(node.authorId);
+            }
+          }}
           accessibilityRole="button"
-          accessibilityLabel={`Open ${node.authorName}'s profile`}
+          accessibilityLabel={
+            node.avatarUrl
+              ? `View ${node.authorName}'s profile picture`
+              : `Open ${node.authorName}'s profile`
+          }
         >
           {node.avatarUrl ? (
             <Image
@@ -2739,15 +3703,14 @@ function CommentNodeView({
                   { color: colors.textSecondary },
                 ]}
               >
-                @{node.authorUsername}
+                @{node.authorUsername.replace(/^@+/, "")}
               </Text>
             ) : null}
           </View>
-          <RichText
-            value={node.body}
+          <ExpandableCommentText
+            comment={node}
             colors={colors}
             onHashtagPress={onHashtagPress}
-            style={[styles.commentBody, { color: colors.textPrimary }]}
           />
           {node.mediaItems?.length ? (
             <View style={{ marginTop: 7, gap: 6 }}>
@@ -2817,9 +3780,26 @@ function CommentNodeView({
             </View>
           ) : null}
           <View style={styles.commentBottomRow}>
-            <Text style={[styles.commentTime, { color: colors.textSecondary }]}>
-              {formatCommentTime(node.createdAt)}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <Text
+                style={[styles.commentTime, { color: colors.textSecondary }]}
+              >
+                {formatCommentTime(node.createdAt)}
+              </Text>
+              {node.isEdited ? (
+                <Text
+                  style={{
+                    marginLeft: 6,
+                    color: colors.textSecondary,
+                    fontSize: 10.5,
+                    lineHeight: 15,
+                    fontWeight: "700",
+                  }}
+                >
+                  Edited
+                </Text>
+              ) : null}
+            </View>
             <View style={{ flex: 1 }} />
             <View
               style={{
@@ -2931,6 +3911,7 @@ function CommentNodeView({
           onPreviewImage={onPreviewImage}
           onOptions={onOptions}
           onOpenProfile={onOpenProfile}
+          onViewAvatar={onViewAvatar}
           isBlocked={isBlocked}
           onHashtagPress={onHashtagPress}
         />
@@ -3028,6 +4009,7 @@ function CommentSheet({
   onShowLikes,
   onOptions,
   onOpenProfile,
+  onViewAvatar,
   isBlocked,
   onHashtagPress,
   targetCommentId,
@@ -3059,6 +4041,7 @@ function CommentSheet({
   onShowLikes: (comment: CommentItem) => void;
   onOptions: (comment: CommentItem) => void;
   onOpenProfile: (userId: string) => void;
+  onViewAvatar: (uri: string, name: string) => void;
   isBlocked: (userId: string) => boolean;
   onHashtagPress: (tag: string) => void;
 }) {
@@ -3516,6 +4499,7 @@ function CommentSheet({
                   onPreviewImage={setPreviewImage}
                   onOptions={onOptions}
                   onOpenProfile={onOpenProfile}
+                  onViewAvatar={onViewAvatar}
                   isBlocked={isBlocked}
                   onHashtagPress={onHashtagPress}
                 />
@@ -4025,6 +5009,7 @@ function CommentLikersSheet({
   bottomInset,
   onClose,
   onOpenProfile,
+  onViewAvatar,
   isBlocked,
   resolveAvatar,
 }: {
@@ -4035,6 +5020,7 @@ function CommentLikersSheet({
   bottomInset: number;
   onClose: () => void;
   onOpenProfile: (userId: string) => void;
+  onViewAvatar: (uri: string, name: string) => void;
   isBlocked: (userId: string) => boolean;
   resolveAvatar: (path: string | null) => Promise<string | null>;
 }) {
@@ -4183,37 +5169,57 @@ function CommentLikersSheet({
             scrollEventThrottle={250}
           >
             {people.map((person) => (
-              <Pressable
-                key={person.id}
-                disabled={isBlocked(person.id)}
-                onPress={() => {
-                  onClose();
-                  onOpenProfile(person.id);
-                }}
-                style={styles.likesPersonRow}
-              >
+              <View key={person.id} style={styles.likesPersonRow}>
                 {person.avatarUrl ? (
-                  <Image
-                    source={{ uri: person.avatarUrl }}
-                    style={styles.likesPersonAvatar}
-                    resizeMode="cover"
-                  />
+                  <Pressable
+                    disabled={isBlocked(person.id)}
+                    onPress={() =>
+                      onViewAvatar(
+                        person.avatarUrl as string,
+                        `${person.name}'s profile picture`,
+                      )
+                    }
+                    accessibilityRole="button"
+                    accessibilityLabel={`View ${person.name}'s profile picture`}
+                  >
+                    <Image
+                      source={{ uri: person.avatarUrl }}
+                      style={styles.likesPersonAvatar}
+                      resizeMode="cover"
+                    />
+                  </Pressable>
                 ) : (
-                  <View
+                  <Pressable
+                    disabled={isBlocked(person.id)}
+                    onPress={() => {
+                      onClose();
+                      onOpenProfile(person.id);
+                    }}
                     style={[
                       styles.likesPersonAvatar,
                       styles.defaultCommentAvatar,
                       { backgroundColor: colors.background },
                     ]}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Open ${person.name}'s profile`}
                   >
                     <Ionicons
                       name="person-outline"
                       size={20}
                       color={colors.textSecondary}
                     />
-                  </View>
+                  </Pressable>
                 )}
-                <View style={{ flex: 1, minWidth: 0 }}>
+                <Pressable
+                  disabled={isBlocked(person.id)}
+                  onPress={() => {
+                    onClose();
+                    onOpenProfile(person.id);
+                  }}
+                  style={{ flex: 1, minWidth: 0 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Open ${person.name}'s profile`}
+                >
                   <Text
                     numberOfLines={1}
                     style={[
@@ -4234,9 +5240,9 @@ function CommentLikersSheet({
                       @{person.username}
                     </Text>
                   ) : null}
-                </View>
+                </Pressable>
                 <Ionicons name="heart" size={17} color={colors.primary} />
-              </Pressable>
+              </View>
             ))}
             {loading ? (
               <View style={styles.likesLoadingState}>
@@ -4296,6 +5302,8 @@ export default function ForYouScreen() {
   const routeParams = useLocalSearchParams<{
     postId?: string | string[];
     commentId?: string | string[];
+    mediaIndex?: string | string[];
+    mediaAutoPlay?: string | string[];
   }>();
   const requestedPostId = Array.isArray(routeParams.postId)
     ? routeParams.postId[0]
@@ -4303,6 +5311,15 @@ export default function ForYouScreen() {
   const requestedCommentId = Array.isArray(routeParams.commentId)
     ? routeParams.commentId[0]
     : routeParams.commentId;
+  const requestedMediaIndexValue = Array.isArray(routeParams.mediaIndex)
+    ? routeParams.mediaIndex[0]
+    : routeParams.mediaIndex;
+  const requestedMediaAutoPlayValue = Array.isArray(routeParams.mediaAutoPlay)
+    ? routeParams.mediaAutoPlay[0]
+    : routeParams.mediaAutoPlay;
+  const requestedMediaIndex =
+    requestedMediaIndexValue == null ? null : Number(requestedMediaIndexValue);
+  const requestedMediaAutoPlay = requestedMediaAutoPlayValue === "true";
   const insets = useSafeAreaInsets();
   const colors: ThemeColors =
     colorScheme === "dark"
@@ -4313,6 +5330,7 @@ export default function ForYouScreen() {
   const liveColor = colorScheme === "dark" ? "#EF4444" : "#DC2626";
 
   const [activeFeed, setActiveFeed] = useState<FeedTab>("forYou");
+  const [feedPostFilter, setFeedPostFilter] = useState<FeedPostFilter>("all");
   const [posts, setPosts] = useState<Post[]>([]);
   const [liveRooms, setLiveRooms] = useState<Room[]>([]);
   const liveRoomCandidatesRef = useRef<Room[]>([]);
@@ -4347,6 +5365,7 @@ export default function ForYouScreen() {
   const blockedUserIdsRef = useRef<Set<string>>(new Set());
   const feedSessionSeedRef = useRef(String(Date.now()));
   const previouslyShownPostIdsRef = useRef<Set<string>>(new Set());
+  const handledSharedMediaTargetRef = useRef<string | null>(null);
   const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
   const [likesModalPostId, setLikesModalPostId] = useState<string | null>(null);
   const [reactionTarget, setReactionTarget] = useState<{
@@ -4363,6 +5382,13 @@ export default function ForYouScreen() {
   const [mediaViewer, setMediaViewer] = useState<{
     postId: string;
     index: number;
+    autoPlay?: boolean;
+  } | null>(null);
+  const [mediaViewerPostOverride, setMediaViewerPostOverride] =
+    useState<Post | null>(null);
+  const [avatarViewer, setAvatarViewer] = useState<{
+    uri: string;
+    name: string;
   } | null>(null);
   const [activeVisiblePostId, setActiveVisiblePostId] = useState<string | null>(
     null,
@@ -4377,6 +5403,9 @@ export default function ForYouScreen() {
   const scrollOffsetRef = useRef(0);
   const scrollViewportHeightRef = useRef(0);
   const feedScrollRef = useRef<ScrollView | null>(null);
+  const lastFeedScrollYRef = useRef(0);
+  const feedFilterHiddenRef = useRef(false);
+  const feedFilterBarHeight = useRef(new Animated.Value(44)).current;
   const [routePostLayoutVersion, setRoutePostLayoutVersion] = useState(0);
   const handledNotificationTargetRef = useRef<string | null>(null);
 
@@ -4389,8 +5418,16 @@ export default function ForYouScreen() {
     [likesModalPostId, posts],
   );
   const mediaViewerPost = useMemo(
-    () => posts.find((post) => post.id === mediaViewer?.postId) ?? null,
-    [mediaViewer?.postId, posts],
+    () =>
+      mediaViewerPostOverride ??
+      posts.find((post) => post.id === mediaViewer?.postId) ??
+      null,
+    [mediaViewer?.postId, mediaViewerPostOverride, posts],
+  );
+  const visiblePosts = useMemo(
+    () =>
+      feedPostFilter === "videos" ? posts.filter(postHasOnlyVideoMedia) : posts,
+    [feedPostFilter, posts],
   );
 
   useEffect(() => {
@@ -4439,6 +5476,11 @@ export default function ForYouScreen() {
     },
     [currentUserId],
   );
+
+  const openAvatarViewer = useCallback((uri: string, name: string) => {
+    if (!uri) return;
+    setAvatarViewer({ uri, name });
+  }, []);
 
   const openHashtag = useCallback((tag: string) => {
     const normalized = tag.trim().replace(/^#/, "");
@@ -4602,10 +5644,72 @@ export default function ForYouScreen() {
 
   const onFeedScroll = useCallback(
     (event: any) => {
-      scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+      const y = Math.max(0, Number(event?.nativeEvent?.contentOffset?.y ?? 0));
+      const delta = y - lastFeedScrollYRef.current;
+      scrollOffsetRef.current = y;
+
+      // This is the same direction detection and animation timing used by
+      // Messages. Keep the visibility flag in a ref so scrolling never waits
+      // for a React state update before the bar responds.
+      if (y <= 8) {
+        if (feedFilterHiddenRef.current) {
+          feedFilterHiddenRef.current = false;
+          Animated.parallel([
+            Animated.timing(feedFilterBarHeight, {
+              toValue: 44,
+              duration: 180,
+              useNativeDriver: false,
+            }),
+          ]).start();
+        }
+      } else if (delta > 4 && !feedFilterHiddenRef.current) {
+        feedFilterHiddenRef.current = true;
+        Animated.timing(feedFilterBarHeight, {
+          toValue: 0,
+          duration: 180,
+          useNativeDriver: false,
+        }).start();
+      } else if (delta < -4 && feedFilterHiddenRef.current) {
+        feedFilterHiddenRef.current = false;
+        Animated.timing(feedFilterBarHeight, {
+          toValue: 44,
+          duration: 180,
+          useNativeDriver: false,
+        }).start();
+      }
+
+      lastFeedScrollYRef.current = y;
+      // Preserve For You's existing post-view/autoplay visibility tracking.
       checkVisiblePosts();
     },
-    [checkVisiblePosts],
+    [checkVisiblePosts, feedFilterBarHeight],
+  );
+
+  const selectFeedPostFilter = useCallback(
+    (nextFilter: FeedPostFilter) => {
+      if (nextFilter === feedPostFilter) return;
+
+      const nextVisiblePostIds = new Set(
+        (nextFilter === "videos"
+          ? posts.filter(postHasOnlyVideoMedia)
+          : posts
+        ).map((post) => post.id),
+      );
+
+      viewLayoutsRef.current.forEach((_layout, postId) => {
+        if (nextVisiblePostIds.has(postId)) return;
+        viewLayoutsRef.current.delete(postId);
+        const pending = viewTimersRef.current.get(postId);
+        if (pending) clearTimeout(pending);
+        viewTimersRef.current.delete(postId);
+      });
+
+      setActiveVisiblePostId((current) =>
+        current && nextVisiblePostIds.has(current) ? current : null,
+      );
+      setFeedPostFilter(nextFilter);
+    },
+    [feedPostFilter, posts],
   );
 
   const onFeedViewportLayout = useCallback(
@@ -4678,10 +5782,67 @@ export default function ForYouScreen() {
     setReactionTarget({ kind: "post", id: post.id });
   }, []);
 
-  const openMediaViewer = useCallback((post: Post, index: number) => {
-    setActiveVisiblePostId(null);
-    setMediaViewer({ postId: post.id, index });
-  }, []);
+  const openMediaViewer = useCallback(
+    (post: Post, index: number, autoPlay = false) => {
+      setActiveVisiblePostId(null);
+      setMediaViewerPostOverride(null);
+      setMediaViewer({ postId: post.id, index, autoPlay });
+    },
+    [],
+  );
+
+  const openOriginalPostMedia = useCallback(
+    (parentPost: Post, originalPost: EmbeddedOriginalPost, index: number) => {
+      const firstMedia = originalPost.mediaItems[0] ?? null;
+      const viewerPost = {
+        ...parentPost,
+        id: originalPost.id,
+        authorType: originalPost.authorType,
+        authorId: originalPost.authorId,
+        name: originalPost.name,
+        username: originalPost.username,
+        avatarUrl: originalPost.avatarUrl,
+        verified: originalPost.verified,
+        allowVideoDownloads: originalPost.allowVideoDownloads,
+        text: originalPost.text,
+        mediaItems: originalPost.mediaItems,
+        mediaUrl: firstMedia?.url ?? null,
+        mediaPath: firstMedia?.path ?? null,
+        mediaType: firstMedia?.mediaType ?? null,
+      } as Post;
+      setActiveVisiblePostId(null);
+      setMediaViewerPostOverride(viewerPost);
+      setMediaViewer({ postId: viewerPost.id, index });
+    },
+    [],
+  );
+
+  // Shared-post media cards can deep-link directly into the feed's existing
+  // full-screen media viewer after the requested post has loaded.
+  useEffect(() => {
+    if (
+      !requestedPostId ||
+      requestedMediaIndex == null ||
+      !Number.isInteger(requestedMediaIndex) ||
+      requestedMediaIndex < 0
+    ) {
+      handledSharedMediaTargetRef.current = null;
+      return;
+    }
+    const targetPost = posts.find((post) => post.id === requestedPostId);
+    if (!targetPost) return;
+    const targetKey = `${requestedPostId}:${requestedMediaIndex}:${requestedMediaAutoPlay}`;
+    if (handledSharedMediaTargetRef.current === targetKey) return;
+    if (requestedMediaIndex >= targetPost.mediaItems.length) return;
+    handledSharedMediaTargetRef.current = targetKey;
+    openMediaViewer(targetPost, requestedMediaIndex, requestedMediaAutoPlay);
+  }, [
+    openMediaViewer,
+    posts,
+    requestedMediaAutoPlay,
+    requestedMediaIndex,
+    requestedPostId,
+  ]);
 
   const shareMedia = useCallback(
     async (
@@ -4749,6 +5910,13 @@ ${shareUri}`,
         }),
       );
       const candidates = resolved.filter((room): room is Room => Boolean(room));
+      const participantCounts = await loadRoomPeopleCounts(
+        candidates.map((room) => room.id),
+      );
+      candidates.forEach((room) => {
+        const people = participantCounts.get(room.id);
+        if (people !== undefined) room.people = people;
+      });
       liveRoomCandidatesRef.current = candidates;
 
       const liveMetrics = await loadRoomLiveMetrics(
@@ -4966,6 +6134,44 @@ ${shareUri}`,
         return;
       }
       const postIds = rawPostRows.map((row) => String(row.id));
+      const postResharesResult = await (supabase as any)
+        .from("post_reshares")
+        .select("post_id,original_post_id")
+        .in("post_id", postIds);
+      if (postResharesResult.error) {
+        console.warn(
+          "[1Go For You] Original-post reshares are unavailable. Apply the post_reshares migration:",
+          postResharesResult.error.message,
+        );
+      }
+      const postReshareRows = (postResharesResult.data ?? []) as Array<{
+        post_id: string;
+        original_post_id: string;
+      }>;
+      const originalPostIds = [
+        ...new Set(postReshareRows.map((row) => String(row.original_post_id))),
+      ];
+      const originalPostsResult = originalPostIds.length
+        ? await supabase
+            .from("posts")
+            .select(
+              "id,author_user_id,author_organization_id,room_id,topic_id,body,visibility,created_at",
+            )
+            .in("id", originalPostIds)
+            .eq("visibility", "public")
+        : { data: [], error: null };
+      if (originalPostsResult.error) throw originalPostsResult.error;
+      const originalPostRows = (originalPostsResult.data ?? []) as RawPost[];
+      const originalPostRowMap = new Map<string, RawPost>(
+        originalPostRows.map((row) => [String(row.id), row]),
+      );
+      const reshareByPostId = new Map<string, string>(
+        postReshareRows.map((row) => [
+          String(row.post_id),
+          String(row.original_post_id),
+        ]),
+      );
+      const allMediaPostIds = [...new Set([...postIds, ...originalPostIds])];
       let savedPostIds = new Set<string>();
       const savedPostsResult = await (supabase as any)
         .from("saved_posts")
@@ -5001,26 +6207,28 @@ ${shareUri}`,
       }
       const authorUserIds = [
         ...new Set(
-          rawPostRows
+          [...rawPostRows, ...originalPostRows]
             .map((row) => safeString(row.author_user_id))
             .filter(Boolean),
         ),
       ];
       const authorOrganizationIds = [
         ...new Set(
-          rawPostRows
+          [...rawPostRows, ...originalPostRows]
             .map((row) => safeString(row.author_organization_id))
             .filter(Boolean),
         ),
       ];
+      const allFeedRows = [...rawPostRows, ...originalPostRows];
+      const allFeedPostIds = [...new Set([...postIds, ...originalPostIds])];
       const roomIds = [
         ...new Set(
-          rawPostRows.map((row) => safeString(row.room_id)).filter(Boolean),
+          allFeedRows.map((row) => safeString(row.room_id)).filter(Boolean),
         ),
       ];
       const topicIds = [
         ...new Set(
-          rawPostRows.map((row) => safeString(row.topic_id)).filter(Boolean),
+          allFeedRows.map((row) => safeString(row.topic_id)).filter(Boolean),
         ),
       ];
       const [
@@ -5039,13 +6247,17 @@ ${shareUri}`,
         authorUserIds.length
           ? (supabase as any)
               .from("profiles")
-              .select("id, display_name, username, profile_photo_url, status")
+              .select(
+                "id, display_name, username, profile_photo_url, status, allow_video_downloads",
+              )
               .in("id", authorUserIds)
           : Promise.resolve({ data: [], error: null }),
         authorOrganizationIds.length
           ? (supabase as any)
               .from("organizations")
-              .select("id, name, username, logo_url, is_verified, status")
+              .select(
+                "id, name, username, logo_url, is_verified, status, allow_video_downloads",
+              )
               .in("id", authorOrganizationIds)
           : Promise.resolve({ data: [], error: null }),
         roomIds.length
@@ -5067,7 +6279,7 @@ ${shareUri}`,
         supabase
           .from("post_media")
           .select("id, post_id, media_url, media_type, sort_order, duration_ms")
-          .in("post_id", postIds)
+          .in("post_id", allMediaPostIds)
           .order("sort_order", { ascending: true }),
         (supabase as any).rpc("get_post_reaction_summaries_v2", {
           p_post_ids: postIds,
@@ -5078,12 +6290,15 @@ ${shareUri}`,
           .eq("user_id", currentUserId)
           .in("post_id", postIds),
         supabase.from("comments").select("post_id").in("post_id", postIds),
-        supabase.from("post_shares").select("post_id").in("post_id", postIds),
+        supabase
+          .from("post_shares")
+          .select("post_id,user_id")
+          .in("post_id", postIds),
         topicIds.length
           ? supabase.from("interests").select("id, name").in("id", topicIds)
           : Promise.resolve({ data: [], error: null }),
         (supabase as any).rpc("get_post_tag_summaries", {
-          p_post_ids: postIds,
+          p_post_ids: allFeedPostIds,
         }),
       ]);
       if (profilesResult.error) throw profilesResult.error;
@@ -5134,6 +6349,7 @@ ${shareUri}`,
           row,
         ]),
       );
+      const roomPeopleCountMap = await loadRoomPeopleCounts(roomIds);
       const joinedRoomIds = new Set<string>(
         ((roomMembershipsResult.data ?? []) as any[]).map((row) =>
           String(row.room_id),
@@ -5170,10 +6386,12 @@ ${shareUri}`,
         const postId = String(comment.post_id);
         commentCountMap.set(postId, (commentCountMap.get(postId) ?? 0) + 1);
       });
-      const shareCountMap = new Map<string, number>();
+      const shareRowsByPost = new Map<string, any[]>();
       ((sharesResult.data ?? []) as any[]).forEach((share) => {
         const postId = String(share.post_id);
-        shareCountMap.set(postId, (shareCountMap.get(postId) ?? 0) + 1);
+        const existing = shareRowsByPost.get(postId) ?? [];
+        existing.push(share);
+        shareRowsByPost.set(postId, existing);
       });
       const prepared = await Promise.all(
         rawPostRows.map(async (row) => {
@@ -5225,6 +6443,8 @@ ${shareUri}`,
           );
           const room = roomFromRow(rawRoom, roomImageUrl);
           if (room) {
+            const people = roomPeopleCountMap.get(room.id);
+            if (people !== undefined) room.people = people;
             room.isMember = joinedRoomIds.has(room.id);
             const startsAt = parseDate(rawRoom?.start_time);
             const expiresAt = parseDate(rawRoom?.expires_at);
@@ -5240,7 +6460,13 @@ ${shareUri}`,
           const likes = totalReactionCount(reactionCounts);
           const myReaction = myReactionMap.get(id) ?? null;
           const commentCount = commentCountMap.get(id) ?? 0;
-          const shares = shareCountMap.get(id) ?? 0;
+          const postShareRows = shareRowsByPost.get(id) ?? [];
+          const isReshared = postShareRows.some(
+            (share) => String(share.user_id) === authorUserId,
+          );
+          const shares = postShareRows.filter(
+            (share) => String(share.user_id) !== authorUserId,
+          ).length;
           const topicId = safeString(row.topic_id);
           const ageHours = Math.max(
             0,
@@ -5267,6 +6493,130 @@ ${shareUri}`,
             interestScore +
             liveRoomScore -
             authorPenalty;
+          const originalPostId = reshareByPostId.get(id);
+          const originalPostRow = originalPostId
+            ? originalPostRowMap.get(originalPostId)
+            : null;
+          let embeddedOriginalPost: EmbeddedOriginalPost | null = null;
+          if (originalPostRow) {
+            const originalAuthorUserId = safeString(
+              originalPostRow.author_user_id,
+            );
+            const originalAuthorOrganizationId = safeString(
+              originalPostRow.author_organization_id,
+            );
+            if (
+              originalAuthorUserId &&
+              blockedUserIds.has(originalAuthorUserId)
+            ) {
+              return null;
+            }
+            const originalAuthorProfile = originalAuthorUserId
+              ? profileMap.get(originalAuthorUserId)
+              : null;
+            const originalAuthorOrganization = originalAuthorOrganizationId
+              ? organizationMap.get(originalAuthorOrganizationId)
+              : null;
+            if (originalAuthorProfile || originalAuthorOrganization) {
+              const originalAuthorType: EmbeddedOriginalPost["authorType"] =
+                originalAuthorOrganizationId ? "organization" : "person";
+              const originalAuthorId =
+                originalAuthorOrganizationId || originalAuthorUserId;
+              const originalAvatarUrl = await resolvePrivateUrl(
+                PROFILE_BUCKET,
+                originalAuthorType === "organization"
+                  ? safeString(originalAuthorOrganization?.logo_url) || null
+                  : safeString(originalAuthorProfile?.profile_photo_url) ||
+                      null,
+              );
+              const originalMediaRows = mediaMap.get(originalPostId!) ?? [];
+              const originalMediaItems = await Promise.all(
+                originalMediaRows.map(async (media, index) => ({
+                  id:
+                    safeString(media.id) || `${originalPostId}-media-${index}`,
+                  url:
+                    (await resolvePrivateUrl(
+                      PROFILE_BUCKET,
+                      safeString(media.media_url) || null,
+                    )) || "",
+                  path: safeString(media.media_url) || null,
+                  mediaType: safeString(media.media_type) || null,
+                  sortOrder: Number(media.sort_order ?? index),
+                  durationMs:
+                    media.duration_ms == null
+                      ? null
+                      : Number(media.duration_ms),
+                })),
+              );
+              const originalRawRoom = roomMap.get(
+                safeString(originalPostRow.room_id),
+              );
+              const originalRoomImageUrl = await resolvePrivateUrl(
+                ROOM_BUCKET,
+                safeString(originalRawRoom?.image_url) || null,
+              );
+              const originalRoom = roomFromRow(
+                originalRawRoom,
+                originalRoomImageUrl,
+              );
+              if (originalRoom && originalRawRoom) {
+                const people = roomPeopleCountMap.get(originalRoom.id);
+                if (people !== undefined) originalRoom.people = people;
+                originalRoom.isMember = joinedRoomIds.has(originalRoom.id);
+                const originalStartsAt = parseDate(originalRawRoom.start_time);
+                const originalExpiresAt = parseDate(originalRawRoom.expires_at);
+                const now = Date.now();
+                if (originalStartsAt && originalStartsAt > now)
+                  originalRoom.status = "upcoming";
+                else if (originalExpiresAt && originalExpiresAt <= now)
+                  originalRoom.status = "active";
+                else
+                  originalRoom.status = safeString(
+                    originalRawRoom.status,
+                    "active",
+                  );
+              }
+              const originalTopicId = safeString(originalPostRow.topic_id);
+              embeddedOriginalPost = {
+                id: originalPostId!,
+                authorType: originalAuthorType,
+                authorId: originalAuthorId,
+                name:
+                  originalAuthorType === "organization"
+                    ? safeString(
+                        originalAuthorOrganization?.name,
+                        "Organization",
+                      )
+                    : getProfileName(originalAuthorProfile),
+                username:
+                  originalAuthorType === "organization"
+                    ? getUsername(originalAuthorOrganization?.username)
+                    : getUsername(originalAuthorProfile?.username),
+                avatarUrl: originalAvatarUrl,
+                verified:
+                  originalAuthorType === "organization"
+                    ? Boolean(originalAuthorOrganization?.is_verified)
+                    : false,
+                allowVideoDownloads:
+                  originalAuthorType === "organization"
+                    ? originalAuthorOrganization?.allow_video_downloads !==
+                      false
+                    : originalAuthorProfile?.allow_video_downloads !== false,
+                time: formatRelativeTime(
+                  safeString(originalPostRow.created_at) ||
+                    new Date().toISOString(),
+                ),
+                updatedAt: safeString(originalPostRow.updated_at) || null,
+                text: safeString(originalPostRow.body),
+                mediaItems: originalMediaItems.filter((item) =>
+                  Boolean(item.url),
+                ),
+                taggedPeople: taggedPeopleMap.get(originalPostId!) ?? [],
+                room: originalRoom,
+                topicName: topicNameMap.get(originalTopicId) || null,
+              };
+            }
+          }
           const displayName =
             authorType === "organization"
               ? safeString(authorOrganization?.name, "Organization")
@@ -5286,14 +6636,21 @@ ${shareUri}`,
               authorType === "organization"
                 ? Boolean(authorOrganization?.is_verified)
                 : false,
+            allowVideoDownloads:
+              authorType === "organization"
+                ? authorOrganization?.allow_video_downloads !== false
+                : authorProfile?.allow_video_downloads !== false,
             time: formatRelativeTime(createdAt),
             createdAt,
+            updatedAt: safeString(row.updated_at) || null,
             text: safeString(row.body),
             mediaUrl,
             mediaPath: primaryMedia?.path ?? null,
             mediaType: primaryMedia?.mediaType ?? null,
             mediaItems: usableMediaItems,
             taggedPeople: taggedPeopleMap.get(id) ?? [],
+            isReshared: isReshared || Boolean(embeddedOriginalPost),
+            originalPost: embeddedOriginalPost,
             viewCount: viewCountMap.get(id) ?? 0,
             savedByMe: savedPostIds.has(id),
             likes,
@@ -5333,10 +6690,7 @@ ${shareUri}`,
             ...rankedPosts.filter((post) => post.id !== requestedPostId),
           ]
         : rankedPosts;
-      const finalPosts = orderedPosts.slice(0, MAX_FEED_POSTS).map((post) => {
-        const { topicName: _topicName, ...cleanPost } = post;
-        return cleanPost;
-      });
+      const finalPosts = orderedPosts.slice(0, MAX_FEED_POSTS);
       setPosts(finalPosts);
       forYouCache.set(`${currentUserId}:${activeFeed}`, {
         posts: finalPosts,
@@ -5354,6 +6708,13 @@ ${shareUri}`,
       setPosts([]);
     }
   }, [activeFeed, currentUserId, requestedPostId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadFeed();
+      return undefined;
+    }, [loadFeed]),
+  );
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -5582,6 +6943,10 @@ ${shareUri}`,
               PROFILE_BUCKET,
               safeString(author?.profile_photo_url) || null,
             );
+            const createdAt = safeString(row.created_at);
+            const updatedAt = safeString(row.updated_at);
+            const createdTime = Date.parse(createdAt);
+            const updatedTime = Date.parse(updatedAt);
             return {
               id: String(row.id),
               postId: String(row.post_id),
@@ -5590,7 +6955,12 @@ ${shareUri}`,
               authorUsername: getUsername(author?.username),
               avatarUrl,
               body: safeString(row.body),
-              createdAt: safeString(row.created_at),
+              createdAt,
+              updatedAt,
+              isEdited:
+                Number.isFinite(createdTime) &&
+                Number.isFinite(updatedTime) &&
+                updatedTime > createdTime,
               parentCommentId: safeString(row.parent_comment_id) || null,
               reactionCounts:
                 commentReactionCountsMap.get(String(row.id)) ??
@@ -5915,64 +7285,6 @@ ${shareUri}`,
     [currentUserId, updatePost],
   );
 
-  const extensionForMedia = useCallback((post: Post) => {
-    const source = post.mediaPath || "";
-    const name = source.split("?")[0].split("/").pop() || "";
-    const extension = name.includes(".")
-      ? name.split(".").pop()?.toLowerCase() || ""
-      : "";
-    if (extension) return extension;
-    if (post.mediaType?.toLowerCase().includes("video")) return "mp4";
-    if (post.mediaType?.toLowerCase().includes("png")) return "png";
-    return "jpg";
-  }, []);
-
-  const copyPostMedia = useCallback(
-    async (post: Post, destinationBucket: string, destinationPath: string) => {
-      if (!post.mediaPath) return null;
-
-      let arrayBuffer: ArrayBuffer;
-      const sourceUrl =
-        post.mediaUrl && /^https?:\/\//i.test(post.mediaUrl)
-          ? post.mediaUrl
-          : /^https?:\/\//i.test(post.mediaPath)
-            ? post.mediaPath
-            : null;
-
-      if (sourceUrl) {
-        const response = await fetch(sourceUrl);
-        if (!response.ok) {
-          throw new Error("The post media could not be downloaded.");
-        }
-        arrayBuffer = await response.arrayBuffer();
-      } else {
-        const { data, error } = await supabase.storage
-          .from(PROFILE_BUCKET)
-          .download(normalizeStoragePath(PROFILE_BUCKET, post.mediaPath));
-        if (error || !data) {
-          throw error || new Error("The post media could not be read.");
-        }
-        arrayBuffer = await data.arrayBuffer();
-      }
-
-      const { error: uploadError } = await supabase.storage
-        .from(destinationBucket)
-        .upload(destinationPath, arrayBuffer, {
-          contentType:
-            post.mediaType ||
-            (post.mediaType?.toLowerCase().includes("video")
-              ? "video/mp4"
-              : "image/jpeg"),
-          cacheControl: "3600",
-          upsert: false,
-        });
-
-      if (uploadError) throw uploadError;
-      return destinationPath;
-    },
-    [],
-  );
-
   const loadShareRooms = useCallback(async () => {
     if (!currentUserId) {
       setShareRooms([]);
@@ -6010,16 +7322,22 @@ ${shareUri}`,
         .in("id", ids);
       if (error) throw error;
 
+      const participantCounts = await loadRoomPeopleCounts(ids);
       const resolvedRooms = await Promise.all(
-        (roomRows ?? []).map(async (row: any) =>
-          roomFromRow(
+        (roomRows ?? []).map(async (row: any) => {
+          const room = roomFromRow(
             row,
             await resolvePrivateUrl(
               ROOM_BUCKET,
               safeString(row.image_url) || null,
             ),
-          ),
-        ),
+          );
+          if (room) {
+            const people = participantCounts.get(room.id);
+            if (people !== undefined) room.people = people;
+          }
+          return room;
+        }),
       );
       setShareRooms(
         resolvedRooms.filter((room): room is Room => Boolean(room)),
@@ -6159,78 +7477,35 @@ ${shareUri}`,
   }, [currentUserId, directShareLoading]);
 
   const shareAsPost = useCallback(
-    async (post: Post) => {
-      if (!currentUserId || shareSubmitting) return;
-      setShareSubmitting(true);
+    (post: Post) => {
+      if (shareSubmitting) return;
 
-      try {
-        const { data: inserted, error } = await supabase
-          .from("posts")
-          .insert({
-            author_user_id: currentUserId,
-            room_id: post.roomId ?? post.room?.id ?? null,
-            topic_id: post.topicId,
-            body: post.text,
-            visibility: "public",
-          })
-          .select("id")
-          .single();
-        if (error) throw error;
-        if (!inserted?.id) throw new Error("The new post was not created.");
-
-        if (post.mediaPath) {
-          let sharedMediaPath: string | null = null;
-          try {
-            sharedMediaPath = await copyPostMedia(
-              post,
-              PROFILE_BUCKET,
-              `posts/${currentUserId}/shared-${Date.now()}-${Math.random()
-                .toString(36)
-                .slice(2, 8)}.${extensionForMedia(post)}`,
-            );
-            const { error: mediaError } = await supabase
-              .from("post_media")
-              .insert({
-                post_id: inserted.id,
-                media_url: sharedMediaPath,
-                media_type: post.mediaType || null,
-                sort_order: 0,
-              });
-            if (mediaError) throw mediaError;
-          } catch (mediaError) {
-            await supabase.from("posts").delete().eq("id", inserted.id);
-            if (sharedMediaPath) {
-              await supabase.storage
-                .from(PROFILE_BUCKET)
-                .remove([sharedMediaPath]);
-            }
-            throw mediaError;
-          }
-        }
-
-        await recordPostShare(post.id);
-        closeShareModal();
-        void loadFeed();
-        Alert.alert("Post shared", "The post has been added to your feed.");
-      } catch (error) {
-        console.error("[1Go For You] Share as post failed:", error);
-        Alert.alert(
-          "Could not share as post",
-          error instanceof Error ? error.message : "Please try again.",
-        );
-      } finally {
-        setShareSubmitting(false);
-      }
+      closeShareModal();
+      router.push({
+        pathname: "/(app)/create-post",
+        params: {
+          resharePostId: post.id,
+          reshareTaggedPeople: JSON.stringify(post.taggedPeople ?? []),
+        },
+      } as never);
     },
-    [
-      closeShareModal,
-      copyPostMedia,
-      currentUserId,
-      extensionForMedia,
-      loadFeed,
-      recordPostShare,
-      shareSubmitting,
-    ],
+    [closeShareModal, shareSubmitting],
+  );
+
+  const shareAsOriginalPost = useCallback(
+    (post: Post) => {
+      if (shareSubmitting) return;
+
+      closeShareModal();
+      router.push({
+        pathname: "/(app)/create-post",
+        params: {
+          resharePostId: post.id,
+          reshareMode: "original",
+        },
+      } as never);
+    },
+    [closeShareModal, shareSubmitting],
   );
 
   const shareToRoom = useCallback(
@@ -6239,35 +7514,31 @@ ${shareUri}`,
       setShareSubmitting(true);
 
       try {
-        let mediaPath: string | null = null;
-        const messageType = post.mediaPath
-          ? post.mediaType?.toLowerCase().startsWith("video")
-            ? "video"
-            : "image"
-          : "text";
-
-        if (post.mediaPath) {
-          mediaPath = await copyPostMedia(
-            post,
-            ROOM_BUCKET,
-            `${roomId}/${currentUserId}/shared-${Date.now()}-${Math.random()
-              .toString(36)
-              .slice(2, 8)}.${extensionForMedia(post)}`,
-          );
-        }
-
         const { error } = await supabase.from("room_messages").insert({
           room_id: roomId,
           sender_id: currentUserId,
-          message_type: messageType,
-          message_body: post.text || null,
-          media_url: mediaPath,
+          message_type: "text",
+          message_body: buildSharedPostMessageBody(post),
+          media_url: null,
         });
         if (error) throw error;
 
-        await recordPostShare(post.id);
+        // The post is already delivered. A share-counter failure must not turn
+        // a successful delivery into a misleading "could not share" result.
+        try {
+          await recordPostShare(post.id);
+        } catch (shareCountError) {
+          console.warn(
+            "[1Go For You] Room post delivered, but share count could not be updated:",
+            shareCountError,
+          );
+        }
+
         closeShareModal();
-        Alert.alert("Shared to room", "The post was sent to the room.");
+        router.push({
+          pathname: "/(app)/room-chat/[id]",
+          params: { id: roomId },
+        } as never);
       } catch (error) {
         console.error("[1Go For You] Share to room failed:", error);
         Alert.alert(
@@ -6278,14 +7549,7 @@ ${shareUri}`,
         setShareSubmitting(false);
       }
     },
-    [
-      closeShareModal,
-      copyPostMedia,
-      currentUserId,
-      extensionForMedia,
-      recordPostShare,
-      shareSubmitting,
-    ],
+    [closeShareModal, currentUserId, recordPostShare, shareSubmitting],
   );
 
   const shareToMessage = useCallback(
@@ -6301,35 +7565,31 @@ ${shareUri}`,
       setShareSubmitting(true);
 
       try {
-        let mediaPath: string | null = null;
-        const messageType = post.mediaPath
-          ? post.mediaType?.toLowerCase().startsWith("video")
-            ? "video"
-            : "image"
-          : "text";
-
-        if (post.mediaPath) {
-          mediaPath = await copyPostMedia(
-            post,
-            "private-chat-media",
-            `${target.chatId}/${currentUserId}/shared-${Date.now()}-${Math.random()
-              .toString(36)
-              .slice(2, 8)}.${extensionForMedia(post)}`,
-          );
-        }
-
         const { error } = await supabase.from("private_messages").insert({
           chat_id: target.chatId,
           sender_id: currentUserId,
-          message_type: messageType,
-          message_body: post.text || null,
-          media_url: mediaPath,
+          message_type: "text",
+          message_body: "Shared a post",
+          // Keep the complete post snapshot out of the text bubble. The
+          // private-chat screen's post-card renderer reads this marker.
+          media_url: buildSharedPostMessageBody(post),
         });
         if (error) throw error;
 
-        await recordPostShare(post.id);
+        try {
+          await recordPostShare(post.id);
+        } catch (shareCountError) {
+          console.warn(
+            "[1Go For You] Shared post delivered, but share count could not be updated:",
+            shareCountError,
+          );
+        }
+
         closeShareModal();
-        Alert.alert("Message sent", `Shared with ${target.name}.`);
+        router.push({
+          pathname: "/(app)/chat/[id]",
+          params: { id: target.chatId },
+        } as never);
       } catch (error) {
         console.error("[1Go For You] Share to message failed:", error);
         Alert.alert(
@@ -6340,21 +7600,14 @@ ${shareUri}`,
         setShareSubmitting(false);
       }
     },
-    [
-      closeShareModal,
-      copyPostMedia,
-      currentUserId,
-      extensionForMedia,
-      recordPostShare,
-      shareSubmitting,
-    ],
+    [closeShareModal, currentUserId, recordPostShare, shareSubmitting],
   );
 
   const copyPostLink = useCallback(
     async (post: Post) => {
       try {
         await Clipboard.setStringAsync(getShareLink(post));
-        await recordPostShare(post.id);
+        // Copying a link is not a completed share and must not affect the count.
         closeShareModal();
         Alert.alert("Link copied", "The post link is ready to share.");
       } catch (error) {
@@ -6365,7 +7618,7 @@ ${shareUri}`,
         );
       }
     },
-    [closeShareModal, getShareLink, recordPostShare],
+    [closeShareModal, getShareLink],
   );
 
   const shareMore = useCallback(
@@ -6374,9 +7627,27 @@ ${shareUri}`,
         const link = getShareLink(post);
         const message = [post.text?.trim(), link].filter(Boolean).join("\n\n");
         const result = await Share.share({ message });
-        if (result.action !== Share.sharedAction) return;
 
-        await recordPostShare(post.id);
+        // iOS returns the selected activity type, allowing us to distinguish
+        // an actual external share from dismissing the sheet or copying text.
+        // React Native's Android Share API always returns sharedAction, even
+        // when the chooser is dismissed, so Android completion cannot be
+        // verified through this API and must not increment the share count.
+        const copiedOnIOS =
+          result.activityType === "com.apple.UIKit.activity.CopyToPasteboard";
+        const confirmedExternalShare =
+          Platform.OS === "ios" &&
+          result.action === Share.sharedAction &&
+          Boolean(result.activityType) &&
+          !copiedOnIOS;
+
+        if (confirmedExternalShare) {
+          await recordPostShare(post.id);
+        }
+
+        if (Platform.OS === "ios" && result.action === Share.dismissedAction) {
+          return;
+        }
         closeShareModal();
       } catch (error) {
         console.error("[1Go For You] More share failed:", error);
@@ -6593,7 +7864,14 @@ ${shareUri}`,
                 </View>
               ) : null}
             </Pressable>
-            <View
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="View your profile picture"
+              disabled={!currentAvatarUrl}
+              onPress={() =>
+                currentAvatarUrl &&
+                openAvatarViewer(currentAvatarUrl, "Your profile picture")
+              }
               style={[
                 styles.headerAvatar,
                 { backgroundColor: colors.surface, borderColor: colors.border },
@@ -6613,7 +7891,7 @@ ${shareUri}`,
                   color={colors.textSecondary}
                 />
               )}
-            </View>
+            </Pressable>
           </View>
         </View>
 
@@ -6676,6 +7954,89 @@ ${shareUri}`,
           </Pressable>
         </View>
 
+        <Animated.View
+          pointerEvents={feedFilterHiddenRef.current ? "none" : "auto"}
+          style={[styles.feedFilterBarWrap, { height: feedFilterBarHeight }]}
+        >
+          <Animated.View
+            style={[
+              styles.feedFilterBar,
+              {
+                borderBottomColor: colors.divider,
+                opacity: feedFilterBarHeight.interpolate({
+                  inputRange: [0, 44],
+                  outputRange: [0, 1],
+                }),
+                transform: [
+                  {
+                    translateY: feedFilterBarHeight.interpolate({
+                      inputRange: [0, 44],
+                      outputRange: [-10, 0],
+                    }),
+                  },
+                ],
+              },
+            ]}
+          >
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: feedPostFilter === "all" }}
+              onPress={() => selectFeedPostFilter("all")}
+              style={[
+                styles.feedFilterButton,
+                {
+                  backgroundColor:
+                    feedPostFilter === "all"
+                      ? colors.disabledBackground
+                      : "transparent",
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.feedFilterButtonText,
+                  {
+                    color:
+                      feedPostFilter === "all"
+                        ? colors.primary
+                        : colors.textSecondary,
+                  },
+                ]}
+              >
+                All
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: feedPostFilter === "videos" }}
+              onPress={() => selectFeedPostFilter("videos")}
+              style={[
+                styles.feedFilterButton,
+                {
+                  backgroundColor:
+                    feedPostFilter === "videos"
+                      ? colors.disabledBackground
+                      : "transparent",
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.feedFilterButtonText,
+                  {
+                    color:
+                      feedPostFilter === "videos"
+                        ? colors.primary
+                        : colors.textSecondary,
+                  },
+                ]}
+              >
+                Videos
+              </Text>
+            </Pressable>
+          </Animated.View>
+        </Animated.View>
+
         <ScrollView
           ref={feedScrollRef}
           style={styles.feedScroll}
@@ -6683,7 +8044,7 @@ ${shareUri}`,
           showsVerticalScrollIndicator={false}
           onLayout={onFeedViewportLayout}
           onScroll={onFeedScroll}
-          scrollEventThrottle={150}
+          scrollEventThrottle={16}
           keyboardShouldPersistTaps="handled"
           refreshControl={
             <RefreshControl
@@ -6693,7 +8054,7 @@ ${shareUri}`,
             />
           }
         >
-          {liveRooms.length ? (
+          {feedPostFilter === "all" && liveRooms.length ? (
             <View
               style={[
                 styles.liveSection,
@@ -6782,8 +8143,8 @@ ${shareUri}`,
                 <Text style={styles.retryButtonText}>Try again</Text>
               </Pressable>
             </View>
-          ) : posts.length ? (
-            posts.map((post) => (
+          ) : visiblePosts.length ? (
+            visiblePosts.map((post) => (
               <PostCard
                 key={post.id}
                 post={post}
@@ -6794,7 +8155,13 @@ ${shareUri}`,
                 onComment={() => openComments(post)}
                 onShare={() => openShareModal(post)}
                 onOptions={() => postOptions(post)}
-                onOpenMedia={(index) => openMediaViewer(post, index)}
+                onOpenMedia={(index, autoPlay) =>
+                  openMediaViewer(post, index, autoPlay)
+                }
+                onOpenOriginalMedia={(originalPost, index) =>
+                  openOriginalPostMedia(post, originalPost, index)
+                }
+                onViewAvatar={openAvatarViewer}
                 onPostLayout={(y, height) =>
                   recordPostLayout(post.id, y, height)
                 }
@@ -6818,15 +8185,21 @@ ${shareUri}`,
                 ]}
               >
                 <Ionicons
-                  name="newspaper-outline"
+                  name={
+                    feedPostFilter === "videos"
+                      ? "videocam-outline"
+                      : "newspaper-outline"
+                  }
                   size={27}
                   color={colors.textSecondary}
                 />
               </View>
               <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>
-                {activeFeed === "following"
-                  ? "No posts from people you follow"
-                  : "Nothing to show yet"}
+                {feedPostFilter === "videos"
+                  ? "No videos to show yet"
+                  : activeFeed === "following"
+                    ? "No posts from people you follow"
+                    : "Nothing to show yet"}
               </Text>
               <Text
                 style={[
@@ -6834,9 +8207,11 @@ ${shareUri}`,
                   { color: colors.textSecondary },
                 ]}
               >
-                {activeFeed === "following"
-                  ? "Follow people or organizations to build your personal feed."
-                  : "Posts will appear here as your 1Go community becomes active."}
+                {feedPostFilter === "videos"
+                  ? "Video posts will appear here when people share videos."
+                  : activeFeed === "following"
+                    ? "Follow people or organizations to build your personal feed."
+                    : "Posts will appear here as your 1Go community becomes active."}
               </Text>
             </View>
           )}
@@ -6881,6 +8256,7 @@ ${shareUri}`,
         }
         onOptions={commentOptions}
         onOpenProfile={openPersonProfile}
+        onViewAvatar={openAvatarViewer}
         isBlocked={isBlockedUser}
         onHashtagPress={openHashtag}
       />
@@ -6900,6 +8276,7 @@ ${shareUri}`,
         bottomInset={insets.bottom}
         onClose={() => setReactionTarget(null)}
         onOpenProfile={openPersonProfile}
+        onViewAvatar={openAvatarViewer}
         isBlocked={isBlockedUser}
         resolveAvatar={(path) => resolvePrivateUrl(PROFILE_BUCKET, path)}
       />
@@ -6978,37 +8355,63 @@ ${shareUri}`,
               scrollEventThrottle={250}
             >
               {likePeople.map((person) => (
-                <Pressable
+                <View
                   key={person.id}
-                  disabled={isBlockedUser(person.id)}
-                  onPress={() => {
-                    setLikesModalPostId(null);
-                    openPersonProfile(person.id);
-                  }}
-                  style={styles.likesPersonRow}
+                  style={[
+                    styles.likesPersonRow,
+                    { borderBottomColor: colors.divider },
+                  ]}
                 >
                   {person.avatarUrl ? (
-                    <Image
-                      source={{ uri: person.avatarUrl }}
-                      style={styles.likesPersonAvatar}
-                      resizeMode="cover"
-                    />
+                    <Pressable
+                      disabled={isBlockedUser(person.id)}
+                      onPress={() =>
+                        openAvatarViewer(
+                          person.avatarUrl as string,
+                          `${person.name}'s profile picture`,
+                        )
+                      }
+                      accessibilityRole="button"
+                      accessibilityLabel={`View ${person.name}'s profile picture`}
+                    >
+                      <Image
+                        source={{ uri: person.avatarUrl }}
+                        style={styles.likesPersonAvatar}
+                        resizeMode="cover"
+                      />
+                    </Pressable>
                   ) : (
-                    <View
+                    <Pressable
+                      disabled={isBlockedUser(person.id)}
+                      onPress={() => {
+                        setLikesModalPostId(null);
+                        openPersonProfile(person.id);
+                      }}
                       style={[
                         styles.likesPersonAvatar,
                         styles.defaultCommentAvatar,
                         { backgroundColor: colors.background },
                       ]}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open ${person.name}'s profile`}
                     >
                       <Ionicons
                         name="person-outline"
                         size={20}
                         color={colors.textSecondary}
                       />
-                    </View>
+                    </Pressable>
                   )}
-                  <View style={{ flex: 1, minWidth: 0 }}>
+                  <Pressable
+                    disabled={isBlockedUser(person.id)}
+                    onPress={() => {
+                      setLikesModalPostId(null);
+                      openPersonProfile(person.id);
+                    }}
+                    style={{ flex: 1, minWidth: 0 }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Open ${person.name}'s profile`}
+                  >
                     <Text
                       numberOfLines={1}
                       style={[
@@ -7026,12 +8429,12 @@ ${shareUri}`,
                           { color: colors.textSecondary },
                         ]}
                       >
-                        @{person.username}
+                        @{person.username.replace(/^@+/, "")}
                       </Text>
                     ) : null}
-                  </View>
+                  </Pressable>
                   <Ionicons name="heart" size={17} color={colors.primary} />
-                </Pressable>
+                </View>
               ))}
               {likesLoading ? (
                 <View style={styles.likesLoadingState}>
@@ -7098,6 +8501,7 @@ ${shareUri}`,
         bottomInset={insets.bottom}
         onClose={() => setCommentLikersId(null)}
         onOpenProfile={openPersonProfile}
+        onViewAvatar={openAvatarViewer}
         isBlocked={isBlockedUser}
         resolveAvatar={(path) => resolvePrivateUrl(PROFILE_BUCKET, path)}
       />
@@ -7112,6 +8516,7 @@ ${shareUri}`,
         bottomInset={insets.bottom}
         onClose={() => setCommentLikersId(null)}
         onOpenProfile={openPersonProfile}
+        onViewAvatar={openAvatarViewer}
         isBlocked={isBlockedUser}
         resolveAvatar={(path) => resolvePrivateUrl(PROFILE_BUCKET, path)}
       />
@@ -7120,9 +8525,11 @@ ${shareUri}`,
         visible={mediaViewer !== null && Boolean(mediaViewerPost)}
         post={mediaViewerPost}
         initialIndex={mediaViewer?.index ?? 0}
+        autoPlay={mediaViewer?.autoPlay ?? false}
         colors={colors}
         onClose={() => {
           setMediaViewer(null);
+          setMediaViewerPostOverride(null);
           requestAnimationFrame(checkVisiblePosts);
         }}
         onShareMedia={(uri, kind, storagePath) =>
@@ -7220,6 +8627,20 @@ ${shareUri}`,
                 {actionSheet.post.authorType === "person" &&
                 actionSheet.post.authorId === currentUserId ? (
                   <>
+                    <ProfileActionOption
+                      icon="create-outline"
+                      title="Edit post"
+                      description="Update the text, media, topic, room and tags on your post."
+                      colors={colors}
+                      onPress={() => {
+                        const post = actionSheet.post;
+                        setActionSheet(null);
+                        router.push({
+                          pathname: "/(app)/create-post",
+                          params: { editPostId: post.id },
+                        } as never);
+                      }}
+                    />
                     <ProfileActionOption
                       icon="eye-off-outline"
                       title="Hide post"
@@ -7380,8 +8801,32 @@ ${shareUri}`,
                   }}
                 />
               </View>
-            ) : actionSheet?.kind === "report-post" ||
-              actionSheet?.kind === "report-comment" ? (
+            ) : actionSheet?.kind === "report-post" ? (
+              <ScrollView
+                style={styles.reportPostOptionsScroll}
+                contentContainerStyle={styles.profileActionSheetOptions}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+              >
+                {reportReasons.map((item) => (
+                  <ProfileActionOption
+                    key={item.label}
+                    icon={item.icon}
+                    title={item.label}
+                    description={item.description}
+                    colors={colors}
+                    onPress={() => void submitReportReason(item.label)}
+                  />
+                ))}
+                <ProfileActionOption
+                  icon="close-circle-outline"
+                  title="Cancel"
+                  description="Return without reporting."
+                  colors={colors}
+                  onPress={() => setActionSheet(null)}
+                />
+              </ScrollView>
+            ) : actionSheet?.kind === "report-comment" ? (
               <View style={styles.profileActionSheetOptions}>
                 {reportReasons.map((item) => (
                   <ProfileActionOption
@@ -7439,23 +8884,27 @@ ${shareUri}`,
                   >
                     {shareMode === "menu"
                       ? "Share"
-                      : shareMode === "room"
-                        ? "Share to a room"
-                        : "Share as a message"}
+                      : shareMode === "reshare"
+                        ? "Share post"
+                        : shareMode === "room"
+                          ? "Share to a room"
+                          : "Share to messages"}
                   </Text>
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.shareSheetSubtitle,
-                      { color: colors.textSecondary },
-                    ]}
-                  >
-                    {shareMode === "menu"
-                      ? "Choose how you want to share this post"
-                      : shareMode === "room"
-                        ? "Select a room you are currently in"
-                        : "Select a person from your direct messages"}
-                  </Text>
+                  {shareMode !== "reshare" ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.shareSheetSubtitle,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      {shareMode === "menu"
+                        ? "Choose how you want to share this post"
+                        : shareMode === "room"
+                          ? "Select a room you are currently in"
+                          : "Select a person from your direct messages"}
+                    </Text>
+                  ) : null}
                 </View>
               </View>
 
@@ -7469,20 +8918,15 @@ ${shareUri}`,
                 <ShareOption
                   icon="create-outline"
                   title="Share as a post"
-                  description="Publish the post to your profile with its content and media."
+                  description="Edit the content and media before publishing to your profile."
                   colors={colors}
                   disabled={shareSubmitting}
-                  onPress={() => {
-                    const post = posts.find(
-                      (item) => item.id === shareModalPostId,
-                    );
-                    if (post) void shareAsPost(post);
-                  }}
+                  onPress={() => setShareMode("reshare")}
                 />
                 <ShareOption
                   icon="radio-outline"
                   title="Share to a room"
-                  description="Send the post, image or video into a room you joined."
+                  description="Share the complete post with its attachments and details."
                   colors={colors}
                   disabled={shareSubmitting}
                   onPress={() => {
@@ -7492,8 +8936,8 @@ ${shareUri}`,
                 />
                 <ShareOption
                   icon="chatbubble-ellipses-outline"
-                  title="Share as a message"
-                  description="Send it privately to someone in your direct messages."
+                  title="Share to messages"
+                  description="Share the complete post privately in a conversation."
                   colors={colors}
                   disabled={shareSubmitting}
                   onPress={() => {
@@ -7525,6 +8969,35 @@ ${shareUri}`,
                       (item) => item.id === shareModalPostId,
                     );
                     if (post) void shareMore(post);
+                  }}
+                />
+              </View>
+            ) : shareMode === "reshare" ? (
+              <View style={styles.shareOptionList}>
+                <ShareOption
+                  icon="create-outline"
+                  title="Share as a new post"
+                  description=""
+                  colors={colors}
+                  disabled={shareSubmitting}
+                  onPress={() => {
+                    const post = posts.find(
+                      (item) => item.id === shareModalPostId,
+                    );
+                    if (post) void shareAsPost(post);
+                  }}
+                />
+                <ShareOption
+                  icon="repeat-outline"
+                  title="Share original post"
+                  description=""
+                  colors={colors}
+                  disabled={shareSubmitting}
+                  onPress={() => {
+                    const post = posts.find(
+                      (item) => item.id === shareModalPostId,
+                    );
+                    if (post) void shareAsOriginalPost(post);
                   }}
                 />
               </View>
@@ -7627,15 +9100,8 @@ ${shareUri}`,
                   </View>
                 ) : directShareTargets.length ? (
                   directShareTargets.map((target) => (
-                    <Pressable
+                    <View
                       key={target.userId}
-                      disabled={shareSubmitting}
-                      onPress={() => {
-                        const post = posts.find(
-                          (item) => item.id === shareModalPostId,
-                        );
-                        if (post) void shareToMessage(post, target);
-                      }}
                       style={[
                         styles.shareDestinationRow,
                         {
@@ -7645,12 +9111,24 @@ ${shareUri}`,
                       ]}
                     >
                       {target.avatarUrl ? (
-                        <Image
-                          source={{ uri: target.avatarUrl }}
-                          style={styles.shareDestinationAvatar}
-                          resizeMode="cover"
-                          fadeDuration={0}
-                        />
+                        <Pressable
+                          disabled={shareSubmitting}
+                          onPress={() =>
+                            openAvatarViewer(
+                              target.avatarUrl as string,
+                              `${target.name}'s profile picture`,
+                            )
+                          }
+                          accessibilityRole="button"
+                          accessibilityLabel={`View ${target.name}'s profile picture`}
+                        >
+                          <Image
+                            source={{ uri: target.avatarUrl }}
+                            style={styles.shareDestinationAvatar}
+                            resizeMode="cover"
+                            fadeDuration={0}
+                          />
+                        </Pressable>
                       ) : (
                         <View
                           style={[
@@ -7666,34 +9144,50 @@ ${shareUri}`,
                           />
                         </View>
                       )}
-                      <View style={styles.shareDestinationTextWrap}>
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            styles.shareDestinationName,
-                            { color: colors.textPrimary },
-                          ]}
-                        >
-                          {target.name}
-                        </Text>
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            styles.shareDestinationMeta,
-                            { color: colors.textSecondary },
-                          ]}
-                        >
-                          {target.username
-                            ? `@${target.username}`
-                            : "Direct message"}
-                        </Text>
-                      </View>
-                      <Ionicons
-                        name="send-outline"
-                        size={20}
-                        color={colors.primary}
-                      />
-                    </Pressable>
+                      <Pressable
+                        disabled={shareSubmitting}
+                        onPress={() => {
+                          const post = posts.find(
+                            (item) => item.id === shareModalPostId,
+                          );
+                          if (post) void shareToMessage(post, target);
+                        }}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          flexDirection: "row",
+                          alignItems: "center",
+                        }}
+                      >
+                        <View style={styles.shareDestinationTextWrap}>
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.shareDestinationName,
+                              { color: colors.textPrimary },
+                            ]}
+                          >
+                            {target.name}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.shareDestinationMeta,
+                              { color: colors.textSecondary },
+                            ]}
+                          >
+                            {target.username
+                              ? `@${target.username}`
+                              : "Direct message"}
+                          </Text>
+                        </View>
+                        <Ionicons
+                          name="send-outline"
+                          size={20}
+                          color={colors.primary}
+                        />
+                      </Pressable>
+                    </View>
                   ))
                 ) : (
                   <ShareEmptyState
@@ -7727,6 +9221,40 @@ ${shareUri}`,
                 </Text>
               </View>
             ) : null}
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={avatarViewer !== null}
+        animationType="fade"
+        presentationStyle="fullScreen"
+        onRequestClose={() => setAvatarViewer(null)}
+        statusBarTranslucent
+      >
+        <View style={styles.avatarViewerRoot}>
+          {avatarViewer ? (
+            <Image
+              source={{ uri: avatarViewer.uri }}
+              style={styles.avatarViewerImage}
+              resizeMode="contain"
+              fadeDuration={0}
+              accessibilityLabel={avatarViewer.name}
+            />
+          ) : null}
+          <View style={styles.avatarViewerHeader}>
+            <Text numberOfLines={1} style={styles.avatarViewerTitle}>
+              {avatarViewer?.name ?? "Profile picture"}
+            </Text>
+            <Pressable
+              onPress={() => setAvatarViewer(null)}
+              hitSlop={12}
+              accessibilityRole="button"
+              accessibilityLabel="Close profile picture"
+              style={styles.avatarViewerClose}
+            >
+              <Ionicons name="close" size={25} color="#FFFFFF" />
+            </Pressable>
           </View>
         </View>
       </Modal>
@@ -7822,6 +9350,27 @@ const styles = StyleSheet.create({
     height: 3,
     borderRadius: 3,
   },
+  feedFilterBarWrap: { overflow: "hidden" },
+  feedFilterBar: {
+    height: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    borderBottomWidth: 1,
+    paddingHorizontal: 8,
+  },
+  feedFilterButton: {
+    flex: 1,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 10,
+  },
+  feedFilterButtonText: {
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: "800",
+  },
   feedScroll: { flex: 1 },
   feedContent: { paddingBottom: 20 },
   liveSection: { paddingTop: 14, paddingBottom: 15, borderBottomWidth: 1 },
@@ -7868,7 +9417,13 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     fontWeight: "600",
   },
-  post: { borderBottomWidth: 1, paddingTop: 14, paddingBottom: 3 },
+  post: {
+    width: "100%",
+    alignSelf: "stretch",
+    borderBottomWidth: 1,
+    paddingTop: 14,
+    paddingBottom: 3,
+  },
   postHeader: { flexDirection: "row", alignItems: "center" },
   postAvatar: {
     width: 45,
@@ -7919,7 +9474,11 @@ const styles = StyleSheet.create({
     borderColor: "rgba(0,0,0,0.04)",
     marginHorizontal: 0,
   },
-  postVideo: { width: "100%", height: "100%" },
+  postVideo: {
+    width: "100%",
+    height: "100%",
+    alignSelf: "center",
+  },
   videoExpandButton: {
     position: "absolute",
     right: 12,
@@ -7930,6 +9489,45 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(0,0,0,0.58)",
     alignItems: "center",
     justifyContent: "center",
+  },
+  videoPlayOverlay: {
+    position: "absolute",
+    top: "50%",
+    left: "50%",
+    width: 68,
+    height: 68,
+    marginLeft: -34,
+    marginTop: -34,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 34,
+    backgroundColor: "rgba(0,0,0,0.20)",
+  },
+  videoThumbnailPlayOverlay: {
+    ...StyleSheet.absoluteFill,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.12)",
+  },
+  videoLoadingOverlay: {
+    ...StyleSheet.absoluteFill,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.18)",
+  },
+  mediaDownloadButton: {
+    position: "absolute",
+    top: 8,
+    right: 8,
+    width: 31,
+    height: 31,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.58)",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "rgba(255,255,255,0.35)",
+    zIndex: 4,
   },
   singleMediaPressable: { width: "100%", backgroundColor: "#080808" },
   singlePostImage: { width: "100%", height: 360, backgroundColor: "#080808" },
@@ -8323,7 +9921,16 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   mediaViewerCounter: { color: "#FFFFFF", fontSize: 13, fontWeight: "700" },
-  viewerMedia: { width: "100%", height: "100%" },
+  viewerMedia: { ...StyleSheet.absoluteFill },
+  viewerVideoFrame: {
+    width: "100%",
+    height: "100%",
+    backgroundColor: "#000000",
+    alignItems: "center",
+    justifyContent: "center",
+    overflow: "hidden",
+    position: "relative",
+  },
   viewerInactiveVideo: {
     width: "100%",
     height: "100%",
@@ -8672,6 +10279,39 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   profileActionSheetOptions: { paddingBottom: 3, gap: 9 },
+  reportPostOptionsScroll: { flexShrink: 1, maxHeight: "70%" },
+  avatarViewerRoot: {
+    flex: 1,
+    backgroundColor: "#000000",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  avatarViewerImage: { width: "100%", height: "100%" },
+  avatarViewerHeader: {
+    position: "absolute",
+    top: Platform.OS === "ios" ? 54 : 30,
+    left: 18,
+    right: 18,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  avatarViewerTitle: {
+    flex: 1,
+    color: "#FFFFFF",
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: "700",
+    marginRight: 14,
+  },
+  avatarViewerClose: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(255,255,255,0.16)",
+  },
   profileActionOption: {
     minHeight: 66,
     borderRadius: 16,

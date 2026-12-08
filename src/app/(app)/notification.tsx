@@ -34,6 +34,7 @@ type NotificationRecord = {
   post_id?: string | null;
   comment_id?: string | null;
   room_id?: string | null;
+  room_message_id?: string | null;
   read_at: string | null;
   created_at: string;
   sourceTable?: "notifications" | "post_activity_notifications";
@@ -60,6 +61,7 @@ type NotificationItem = {
   postId: string | null;
   commentId: string | null;
   roomId: string | null;
+  roomMessageId: string | null;
   avatarUrl: string | null;
   initials: string;
   readAt: string | null;
@@ -282,6 +284,7 @@ function mapNotification(
     postId,
     commentId,
     roomId,
+    roomMessageId: row.room_message_id || null,
     avatarUrl: profile?.profile_photo_url ? null : null,
     initials: initialsFor(name),
     readAt: row.read_at,
@@ -341,7 +344,7 @@ export default function NotificationsScreen() {
       if (!silent) setLoading(true);
       try {
         const extendedSelect =
-          "id, user_id, type, title, body, reference_id, actor_id, entity_type, post_id, comment_id, room_id, read_at, created_at";
+          "id, user_id, type, title, body, reference_id, actor_id, entity_type, post_id, comment_id, room_id, room_message_id, read_at, created_at";
         let legacyRows: NotificationRecord[] = [];
         const extendedResult = await (supabase as any)
           .from("notifications")
@@ -360,6 +363,7 @@ export default function NotificationsScreen() {
             "post_id",
             "comment_id",
             "room_id",
+            "room_message_id",
           ].some((column) => message.includes(column));
           if (!missingMetadataColumn) throw extendedResult.error;
 
@@ -383,9 +387,10 @@ export default function NotificationsScreen() {
           (row) => !isPrivateMessageNotification(row),
         );
 
-        // Mentions and tags are generated in post_activity_notifications.
-        // Read that table separately so legacy notification failures or older
-        // notification schemas cannot hide new post-activity events.
+        // Post mentions and tags are generated in post_activity_notifications.
+        // Room @mentions are stored in notifications with entity_type="room"
+        // and room_id, so they are handled by the main notification query above.
+        // Read post activity separately so older schemas cannot hide new events.
         let activityRows: any[] = [];
         const activityResult = await (supabase as any)
           .from("post_activity_notifications")
@@ -603,6 +608,8 @@ export default function NotificationsScreen() {
       return items.filter((item) => item.type === "tag");
     if (activeTab === "Rooms")
       return items.filter((item) => item.isRoomActivity);
+    // Room @mentions are room activity and are intentionally visible in both
+    // the Mentions tab and the Rooms tab, matching their message-level @ badge.
     return items.filter(
       (item) =>
         item.type === "mention" ||
@@ -769,7 +776,10 @@ export default function NotificationsScreen() {
         if (roomId) {
           router.push({
             pathname: "/(app)/room-chat/[id]",
-            params: { id: roomId },
+            params: {
+              id: roomId,
+              ...(item.roomMessageId ? { messageId: item.roomMessageId } : {}),
+            },
           } as any);
           return;
         }

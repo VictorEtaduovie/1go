@@ -119,6 +119,7 @@ function titleFor(section: string) {
     "content-preferences": "Content preferences",
     "email-sign-in": "Login & security",
     appearance: "Appearance",
+    "time-format": "Time format",
     "data-export": "Download your information",
     "account-actions": "Account status",
     terms: "Terms of Service",
@@ -850,7 +851,7 @@ export default function SettingsDetailScreen() {
       setLoading(true);
       try {
         await loadSettings();
-        if (section === "appearance") await loadTimeFormat();
+        if (section === "time-format") await loadTimeFormat();
         if (section === "profile-visibility") await loadContentPrivacy();
         if (section === "messages-privacy") await loadMessagePrivacy();
         if (section === "blocked-accounts") await loadBlocked();
@@ -1223,10 +1224,22 @@ export default function SettingsDetailScreen() {
               />
             ))}
           </View>
+        </>
+      );
+    }
+
+    if (section === "time-format") {
+      return (
+        <>
+          <InfoCard colors={colors}>
+            <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+              Choose how times are displayed throughout 1Go.
+            </Text>
+          </InfoCard>
           <Text
             style={[
               styles.fieldTitle,
-              { color: colors.textPrimary, marginTop: 16 },
+              { color: colors.textPrimary, marginTop: 4 },
             ]}
           >
             TIME FORMAT

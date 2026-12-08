@@ -40,6 +40,7 @@ type Room = {
   creatorId: string | null;
   roomOrigin: "general" | "individual";
   joinApprovalRequired: boolean;
+  showHistoryToNewMembers: boolean;
   adminsOnlyMessaging: boolean;
   allowLinks: boolean;
   allowVoiceCalls: boolean;
@@ -338,6 +339,7 @@ export default function RoomInfoScreen() {
             ? "general"
             : "individual",
         joinApprovalRequired: Boolean(data.join_approval_required),
+        showHistoryToNewMembers: data.show_history_to_new_members !== false,
         adminsOnlyMessaging: Boolean(data.admins_only_messaging),
         allowLinks: data.allow_links !== false,
         allowVoiceCalls: data.allow_voice_calls !== false,
@@ -585,6 +587,21 @@ export default function RoomInfoScreen() {
     });
   }, [roomId]);
 
+  const shareRoom = useCallback(() => {
+    if (!room) return;
+    const payload = {
+      id: room.id,
+      name: room.name,
+      description: room.description || "",
+      imageUrl: room.imageUrl,
+      people: room.participants,
+    };
+    router.push({
+      pathname: "/(app)/(tabs)/messages",
+      params: { shareRoom: encodeURIComponent(JSON.stringify(payload)) },
+    } as any);
+  }, [room]);
+
   const joinRoom = useCallback(async () => {
     if (!roomId || !currentUserId || saving) return;
     setSaving(true);
@@ -608,6 +625,32 @@ export default function RoomInfoScreen() {
             ? { ...current, participants: current.participants + 1 }
             : current,
         );
+        // Room join activity is visible to existing members only. Room Chat
+        // filters the joining sender's own system row from their timeline.
+        try {
+          const { error: joinNoticeError } = await (supabase as any)
+            .from("room_messages")
+            .insert({
+              room_id: roomId,
+              sender_id: currentUserId,
+              message_type: "text",
+              message_body: "",
+              attachment_metadata: { systemEvent: "member_joined" },
+              is_anonymous: false,
+              view_once: false,
+            });
+          if (joinNoticeError) {
+            console.warn(
+              "[1Go Room Info] Could not publish room join notice:",
+              joinNoticeError.message || joinNoticeError,
+            );
+          }
+        } catch (joinNoticeError: any) {
+          console.warn(
+            "[1Go Room Info] Room join notice failed:",
+            joinNoticeError?.message || joinNoticeError,
+          );
+        }
         Alert.alert("Joined room", `You joined ${room?.name ?? "the room"}.`);
       }
     } catch (error) {
@@ -650,6 +693,15 @@ export default function RoomInfoScreen() {
         },
       );
       if (error) throw error;
+
+      const { error: historySettingError } = await (supabase as any)
+        .from("rooms")
+        .update({
+          show_history_to_new_members: room.showHistoryToNewMembers,
+        })
+        .eq("id", roomId);
+      if (historySettingError) throw historySettingError;
+
       setSettingsDirty(false);
       await loadRoomInfo();
       Alert.alert(
@@ -1028,6 +1080,66 @@ export default function RoomInfoScreen() {
             </View>
           </View>
 
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Share ${room.name}`}
+            onPress={shareRoom}
+            style={({ pressed }) => ({
+              marginTop: 12,
+              minHeight: 62,
+              borderRadius: 15,
+              paddingHorizontal: 14,
+              paddingVertical: 11,
+              flexDirection: "row",
+              alignItems: "center",
+              backgroundColor: pressed ? colors.primary + "14" : colors.surface,
+              borderWidth: 1,
+              borderColor: colors.divider,
+            })}
+          >
+            <View
+              style={{
+                width: 38,
+                height: 38,
+                borderRadius: 12,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: colors.primary + "18",
+              }}
+            >
+              <Ionicons
+                name="share-social-outline"
+                size={19}
+                color={colors.primary}
+              />
+            </View>
+            <View style={{ flex: 1, marginLeft: 11 }}>
+              <Text
+                style={{
+                  color: colors.textPrimary,
+                  fontSize: 13.5,
+                  fontWeight: "700",
+                }}
+              >
+                Share room
+              </Text>
+              <Text
+                style={{
+                  color: colors.textSecondary,
+                  fontSize: 11.5,
+                  marginTop: 2,
+                }}
+              >
+                Send this room to a chat or another room
+              </Text>
+            </View>
+            <Ionicons
+              name="chevron-forward"
+              size={18}
+              color={colors.textSecondary}
+            />
+          </Pressable>
+
           <View
             style={[
               styles.infoCard,
@@ -1113,6 +1225,25 @@ export default function RoomInfoScreen() {
                   setRoom((current) =>
                     current
                       ? { ...current, joinApprovalRequired: value }
+                      : current,
+                  );
+                  setSettingsDirty(true);
+                }}
+              />
+              <RoomSettingRow
+                colors={colors}
+                title="Show message history to new members"
+                description={
+                  room.showHistoryToNewMembers
+                    ? "People who join can read messages sent before they joined."
+                    : "People who join can only see messages sent from the time they join."
+                }
+                value={room.showHistoryToNewMembers}
+                disabled={settingsSaving}
+                onValueChange={(value) => {
+                  setRoom((current) =>
+                    current
+                      ? { ...current, showHistoryToNewMembers: value }
                       : current,
                   );
                   setSettingsDirty(true);

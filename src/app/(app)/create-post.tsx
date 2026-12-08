@@ -7,10 +7,11 @@ import {
   useAudioPlayerStatus,
   useAudioRecorder,
 } from "expo-audio";
-import { File } from "expo-file-system";
+import { File, Paths } from "expo-file-system";
 import * as ImageManipulator from "expo-image-manipulator";
 import * as ImagePicker from "expo-image-picker";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { VideoView, useVideoPlayer } from "expo-video";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -22,8 +23,10 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
+  ToastAndroid,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -32,6 +35,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useAppTheme } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
 const STORAGE_BUCKET = "profile-media";
+const ROOM_BUCKET = "room-media";
 const MAX_FILE_SIZE = 25 * 1024 * 1024;
 
 /**
@@ -101,6 +105,32 @@ type MediaDraft = {
   mediaType: "image" | "video" | "audio";
   name: string;
   durationMs?: number | null;
+  storagePath?: string | null;
+  postMediaId?: string | null;
+};
+
+type OriginalPostPreview = {
+  id: string;
+  authorUserId: string | null;
+  authorOrganizationId: string | null;
+  authorName: string;
+  authorUsername: string | null;
+  authorAvatarUrl: string | null;
+  postedAt: string | null;
+  text: string;
+  taggedPeople: Array<{
+    userId: string;
+    displayName: string;
+    username: string | null;
+  }>;
+  roomName: string | null;
+  topicName: string | null;
+  media: Array<{
+    id: string;
+    uri: string;
+    mediaType: MediaDraft["mediaType"];
+    durationMs?: number | null;
+  }>;
 };
 
 type ProfileSuggestion = {
@@ -108,12 +138,20 @@ type ProfileSuggestion = {
   display_name: string | null;
   username: string | null;
   profile_photo_url: string | null;
+  relationship_group?: "following" | "follower";
 };
 
 type Option = {
   id: string;
   label: string;
+  imageUrl?: string | null;
 };
+
+function normalizeUsername(value: string | null | undefined): string {
+  return String(value ?? "")
+    .trim()
+    .replace(/^@+/, "");
+}
 
 function labelFromRecord(record: Record<string, unknown>, fallback: string) {
   const candidates = [
@@ -150,6 +188,23 @@ function extensionForMime(mimeType: string, fallback: string) {
   return fallback;
 }
 
+function normalizePostMediaPath(value: string): string {
+  const publicMarker = `/storage/v1/object/public/${STORAGE_BUCKET}/`;
+  const signedMarker = `/storage/v1/object/sign/${STORAGE_BUCKET}/`;
+  const authenticatedMarker = `/storage/v1/object/authenticated/${STORAGE_BUCKET}/`;
+  if (value.includes(publicMarker))
+    return decodeURIComponent(value.split(publicMarker)[1] || "");
+  if (value.includes(signedMarker))
+    return decodeURIComponent(
+      value.split(signedMarker)[1]?.split("?")[0] || "",
+    );
+  if (value.includes(authenticatedMarker))
+    return decodeURIComponent(
+      value.split(authenticatedMarker)[1]?.split("?")[0] || "",
+    );
+  return value.replace(/^\/+/, "");
+}
+
 const MAX_HASHTAGS = 10;
 
 function normalizeHashtagInput(value: string): string[] {
@@ -169,14 +224,17 @@ function normalizeHashtagInput(value: string): string[] {
   return tags;
 }
 
-function appendHashtagsToText(text: string, hashtagInput: string): string {
+function appendHashtagsToText(
+  text: string,
+  selectedHashtags: string[],
+): string {
   const baseText = text.trim();
   const existing = new Set(
     Array.from(baseText.matchAll(/(?:^|\s)#([A-Za-z0-9_]{1,50})/g), (match) =>
       match[1].toLowerCase(),
     ),
   );
-  const additionalTags = normalizeHashtagInput(hashtagInput).filter(
+  const additionalTags = selectedHashtags.filter(
     (tag) => !existing.has(tag.toLowerCase()),
   );
   const hashtagLine = additionalTags.map((tag) => `#${tag}`).join(" ");
@@ -198,6 +256,86 @@ function getAudioMimeType(uri: string): string {
   if (cleanUri.endsWith(".ogg")) return "audio/ogg";
   if (cleanUri.endsWith(".aac")) return "audio/aac";
   return "audio/mp4";
+}
+
+function getRoomImageValue(
+  record: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!record) return null;
+  const candidates = [
+    "image_url",
+    "room_image_url",
+    "thumbnail_url",
+    "photo_url",
+    "cover_image_url",
+  ];
+  for (const key of candidates) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function roomStoragePathFromValue(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  const markers = [
+    `/storage/v1/object/public/${ROOM_BUCKET}/`,
+    `/storage/v1/object/sign/${ROOM_BUCKET}/`,
+    `/storage/v1/object/authenticated/${ROOM_BUCKET}/`,
+  ];
+  for (const marker of markers) {
+    const markerIndex = trimmed.indexOf(marker);
+    if (markerIndex >= 0) {
+      const rawPath = trimmed.slice(markerIndex + marker.length).split("?")[0];
+      try {
+        return decodeURIComponent(rawPath).replace(/^\/+/, "") || null;
+      } catch {
+        return rawPath.replace(/^\/+/, "") || null;
+      }
+    }
+  }
+
+  // A normal external URL is already displayable; do not treat it as a
+  // Storage object key. Relative values are room-media object paths.
+  if (/^https?:\/\//i.test(trimmed)) return null;
+
+  let path = trimmed.replace(/^\/+/, "");
+  if (path.startsWith(`${ROOM_BUCKET}/`)) {
+    path = path.slice(ROOM_BUCKET.length + 1);
+  }
+  return path || null;
+}
+
+async function resolveRoomImageUrl(
+  value: string | null,
+): Promise<string | null> {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  const storagePath = roomStoragePathFromValue(trimmed);
+  if (!storagePath) {
+    return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+  }
+
+  try {
+    const { data, error } = await supabase.storage
+      .from(ROOM_BUCKET)
+      .createSignedUrl(storagePath, 60 * 60);
+    if (error || !data?.signedUrl) {
+      console.warn(
+        "[1Go Create Post] Room image could not be resolved:",
+        error?.message,
+      );
+      return null;
+    }
+    return data.signedUrl;
+  } catch (error) {
+    console.warn("[1Go Create Post] Room image could not be resolved:", error);
+    return null;
+  }
 }
 
 function hasMentionToken(text: string, username: string): boolean {
@@ -268,6 +406,74 @@ function SuggestionAvatar({
       ]}
     >
       <Ionicons name="person-outline" size={17} color={colors.textSecondary} />
+    </View>
+  );
+}
+
+function RoomOptionThumbnail({
+  uri,
+  selected,
+  colors,
+}: {
+  uri: string | null;
+  selected: boolean;
+  colors: ReturnType<typeof useAppTheme>["colors"];
+}) {
+  const [imageFailed, setImageFailed] = useState(false);
+  useEffect(() => setImageFailed(false), [uri]);
+
+  if (uri && !imageFailed) {
+    return (
+      <Image
+        source={{ uri }}
+        style={styles.roomChipAvatar}
+        resizeMode="cover"
+        fadeDuration={0}
+        onError={() => setImageFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <View
+      style={[
+        styles.roomChipAvatar,
+        styles.roomChipAvatarFallback,
+        {
+          backgroundColor: selected
+            ? "rgba(255,255,255,0.16)"
+            : colors.disabledBackground,
+        },
+      ]}
+    >
+      <Ionicons
+        name="people-outline"
+        size={17}
+        color={selected ? "#FFFFFF" : colors.textSecondary}
+      />
+    </View>
+  );
+}
+
+function OriginalVideoAttachment({ uri }: { uri: string }) {
+  const player = useVideoPlayer(uri);
+  return (
+    <View
+      style={{
+        width: "100%",
+        aspectRatio: 16 / 9,
+        maxHeight: 320,
+        overflow: "hidden",
+        backgroundColor: "#111827",
+        borderRadius: 10,
+      }}
+    >
+      <VideoView
+        player={player}
+        style={{ width: "100%", height: "100%" }}
+        contentFit="contain"
+        nativeControls
+      />
     </View>
   );
 }
@@ -397,24 +603,63 @@ export default function CreatePostScreen() {
   const returnToParam = Array.isArray(routeParams.returnTo)
     ? routeParams.returnTo[0]
     : routeParams.returnTo;
+  const resharePostId = Array.isArray(routeParams.resharePostId)
+    ? routeParams.resharePostId[0]
+    : routeParams.resharePostId;
+  const editPostId = Array.isArray(routeParams.editPostId)
+    ? routeParams.editPostId[0]
+    : routeParams.editPostId;
+  const isEditingPost = Boolean(editPostId);
+  const reshareMode = Array.isArray(routeParams.reshareMode)
+    ? routeParams.reshareMode[0]
+    : routeParams.reshareMode;
+  const isOriginalReshare = reshareMode === "original";
+  const reshareTaggedPeople = Array.isArray(routeParams.reshareTaggedPeople)
+    ? routeParams.reshareTaggedPeople[0]
+    : routeParams.reshareTaggedPeople;
+  const lastBackPressAtRef = useRef(0);
 
   const handleBack = useCallback(() => {
-    // Keep the original navigator entry whenever it exists. React Navigation
-    // retains the previous screen instance, including its exact scroll offset.
-    if (router.canGoBack()) {
-      router.back();
+    const leaveCreatePost = () => {
+      // Keep the original navigator entry whenever it exists. React Navigation
+      // retains the previous screen instance, including its exact scroll offset.
+      if (router.canGoBack()) {
+        router.back();
+        return;
+      }
+
+      // A caller may provide an explicit in-app return route when opening this
+      // screen from a flow that does not push onto the navigation stack.
+      const safeReturnTo =
+        typeof returnToParam === "string" &&
+        returnToParam.startsWith("/(app)/") &&
+        !returnToParam.includes("..")
+          ? returnToParam
+          : "/(app)/(tabs)";
+      router.replace(safeReturnTo as never);
+    };
+
+    // Avoid losing a draft when Android Back is pressed accidentally. A second
+    // press within two seconds confirms leaving the Create Post screen.
+    if (Platform.OS === "android") {
+      const now = Date.now();
+      if (now - lastBackPressAtRef.current < 2000) {
+        lastBackPressAtRef.current = 0;
+        leaveCreatePost();
+        return;
+      }
+      lastBackPressAtRef.current = now;
+      ToastAndroid.show(
+        "Press back again to leave Create Post",
+        ToastAndroid.SHORT,
+      );
       return;
     }
 
-    // A caller may provide an explicit in-app return route when opening this
-    // screen from a flow that does not push onto the navigation stack.
-    const safeReturnTo =
-      typeof returnToParam === "string" &&
-      returnToParam.startsWith("/(app)/") &&
-      !returnToParam.includes("..")
-        ? returnToParam
-        : "/(app)/(tabs)";
-    router.replace(safeReturnTo as never);
+    Alert.alert("Leave Create Post?", "Your current changes will be lost.", [
+      { text: "Stay", style: "cancel" },
+      { text: "Leave", style: "destructive", onPress: leaveCreatePost },
+    ]);
   }, [returnToParam]);
 
   useFocusEffect(
@@ -437,6 +682,7 @@ export default function CreatePostScreen() {
   const recorderState = useSafeAudioRecorderState(audioRecorder, 250);
   const mentionRequestId = useRef(0);
   const tagRequestId = useRef(0);
+  const tagFollowRequestId = useRef(0);
 
   const [postText, setPostText] = useState("");
   const [postTextCursor, setPostTextCursor] = useState(0);
@@ -449,10 +695,22 @@ export default function CreatePostScreen() {
   );
   const [tagSearch, setTagSearch] = useState("");
   const [tagSuggestions, setTagSuggestions] = useState<ProfileSuggestion[]>([]);
+  const [tagFollowSuggestions, setTagFollowSuggestions] = useState<
+    ProfileSuggestion[]
+  >([]);
+  const [tagFollowLoadingMore, setTagFollowLoadingMore] = useState(false);
+  const [tagFollowHasMore, setTagFollowHasMore] = useState(false);
+  const [tagFollowOffset, setTagFollowOffset] = useState(0);
   const [tagLoading, setTagLoading] = useState(false);
+  const [tagSearchError, setTagSearchError] = useState(false);
   const [selectedTags, setSelectedTags] = useState<ProfileSuggestion[]>([]);
   const [recordingBusy, setRecordingBusy] = useState(false);
-  const [hashtagInput, setHashtagInput] = useState("");
+  const hashtagRequestId = useRef(0);
+  const [hashtagSearch, setHashtagSearch] = useState("");
+  const [hashtagInputValue, setHashtagInputValue] = useState("");
+  const [selectedHashtags, setSelectedHashtags] = useState<string[]>([]);
+  const [hashtagSuggestions, setHashtagSuggestions] = useState<string[]>([]);
+  const [hashtagLoading, setHashtagLoading] = useState(false);
   const [audience, setAudience] = useState<"public" | "private">("public");
   const [showAudienceMenu, setShowAudienceMenu] = useState(false);
   const [selectedTopic, setSelectedTopic] = useState<Option | null>(null);
@@ -461,19 +719,40 @@ export default function CreatePostScreen() {
   const [rooms, setRooms] = useState<Option[]>([]);
   const [media, setMedia] = useState<MediaDraft[]>([]);
   const [loadingOptions, setLoadingOptions] = useState(true);
+  const [reshareLoading, setReshareLoading] = useState(
+    Boolean(resharePostId || editPostId),
+  );
+  const [originalPostPreview, setOriginalPostPreview] =
+    useState<OriginalPostPreview | null>(null);
+  const [markAsReshared, setMarkAsReshared] = useState(true);
   const [posting, setPosting] = useState(false);
 
   const canPost =
-    (postText.trim().length > 0 || media.length > 0) &&
+    (isOriginalReshare
+      ? Boolean(resharePostId && originalPostPreview)
+      : postText.trim().length > 0 || media.length > 0) &&
     !recorderState.isRecording &&
     !audioRecorder.isRecording &&
-    !recordingBusy;
+    !recordingBusy &&
+    !reshareLoading;
 
   const activeMention = useMemo(() => {
     const cursor = Math.min(Math.max(postTextCursor, 0), postText.length);
     const beforeCursor = postText.slice(0, cursor);
     const match = beforeCursor.match(
       /(?:^|[\s(\[{,;.!?:)])@([A-Za-z0-9_.]{0,30})$/,
+    );
+    if (!match) return null;
+    const query = match[1] || "";
+    const start = cursor - query.length - 1;
+    return { query, start, end: cursor };
+  }, [postText, postTextCursor]);
+
+  const activeHashtag = useMemo(() => {
+    const cursor = Math.min(Math.max(postTextCursor, 0), postText.length);
+    const beforeCursor = postText.slice(0, cursor);
+    const match = beforeCursor.match(
+      /(?:^|[\s(\[{,;.!?:)])#([A-Za-z0-9_]{0,50})$/,
     );
     if (!match) return null;
     const query = match[1] || "";
@@ -526,19 +805,123 @@ export default function CreatePostScreen() {
   }, [activeMention]);
 
   useEffect(() => {
-    const query = tagSearch.trim();
-    if (!query) {
+    const rawQuery = tagSearch.trim();
+    const query = rawQuery.replace(/^@+/, "").trim();
+    const showRelationshipSuggestions = /^@+$/.test(rawQuery);
+
+    if (!query && !showRelationshipSuggestions) {
       tagRequestId.current += 1;
+      tagFollowRequestId.current += 1;
       setTagSuggestions([]);
+      setTagFollowSuggestions([]);
+      setTagFollowLoadingMore(false);
+      setTagFollowHasMore(false);
+      setTagFollowOffset(0);
       setTagLoading(false);
+      setTagSearchError(false);
       return;
     }
 
-    const requestId = ++tagRequestId.current;
-    const timeout = setTimeout(async () => {
+    if (showRelationshipSuggestions) {
+      tagRequestId.current += 1;
+      const requestId = ++tagFollowRequestId.current;
+      setTagSuggestions([]);
+      setTagFollowSuggestions([]);
+      setTagFollowLoadingMore(false);
+      setTagFollowHasMore(false);
+      setTagFollowOffset(0);
       setTagLoading(true);
+      setTagSearchError(false);
+
+      const timeout = setTimeout(async () => {
+        try {
+          const { data, error } = await (supabase as any).rpc(
+            "get_taggable_follow_suggestions",
+            { p_limit: 50, p_offset: 0 },
+          );
+          if (error) throw error;
+
+          const rows: Record<string, any>[] = Array.isArray(data) ? data : [];
+          const selectedIds = new Set(
+            selectedTags.map((person) => String(person.user_id)),
+          );
+          const normalized = rows
+            .map((row): ProfileSuggestion | null => {
+              const userId = String(
+                row.user_id ?? row.profile_id ?? row.id ?? "",
+              ).trim();
+              if (!userId) return null;
+              return {
+                user_id: userId,
+                display_name:
+                  String(
+                    row.display_name ?? row.name ?? row.username ?? "1Go User",
+                  ).trim() || "1Go User",
+                username: normalizeUsername(String(row.username ?? "")) || null,
+                profile_photo_url:
+                  row.profile_photo_url ??
+                  row.avatar_url ??
+                  row.photo_url ??
+                  null,
+                relationship_group:
+                  row.relationship_group === "follower"
+                    ? "follower"
+                    : "following",
+              };
+            })
+            .filter(
+              (person): person is ProfileSuggestion =>
+                person !== null && !selectedIds.has(person.user_id),
+            );
+          const unique = [
+            ...new Map(
+              normalized.map((person) => [person.user_id, person]),
+            ).values(),
+          ];
+
+          if (requestId === tagFollowRequestId.current) {
+            setTagFollowSuggestions(unique);
+            setTagFollowOffset(rows.length);
+            setTagFollowHasMore(rows.length === 50);
+          }
+        } catch (error) {
+          console.warn(
+            "[1Go Create Post] Follow-based tag suggestions unavailable:",
+            error,
+          );
+          if (requestId === tagFollowRequestId.current) {
+            setTagFollowSuggestions([]);
+            setTagSearchError(true);
+          }
+        } finally {
+          if (requestId === tagFollowRequestId.current) setTagLoading(false);
+        }
+      }, 120);
+
+      return () => {
+        clearTimeout(timeout);
+        if (requestId === tagFollowRequestId.current) {
+          tagFollowRequestId.current += 1;
+        }
+      };
+    }
+
+    // Once the user types after @ (or types a name directly), search all
+    // eligible profiles across 1Go rather than limiting results to relationships.
+    tagFollowRequestId.current += 1;
+    setTagFollowSuggestions([]);
+    setTagFollowHasMore(false);
+    setTagFollowOffset(0);
+
+    const requestId = ++tagRequestId.current;
+    setTagLoading(true);
+    setTagSearchError(false);
+    setTagSuggestions([]);
+
+    const timeout = setTimeout(async () => {
       try {
-        // The tag RPC enforces allow_tags_from and block rules before returning.
+        // The RPC is the eligibility gate. It applies the recipient's tag
+        // preferences and both-direction block rules before returning anyone.
         const { data, error } = await (supabase as any).rpc(
           "search_taggable_profiles",
           {
@@ -547,17 +930,191 @@ export default function CreatePostScreen() {
           },
         );
         if (error) throw error;
-        if (requestId === tagRequestId.current) {
-          const selectedIds = new Set(selectedTags.map((item) => item.user_id));
-          setTagSuggestions(
-            ((data ?? []) as ProfileSuggestion[]).filter(
-              (item) => !selectedIds.has(item.user_id),
+
+        const rpcRows: Record<string, any>[] = Array.isArray(data)
+          ? data
+          : data &&
+              typeof data === "object" &&
+              Array.isArray((data as any).data)
+            ? (data as any).data
+            : data &&
+                typeof data === "object" &&
+                Array.isArray((data as any).results)
+              ? (data as any).results
+              : data && typeof data === "object"
+                ? [data as Record<string, any>]
+                : [];
+
+        const rowIds = rpcRows
+          .map((row) =>
+            String(
+              row.user_id ??
+                row.profile_id ??
+                row.profileId ??
+                row.userId ??
+                row.tagged_user_id ??
+                row.taggedUserId ??
+                row.target_user_id ??
+                row.targetUserId ??
+                row.id ??
+                "",
+            ).trim(),
+          )
+          .filter(Boolean);
+        const handles = rpcRows
+          .map((row) =>
+            String(
+              row.username ??
+                row.user_name ??
+                row.handle ??
+                row.userName ??
+                row.tagged_username ??
+                "",
+            )
+              .trim()
+              .replace(/^@+/, ""),
+          )
+          .filter(Boolean);
+
+        const profileRows: any[] = [];
+        const uniqueIds = [...new Set(rowIds)];
+        for (let start = 0; start < uniqueIds.length; start += 300) {
+          const batch = uniqueIds.slice(start, start + 300);
+          const profileResult = await supabase
+            .from("profiles")
+            .select("id,display_name,username,profile_photo_url")
+            .in("id", batch);
+          if (profileResult.error) {
+            console.warn(
+              "[1Go Create Post] Profile names could not be hydrated by ID:",
+              profileResult.error.message,
+            );
+            break;
+          }
+          profileRows.push(...(profileResult.data ?? []));
+        }
+
+        const hydratedHandles = new Set(
+          profileRows.map((profile: any) =>
+            String(profile.username || "")
+              .trim()
+              .toLowerCase(),
+          ),
+        );
+        const missingHandles = [
+          ...new Set(
+            handles.filter(
+              (handle) => !hydratedHandles.has(handle.toLowerCase()),
             ),
+          ),
+        ];
+        for (let start = 0; start < missingHandles.length; start += 300) {
+          const batch = missingHandles.slice(start, start + 300);
+          const profileResult = await supabase
+            .from("profiles")
+            .select("id,display_name,username,profile_photo_url")
+            .in("username", batch);
+          if (profileResult.error) {
+            console.warn(
+              "[1Go Create Post] Profile names could not be hydrated by username:",
+              profileResult.error.message,
+            );
+            break;
+          }
+          profileRows.push(...(profileResult.data ?? []));
+        }
+
+        const profileMap = new Map<string, any>(
+          profileRows.map((profile: any) => [String(profile.id), profile]),
+        );
+        const profileByHandle = new Map<string, any>(
+          profileRows.map((profile: any) => [
+            String(profile.username || "")
+              .trim()
+              .toLowerCase(),
+            profile,
+          ]),
+        );
+        const selectedIds = new Set(
+          selectedTags.map((item) => String(item.user_id)),
+        );
+
+        const normalized: ProfileSuggestion[] = rpcRows
+          .map((row): ProfileSuggestion | null => {
+            const rowId = String(
+              row.user_id ??
+                row.profile_id ??
+                row.profileId ??
+                row.userId ??
+                row.tagged_user_id ??
+                row.taggedUserId ??
+                row.target_user_id ??
+                row.targetUserId ??
+                row.id ??
+                "",
+            ).trim();
+            const rowHandle = String(
+              row.username ??
+                row.user_name ??
+                row.handle ??
+                row.userName ??
+                row.tagged_username ??
+                "",
+            )
+              .trim()
+              .replace(/^@+/, "");
+
+            const profile =
+              (rowId ? profileMap.get(rowId) : undefined) ??
+              (rowHandle
+                ? profileByHandle.get(rowHandle.toLowerCase())
+                : undefined);
+            const userId = String(profile?.id ?? rowId).trim();
+            if (!userId) return null;
+
+            const username = String(profile?.username ?? rowHandle ?? "")
+              .trim()
+              .replace(/^@+/, "");
+            const displayName = String(
+              profile?.display_name ??
+                row.display_name ??
+                row.full_name ??
+                row.name ??
+                username ??
+                "",
+            ).trim();
+
+            return {
+              user_id: userId,
+              display_name: displayName || username || "1Go User",
+              username: username || null,
+              profile_photo_url:
+                profile?.profile_photo_url ??
+                row.profile_photo_url ??
+                row.avatar_url ??
+                row.photo_url ??
+                null,
+            };
+          })
+          .filter(
+            (person): person is ProfileSuggestion =>
+              person !== null && !selectedIds.has(person.user_id),
           );
+
+        const uniqueSuggestions = [
+          ...new Map(
+            normalized.map((person) => [person.user_id, person]),
+          ).values(),
+        ];
+        if (requestId === tagRequestId.current) {
+          setTagSuggestions(uniqueSuggestions);
         }
       } catch (error) {
         console.warn("[1Go Create Post] Tag suggestions unavailable:", error);
-        if (requestId === tagRequestId.current) setTagSuggestions([]);
+        if (requestId === tagRequestId.current) {
+          setTagSuggestions([]);
+          setTagSearchError(true);
+        }
       } finally {
         if (requestId === tagRequestId.current) setTagLoading(false);
       }
@@ -566,14 +1123,120 @@ export default function CreatePostScreen() {
     return () => clearTimeout(timeout);
   }, [tagSearch, selectedTags]);
 
+  useEffect(() => {
+    const query = hashtagSearch
+      .trim()
+      .replace(/^#+/, "")
+      .replace(/[^A-Za-z0-9_]/g, "")
+      .toLowerCase();
+    if (!query) {
+      hashtagRequestId.current += 1;
+      setHashtagSuggestions([]);
+      setHashtagLoading(false);
+      return;
+    }
+
+    const requestId = ++hashtagRequestId.current;
+    const timeout = setTimeout(async () => {
+      setHashtagLoading(true);
+      try {
+        // Suggestions are optional. Any syntactically valid hashtag can still
+        // be published without selecting a result from this list.
+        const { data, error } = await (supabase as any).rpc("search_hashtags", {
+          p_query: query,
+          p_limit: 10,
+        });
+        if (error) throw error;
+        const suggestions = (Array.isArray(data) ? data : [])
+          .map((row: any) =>
+            String(row?.tag ?? row?.hashtag ?? "")
+              .replace(/^#+/, "")
+              .trim(),
+          )
+          .filter((tag: string) => /^[A-Za-z0-9_]{1,50}$/.test(tag));
+        const selected = new Set(
+          selectedHashtags.map((tag) => tag.toLowerCase()),
+        );
+        const unique = [
+          ...new Map(
+            suggestions.map((tag: string) => [tag.toLowerCase(), tag]),
+          ).values(),
+        ].filter((tag) => !selected.has(tag.toLowerCase()));
+        if (requestId === hashtagRequestId.current)
+          setHashtagSuggestions(unique);
+      } catch (error) {
+        console.warn(
+          "[1Go Create Post] Hashtag suggestions unavailable:",
+          error,
+        );
+        if (requestId === hashtagRequestId.current) setHashtagSuggestions([]);
+      } finally {
+        if (requestId === hashtagRequestId.current) setHashtagLoading(false);
+      }
+    }, 180);
+
+    return () => clearTimeout(timeout);
+  }, [hashtagSearch, selectedHashtags]);
+
+  useEffect(() => {
+    // Keep suggestions synchronized with the hashtag token at the current
+    // cursor, not only the end of the text. This also works when editing an
+    // existing hashtag in the middle of the post body.
+    const nextQuery = activeHashtag?.query ?? "";
+    setHashtagSearch((current) =>
+      current === nextQuery ? current : nextQuery,
+    );
+  }, [activeHashtag?.query, activeHashtag?.start, activeHashtag?.end]);
+
+  const commitHashtagInput = () => {
+    const tag = hashtagInputValue
+      .trim()
+      .replace(/^#+/, "")
+      .replace(/[^A-Za-z0-9_]/g, "")
+      .slice(0, 50);
+    if (!tag) return;
+    setSelectedHashtags((current) =>
+      current.length >= MAX_HASHTAGS ||
+      current.some((item) => item.toLowerCase() === tag.toLowerCase())
+        ? current
+        : [...current, tag],
+    );
+    setHashtagInputValue("");
+    setHashtagSearch("");
+    setHashtagSuggestions([]);
+  };
+
   const handlePostTextChange = (value: string) => {
     setPostText(value);
     setPostTextCursor(value.length);
+    const hashtagMatch = value.match(
+      /(?:^|[\s(\[{,;.!?:)])#([A-Za-z0-9_]{0,50})$/,
+    );
+    setHashtagSearch(hashtagMatch ? hashtagMatch[1] : "");
     setSelectedMentions((current) =>
       current.filter((mention) =>
         hasMentionToken(value, String(mention.username || "")),
       ),
     );
+  };
+
+  const selectHashtag = (tag: string) => {
+    if (!activeHashtag) return;
+    const token = `#${tag} `;
+    const nextText =
+      postText.slice(0, activeHashtag.start) +
+      token +
+      postText.slice(activeHashtag.end);
+    const nextCursor = activeHashtag.start + token.length;
+    setPostText(nextText);
+    setPostTextCursor(nextCursor);
+    setSelectedHashtags((current) =>
+      current.some((item) => item.toLowerCase() === tag.toLowerCase())
+        ? current
+        : [...current, tag],
+    );
+    setHashtagSearch("");
+    setHashtagSuggestions([]);
   };
 
   const selectMention = (suggestion: ProfileSuggestion) => {
@@ -592,6 +1255,72 @@ export default function CreatePostScreen() {
         : [...current, suggestion],
     );
     setMentionSuggestions([]);
+  };
+
+  const loadMoreTagFollowSuggestions = async () => {
+    if (
+      !/^@+$/.test(tagSearch.trim()) ||
+      tagFollowLoadingMore ||
+      !tagFollowHasMore
+    )
+      return;
+
+    setTagFollowLoadingMore(true);
+    try {
+      const { data, error } = await (supabase as any).rpc(
+        "get_taggable_follow_suggestions",
+        { p_limit: 50, p_offset: tagFollowOffset },
+      );
+      if (error) throw error;
+
+      const rows: Record<string, any>[] = Array.isArray(data) ? data : [];
+      const selectedIds = new Set(
+        selectedTags.map((person) => String(person.user_id)),
+      );
+      const existingIds = new Set(
+        tagFollowSuggestions.map((person) => person.user_id),
+      );
+      const next = rows
+        .map((row): ProfileSuggestion | null => {
+          const userId = String(
+            row.user_id ?? row.profile_id ?? row.id ?? "",
+          ).trim();
+          if (!userId) return null;
+          return {
+            user_id: userId,
+            display_name:
+              String(
+                row.display_name ?? row.name ?? row.username ?? "1Go User",
+              ).trim() || "1Go User",
+            username: normalizeUsername(String(row.username ?? "")) || null,
+            profile_photo_url:
+              row.profile_photo_url ?? row.avatar_url ?? row.photo_url ?? null,
+            relationship_group:
+              row.relationship_group === "follower" ? "follower" : "following",
+          };
+        })
+        .filter(
+          (person): person is ProfileSuggestion =>
+            person !== null &&
+            !selectedIds.has(person.user_id) &&
+            !existingIds.has(person.user_id),
+        );
+
+      setTagFollowSuggestions((current) => [...current, ...next]);
+      setTagFollowOffset((current) => current + rows.length);
+      setTagFollowHasMore(rows.length === 50);
+    } catch (error) {
+      console.warn(
+        "[1Go Create Post] More follow-based tag suggestions unavailable:",
+        error,
+      );
+      Alert.alert(
+        "Unable to load more people",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    } finally {
+      setTagFollowLoadingMore(false);
+    }
   };
 
   const addTag = (suggestion: ProfileSuggestion) => {
@@ -705,17 +1434,11 @@ export default function CreatePostScreen() {
       if (userError) throw userError;
       if (!user) throw new Error("You must be signed in to create a post.");
 
-      const [interestResult, membershipResult] = await Promise.all([
-        supabase.from("interests").select("*").limit(100),
-        supabase
-          .from("room_members")
-          .select("room_id")
-          .eq("user_id", user.id)
-          .eq("status", "active"),
-      ]);
-
+      const interestResult = await supabase
+        .from("interests")
+        .select("*")
+        .limit(100);
       if (interestResult.error) throw interestResult.error;
-      if (membershipResult.error) throw membershipResult.error;
 
       const interestOptions: Option[] = (interestResult.data ?? [])
         .map((row: Record<string, unknown>) => {
@@ -726,11 +1449,21 @@ export default function CreatePostScreen() {
         })
         .filter(Boolean) as Option[];
 
+      // Only show rooms the current user belongs to. During a reshare, the
+      // original post's room is added separately from the selected source post
+      // so it remains available even when the user is not a member of it.
+      let roomOptions: Option[] = [];
+      const membershipResult = await supabase
+        .from("room_members")
+        .select("room_id")
+        .eq("user_id", user.id)
+        .eq("status", "active");
+      if (membershipResult.error) throw membershipResult.error;
+
       const roomIds = (membershipResult.data ?? [])
         .map((row: { room_id: string | null }) => row.room_id)
         .filter(Boolean) as string[];
 
-      let roomOptions: Option[] = [];
       if (roomIds.length) {
         const roomsResult = await supabase
           .from("rooms")
@@ -741,11 +1474,14 @@ export default function CreatePostScreen() {
 
         if (roomsResult.error) throw roomsResult.error;
 
-        roomOptions = (roomsResult.data ?? []).map(
-          (row: Record<string, unknown>) => ({
-            id: String(row.id),
-            label: typeof row.name === "string" ? row.name : String(row.id),
-          }),
+        roomOptions = await Promise.all(
+          (roomsResult.data ?? []).map(
+            async (row: Record<string, unknown>) => ({
+              id: String(row.id),
+              label: typeof row.name === "string" ? row.name : String(row.id),
+              imageUrl: await resolveRoomImageUrl(getRoomImageValue(row)),
+            }),
+          ),
         );
       }
 
@@ -759,11 +1495,434 @@ export default function CreatePostScreen() {
     } finally {
       setLoadingOptions(false);
     }
-  }, []);
+  }, [resharePostId]);
 
   useEffect(() => {
+    if (isOriginalReshare) {
+      setLoadingOptions(false);
+      return;
+    }
     void loadOptions();
-  }, [loadOptions]);
+  }, [isOriginalReshare, loadOptions]);
+
+  useEffect(() => {
+    const sourcePostId = editPostId || resharePostId;
+    if (!sourcePostId) {
+      setReshareLoading(false);
+      return;
+    }
+
+    let active = true;
+    const loadReshareDraft = async () => {
+      setReshareLoading(true);
+      try {
+        const { data: sourcePost, error: sourcePostError } = await supabase
+          .from("posts")
+          .select(
+            "id,author_user_id,author_organization_id,room_id,topic_id,body,visibility,created_at,updated_at",
+          )
+          .eq("id", String(sourcePostId))
+          .maybeSingle();
+        if (sourcePostError) throw sourcePostError;
+        if (!sourcePost) throw new Error("This post is no longer available.");
+        if (isEditingPost) {
+          const { data: authData, error: authError } =
+            await supabase.auth.getUser();
+          if (authError) throw authError;
+          if (
+            !authData.user ||
+            sourcePost.author_user_id !== authData.user.id
+          ) {
+            throw new Error("You can only edit posts that you created.");
+          }
+        }
+        if (isOriginalReshare && sourcePost.visibility !== "public") {
+          throw new Error(
+            "Only public posts can be reshared as an original post.",
+          );
+        }
+
+        const [mediaResult, tagResult, mentionResult] = await Promise.all([
+          supabase
+            .from("post_media")
+            .select("id,media_url,media_type,sort_order,duration_ms")
+            .eq("post_id", String(sourcePostId))
+            .order("sort_order", { ascending: true }),
+          supabase
+            .from("post_tags")
+            .select("tagged_user_id")
+            .eq("post_id", String(sourcePostId)),
+          supabase
+            .from("post_mentions")
+            .select("mentioned_user_id,username_at_mention")
+            .eq("post_id", String(sourcePostId)),
+        ]);
+        if (mediaResult.error) throw mediaResult.error;
+
+        const mediaRows = mediaResult.data ?? [];
+        const mediaDrafts: MediaDraft[] = await Promise.all(
+          (mediaRows ?? []).map(async (row: Record<string, unknown>, index) => {
+            const source = String(row.media_url ?? "");
+            if (!source)
+              throw new Error("A media attachment could not be read.");
+
+            const storagePath = /^https?:\/\//i.test(source)
+              ? null
+              : normalizePostMediaPath(source);
+            let uri = source;
+            if (storagePath) {
+              const { data: signedUrl, error: signedUrlError } =
+                await supabase.storage
+                  .from(STORAGE_BUCKET)
+                  .createSignedUrl(storagePath, 60 * 60);
+              if (signedUrlError || !signedUrl?.signedUrl) {
+                throw (
+                  signedUrlError ||
+                  new Error("A media attachment could not be opened.")
+                );
+              }
+              uri = signedUrl.signedUrl;
+            }
+
+            const rawType = String(row.media_type ?? "image").toLowerCase();
+            const mediaType: MediaDraft["mediaType"] = rawType.includes("video")
+              ? "video"
+              : rawType.includes("audio")
+                ? "audio"
+                : "image";
+            const sourceExtension = source
+              .split("?")[0]
+              .split(".")
+              .pop()
+              ?.toLowerCase();
+            const inferredMimeType: Record<string, string> = {
+              png: "image/png",
+              webp: "image/webp",
+              gif: "image/gif",
+              heic: "image/heic",
+              jpg: "image/jpeg",
+              jpeg: "image/jpeg",
+              mov: "video/quicktime",
+              mp4: "video/mp4",
+              webm: "video/webm",
+              m4a: "audio/mp4",
+              mp3: "audio/mpeg",
+              wav: "audio/wav",
+              ogg: "audio/ogg",
+              aac: "audio/aac",
+              "3gp": "audio/3gpp",
+            };
+            const mimeType = rawType.includes("/")
+              ? rawType
+              : inferredMimeType[sourceExtension || ""] ||
+                (mediaType === "video"
+                  ? "video/mp4"
+                  : mediaType === "audio"
+                    ? "audio/mp4"
+                    : "image/jpeg");
+            const extension = extensionForMime(
+              mimeType,
+              mediaType === "video"
+                ? "mp4"
+                : mediaType === "audio"
+                  ? "m4a"
+                  : "jpg",
+            );
+
+            return {
+              uri,
+              storagePath,
+              mimeType,
+              mediaType,
+              name: `reshared-${index + 1}.${extension}`,
+              durationMs:
+                row.duration_ms == null ? null : Number(row.duration_ms),
+              postMediaId: String(row.id || "") || null,
+            };
+          }),
+        );
+
+        const tagRows = tagResult.error ? [] : (tagResult.data ?? []);
+        const mentionRows = mentionResult.error
+          ? []
+          : (mentionResult.data ?? []);
+        let routeTaggedPeople: Array<{
+          userId: string;
+          displayName: string;
+          username: string | null;
+        }> = [];
+        if (typeof reshareTaggedPeople === "string") {
+          try {
+            const parsed = JSON.parse(reshareTaggedPeople);
+            if (Array.isArray(parsed)) {
+              routeTaggedPeople = parsed
+                .map((person: any) => ({
+                  userId: String(person.userId ?? ""),
+                  displayName: String(person.displayName ?? "1Go User"),
+                  username: person.username ? String(person.username) : null,
+                }))
+                .filter((person) => Boolean(person.userId));
+            }
+          } catch {
+            routeTaggedPeople = [];
+          }
+        }
+        const taggedIds = [
+          ...new Set([
+            ...routeTaggedPeople.map((person) => person.userId),
+            ...tagRows
+              .map((row: { tagged_user_id: string }) => row.tagged_user_id)
+              .filter(Boolean),
+          ]),
+        ];
+        const mentionedIds = mentionRows
+          .map((row: { mentioned_user_id: string }) => row.mentioned_user_id)
+          .filter(Boolean);
+        const profileIds = [...new Set([...taggedIds, ...mentionedIds])];
+        let profileMap = new Map<string, ProfileSuggestion>();
+        if (profileIds.length) {
+          const { data: profileRows, error: profileError } = await supabase
+            .from("profiles")
+            .select("id,display_name,username,profile_photo_url")
+            .in("id", profileIds);
+          if (profileError) {
+            console.warn(
+              "[1Go Create Post] Could not restore reshare tags and mentions:",
+              profileError,
+            );
+          } else {
+            profileMap = new Map(
+              (profileRows ?? []).map((row: any) => [
+                String(row.id),
+                {
+                  user_id: String(row.id),
+                  display_name: row.display_name ?? null,
+                  username: row.username ?? null,
+                  profile_photo_url: row.profile_photo_url ?? null,
+                } satisfies ProfileSuggestion,
+              ]),
+            );
+          }
+        }
+
+        const routeTagMap = new Map(
+          routeTaggedPeople.map((person) => [person.userId, person]),
+        );
+        const restoredTags = taggedIds
+          .map((id: string) => {
+            const routeTag = routeTagMap.get(id);
+            const profile = profileMap.get(id);
+            if (!routeTag && !profile) return null;
+            return {
+              user_id: id,
+              display_name:
+                routeTag?.displayName || profile?.display_name || null,
+              username: routeTag?.username || profile?.username || null,
+              profile_photo_url: profile?.profile_photo_url || null,
+            };
+          })
+          .filter(Boolean) as ProfileSuggestion[];
+        const restoredMentions = mentionRows
+          .map(
+            (row: {
+              mentioned_user_id: string;
+              username_at_mention: string | null;
+            }) => {
+              const profile = profileMap.get(row.mentioned_user_id);
+              if (!profile) return null;
+              return {
+                ...profile,
+                username: row.username_at_mention || profile.username,
+              };
+            },
+          )
+          .filter(Boolean) as ProfileSuggestion[];
+
+        let roomOption: Option | null = null;
+        const roomId =
+          typeof sourcePost.room_id === "string" ? sourcePost.room_id : null;
+        if (roomId) {
+          const { data: roomRow, error: roomError } = await supabase
+            .from("rooms")
+            .select("*")
+            .eq("id", roomId)
+            .maybeSingle();
+          if (roomError) {
+            console.warn(
+              "[1Go Create Post] Original post room could not be loaded:",
+              roomError.message,
+            );
+          }
+          if (typeof roomRow?.name === "string" && roomRow.name.trim()) {
+            roomOption = {
+              id: roomId,
+              label: roomRow.name.trim(),
+              imageUrl: await resolveRoomImageUrl(
+                getRoomImageValue(roomRow as Record<string, unknown>),
+              ),
+            };
+          } else if (!isOriginalReshare) {
+            // Keep the existing editable-copy reshare option's fallback unchanged.
+            roomOption = {
+              id: roomId,
+              label: "Original room",
+              imageUrl: await resolveRoomImageUrl(
+                getRoomImageValue(roomRow as Record<string, unknown> | null),
+              ),
+            };
+          }
+        }
+
+        let originalTopicName: string | null = null;
+        const originalTopicId =
+          typeof sourcePost.topic_id === "string" ? sourcePost.topic_id : null;
+        if ((isOriginalReshare || isEditingPost) && originalTopicId) {
+          const { data: topicRow, error: topicError } = await supabase
+            .from("interests")
+            .select("name")
+            .eq("id", originalTopicId)
+            .maybeSingle();
+          if (topicError) {
+            console.warn(
+              "[1Go Create Post] Original post topic could not be loaded:",
+              topicError.message,
+            );
+          } else {
+            originalTopicName = topicRow?.name || null;
+          }
+        }
+
+        if (!active) return;
+
+        if (isOriginalReshare) {
+          const authorUserId =
+            typeof sourcePost.author_user_id === "string"
+              ? sourcePost.author_user_id
+              : null;
+          const authorOrganizationId =
+            typeof sourcePost.author_organization_id === "string"
+              ? sourcePost.author_organization_id
+              : null;
+          let authorName = "1Go User";
+          let authorUsername: string | null = null;
+          let authorAvatarPath: string | null = null;
+
+          if (authorOrganizationId) {
+            const { data: organization, error: organizationError } =
+              await supabase
+                .from("organizations")
+                .select("name,username,logo_url")
+                .eq("id", authorOrganizationId)
+                .maybeSingle();
+            if (organizationError) throw organizationError;
+            authorName = organization?.name || "Organization";
+            authorUsername = organization?.username || null;
+            authorAvatarPath = organization?.logo_url || null;
+          } else if (authorUserId) {
+            const { data: profile, error: profileError } = await supabase
+              .from("profiles")
+              .select("display_name,username,profile_photo_url")
+              .eq("id", authorUserId)
+              .maybeSingle();
+            if (profileError) throw profileError;
+            authorName =
+              profile?.display_name || profile?.username || "1Go User";
+            authorUsername = profile?.username || null;
+            authorAvatarPath = profile?.profile_photo_url || null;
+          }
+
+          let authorAvatarUrl: string | null = null;
+          if (authorAvatarPath) {
+            if (
+              /^https?:\/\//i.test(authorAvatarPath) &&
+              !authorAvatarPath.includes("/storage/v1/object/")
+            ) {
+              authorAvatarUrl = authorAvatarPath;
+            } else {
+              const avatarPath = normalizePostMediaPath(authorAvatarPath);
+              const { data: avatarData } = await supabase.storage
+                .from(STORAGE_BUCKET)
+                .createSignedUrl(avatarPath, 60 * 60);
+              authorAvatarUrl = avatarData?.signedUrl || null;
+            }
+          }
+
+          setOriginalPostPreview({
+            id: String(sourcePost.id),
+            authorUserId,
+            authorOrganizationId,
+            authorName,
+            authorUsername,
+            authorAvatarUrl,
+            postedAt:
+              typeof sourcePost.created_at === "string"
+                ? sourcePost.created_at
+                : null,
+            text: String(sourcePost.body ?? ""),
+            taggedPeople: restoredTags.map((person) => ({
+              userId: person.user_id,
+              displayName: person.display_name || person.username || "1Go User",
+              username: normalizeUsername(person.username) || null,
+            })),
+            roomName: roomOption?.label || null,
+            topicName: originalTopicName,
+            media: mediaDrafts.map((item, index) => ({
+              id: `${String(sourcePost.id)}-original-${index}`,
+              uri: item.uri,
+              mediaType: item.mediaType,
+              durationMs: item.durationMs,
+            })),
+          });
+          setPostText("");
+          setMedia([]);
+        } else {
+          setPostText(String(sourcePost.body ?? ""));
+          setMedia(mediaDrafts);
+          setSelectedHashtags(
+            normalizeHashtagInput(String(sourcePost.body ?? "")),
+          );
+        }
+        setSelectedTopic(
+          typeof sourcePost.topic_id === "string" && sourcePost.topic_id
+            ? {
+                id: sourcePost.topic_id,
+                label: originalTopicName || sourcePost.topic_id,
+              }
+            : null,
+        );
+        setSelectedRoom(roomOption);
+        setMedia(mediaDrafts);
+        setSelectedTags(restoredTags);
+        setSelectedMentions(restoredMentions);
+        setAudience(
+          isEditingPost && sourcePost.visibility === "private"
+            ? "private"
+            : "public",
+        );
+      } catch (error: any) {
+        console.error("[1Go Create Post] Could not prepare reshare:", error);
+        if (active) {
+          Alert.alert(
+            "Could not open post for editing",
+            error?.message || "We couldn't prepare this post for sharing.",
+          );
+        }
+      } finally {
+        if (active) setReshareLoading(false);
+      }
+    };
+
+    void loadReshareDraft();
+    return () => {
+      active = false;
+    };
+  }, [
+    resharePostId,
+    editPostId,
+    reshareTaggedPeople,
+    isOriginalReshare,
+    isEditingPost,
+  ]);
 
   const pickMedia = async (kind: "image" | "video") => {
     try {
@@ -853,15 +2012,73 @@ export default function CreatePostScreen() {
     item: MediaDraft,
     index: number,
   ) => {
-    const file = new File(item.uri);
-    const size = file.size;
-    const arrayBuffer = await file.arrayBuffer();
+    let arrayBuffer: ArrayBuffer | null = null;
+    let downloadedFile: File | null = null;
 
-    if (!size || !arrayBuffer.byteLength) {
+    try {
+      if (item.storagePath) {
+        // Read a saved post attachment through Expo's native file downloader.
+        // Supabase Storage download() creates a React Native Blob here, which
+        // is slower and can fail while converting the Blob back to bytes.
+        const { data, error } = await supabase.storage
+          .from(STORAGE_BUCKET)
+          .createSignedUrl(item.storagePath, 10 * 60);
+        if (error || !data?.signedUrl) {
+          throw (
+            error || new Error(`Media item ${index + 1} could not be read.`)
+          );
+        }
+        const destination = new File(
+          Paths.cache,
+          `1go-reshare-${Date.now()}-${index}-${Math.random()
+            .toString(36)
+            .slice(2, 8)}.${extensionForMime(
+            item.mimeType,
+            item.mediaType === "image"
+              ? "jpg"
+              : item.mediaType === "audio"
+                ? "m4a"
+                : "mp4",
+          )}`,
+        );
+        downloadedFile = await File.downloadFileAsync(
+          data.signedUrl,
+          destination,
+        );
+        arrayBuffer = await downloadedFile.arrayBuffer();
+      } else if (/^https?:\/\//i.test(item.uri)) {
+        const destination = new File(
+          Paths.cache,
+          `1go-reshare-${Date.now()}-${index}-${Math.random()
+            .toString(36)
+            .slice(2, 8)}.${extensionForMime(
+            item.mimeType,
+            item.mediaType === "image"
+              ? "jpg"
+              : item.mediaType === "audio"
+                ? "m4a"
+                : "mp4",
+          )}`,
+        );
+        downloadedFile = await File.downloadFileAsync(item.uri, destination);
+        arrayBuffer = await downloadedFile.arrayBuffer();
+      } else {
+        const file = new File(item.uri);
+        arrayBuffer = await file.arrayBuffer();
+      }
+    } finally {
+      try {
+        await downloadedFile?.delete();
+      } catch {
+        // Preserve the read/upload error if the temporary cache file is stale.
+      }
+    }
+
+    if (!arrayBuffer || !arrayBuffer.byteLength) {
       throw new Error(`The selected ${item.mediaType} could not be read.`);
     }
 
-    if (size > MAX_FILE_SIZE || arrayBuffer.byteLength > MAX_FILE_SIZE) {
+    if (arrayBuffer.byteLength > MAX_FILE_SIZE) {
       throw new Error(
         `Media item ${index + 1} is larger than the 25 MB upload limit.`,
       );
@@ -869,7 +2086,11 @@ export default function CreatePostScreen() {
 
     const extension = extensionForMime(
       item.mimeType,
-      item.mediaType === "image" ? "jpg" : "mp4",
+      item.mediaType === "image"
+        ? "jpg"
+        : item.mediaType === "audio"
+          ? "m4a"
+          : "mp4",
     );
 
     const path = `posts/${userId}/${Date.now()}-${index}-${Math.random()
@@ -889,7 +2110,7 @@ export default function CreatePostScreen() {
     return {
       path,
       mediaType: item.mediaType,
-      durationMs: item.mediaType === "audio" ? (item.durationMs ?? null) : null,
+      durationMs: item.durationMs ?? null,
     };
   };
 
@@ -897,6 +2118,7 @@ export default function CreatePostScreen() {
     if (
       !canPost ||
       posting ||
+      reshareLoading ||
       recorderState.isRecording ||
       audioRecorder.isRecording ||
       recordingBusy
@@ -916,6 +2138,54 @@ export default function CreatePostScreen() {
       if (userError) throw userError;
       if (!user) throw new Error("You must be signed in to create a post.");
 
+      if (isOriginalReshare) {
+        if (!resharePostId || !originalPostPreview) {
+          throw new Error("The original post could not be loaded.");
+        }
+
+        // A native reshare is a new feed post containing only the sharer's
+        // commentary. Its source is linked separately, so the original author,
+        // text and media remain untouched and are rendered as an embedded post.
+        const { data: resharePost, error: resharePostError } = await supabase
+          .from("posts")
+          .insert({
+            author_user_id: user.id,
+            room_id: null,
+            topic_id: null,
+            body: postText.trim(),
+            visibility: "public",
+          })
+          .select("id")
+          .single();
+        if (resharePostError) throw resharePostError;
+        createdPostId = String(resharePost.id);
+
+        const { error: relationError } = await (supabase as any)
+          .from("post_reshares")
+          .insert({
+            post_id: createdPostId,
+            original_post_id: String(resharePostId),
+          });
+        if (relationError) throw relationError;
+
+        const { error: shareError } = await supabase
+          .from("post_shares")
+          .insert({
+            post_id: String(resharePostId),
+            user_id: user.id,
+          });
+        if (shareError) throw shareError;
+
+        Alert.alert("Shared", "Your post is now on your profile.", [
+          {
+            text: "Done",
+            onPress: () =>
+              router.replace({ pathname: "/(app)/(tabs)/profile" } as never),
+          },
+        ]);
+        return;
+      }
+
       const uploaded: Array<{
         path: string;
         mediaType: "image" | "video" | "audio";
@@ -924,12 +2194,31 @@ export default function CreatePostScreen() {
       // Upload sequentially so the storage and post_media sort_order exactly
       // match the order in which the author added pictures, videos and audio.
       for (let index = 0; index < media.length; index += 1) {
-        const result = await uploadMedia(user.id, media[index], index);
+        const item = media[index];
+        if (isEditingPost && item.postMediaId && item.storagePath) {
+          uploaded.push({
+            path: item.storagePath,
+            mediaType: item.mediaType,
+            durationMs: item.durationMs ?? null,
+          });
+          continue;
+        }
+        const result = await uploadMedia(user.id, item, index);
         uploaded.push(result);
         uploadedPaths.push(result.path);
       }
 
-      const body = appendHashtagsToText(postText, hashtagInput);
+      const typedHashtag = hashtagInputValue
+        .trim()
+        .replace(/^#+/, "")
+        .replace(/[^A-Za-z0-9_]/g, "")
+        .slice(0, 50);
+      const hashtagsToAppend = typedHashtag
+        ? [...selectedHashtags, typedHashtag]
+        : selectedHashtags;
+      // Do not strip hashtags typed directly into the caption. Suggestions are
+      // discovery helpers, not an approval gate.
+      const body = appendHashtagsToText(postText, hashtagsToAppend);
       const mentionsToSave = selectedMentions.filter((mention) =>
         hasMentionToken(body, String(mention.username || "")),
       );
@@ -940,32 +2229,138 @@ export default function CreatePostScreen() {
         new Map(selectedTags.map((item) => [item.user_id, item])).values(),
       );
 
-      const { data: post, error: postError } = await supabase
-        .from("posts")
-        .insert({
-          author_user_id: user.id,
-          room_id: selectedRoom?.id ?? null,
-          topic_id: selectedTopic?.id ?? null,
-          body,
-          visibility: audience,
-        })
-        .select("id")
-        .single();
+      let postId: string;
+      let previousMediaRows: Array<{ id: string; media_url: string }> = [];
+      if (isEditingPost && editPostId) {
+        const { data: oldMediaRows, error: oldMediaError } = await supabase
+          .from("post_media")
+          .select("id,media_url")
+          .eq("post_id", editPostId);
+        if (oldMediaError) throw oldMediaError;
+        previousMediaRows = (oldMediaRows ?? []) as Array<{
+          id: string;
+          media_url: string;
+        }>;
 
-      if (postError) throw postError;
-      createdPostId = post.id;
+        const { data: updatedPost, error: postUpdateError } = await supabase
+          .from("posts")
+          .update({
+            room_id: selectedRoom?.id ?? null,
+            topic_id: selectedTopic?.id ?? null,
+            body,
+            visibility: audience,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", editPostId)
+          .eq("author_user_id", user.id)
+          .select("id")
+          .maybeSingle();
+        if (postUpdateError) throw postUpdateError;
+        if (!updatedPost?.id)
+          throw new Error(
+            "This post could not be updated. Check that you still own it.",
+          );
+        postId = String(updatedPost.id);
 
-      if (uploaded.length) {
-        const { error: mediaError } = await supabase.from("post_media").insert(
-          uploaded.map((item, index) => ({
-            post_id: post.id,
-            media_url: item.path,
-            media_type: item.mediaType,
-            duration_ms: item.durationMs,
-            sort_order: index,
-          })),
+        const retainedMediaIds = new Set(
+          media.map((item) => String(item.postMediaId || "")).filter(Boolean),
         );
-        if (mediaError) throw mediaError;
+        const removedMediaRows = previousMediaRows.filter(
+          (row) => !retainedMediaIds.has(row.id),
+        );
+        if (removedMediaRows.length) {
+          const { error: deleteMediaError } = await supabase
+            .from("post_media")
+            .delete()
+            .in(
+              "id",
+              removedMediaRows.map((row) => row.id),
+            );
+          if (deleteMediaError) throw deleteMediaError;
+        }
+
+        const newMediaRows: Array<{
+          post_id: string;
+          media_url: string;
+          media_type: "image" | "video" | "audio";
+          duration_ms: number | null;
+          sort_order: number;
+        }> = [];
+        for (let index = 0; index < uploaded.length; index += 1) {
+          const row = {
+            post_id: postId,
+            media_url: uploaded[index].path,
+            media_type: uploaded[index].mediaType,
+            duration_ms: uploaded[index].durationMs,
+            sort_order: index,
+          };
+          const existingMediaId = media[index]?.postMediaId;
+          if (existingMediaId) {
+            const { error: updateMediaError } = await supabase
+              .from("post_media")
+              .update({
+                media_url: row.media_url,
+                media_type: row.media_type,
+                duration_ms: row.duration_ms,
+                sort_order: row.sort_order,
+              })
+              .eq("id", existingMediaId)
+              .eq("post_id", postId);
+            if (updateMediaError) throw updateMediaError;
+          } else {
+            newMediaRows.push(row);
+          }
+        }
+        if (newMediaRows.length) {
+          const { error: insertMediaError } = await supabase
+            .from("post_media")
+            .insert(newMediaRows);
+          if (insertMediaError) throw insertMediaError;
+        }
+      } else {
+        const { data: post, error: postError } = await supabase
+          .from("posts")
+          .insert({
+            author_user_id: user.id,
+            room_id: selectedRoom?.id ?? null,
+            topic_id: selectedTopic?.id ?? null,
+            body,
+            visibility: audience,
+          })
+          .select("id")
+          .single();
+
+        if (postError) throw postError;
+        postId = String(post.id);
+        createdPostId = postId;
+
+        if (uploaded.length) {
+          const { error: mediaError } = await supabase
+            .from("post_media")
+            .insert(
+              uploaded.map((item, index) => ({
+                post_id: postId,
+                media_url: item.path,
+                media_type: item.mediaType,
+                duration_ms: item.durationMs,
+                sort_order: index,
+              })),
+            );
+          if (mediaError) throw mediaError;
+        }
+      }
+
+      if (isEditingPost) {
+        const { error: deleteMentionsError } = await supabase
+          .from("post_mentions")
+          .delete()
+          .eq("post_id", postId);
+        if (deleteMentionsError) throw deleteMentionsError;
+        const { error: deleteTagsError } = await supabase
+          .from("post_tags")
+          .delete()
+          .eq("post_id", postId);
+        if (deleteTagsError) throw deleteTagsError;
       }
 
       // Persist only suggestions the author explicitly selected. The matching
@@ -975,7 +2370,7 @@ export default function CreatePostScreen() {
           .from("post_mentions")
           .insert(
             uniqueMentions.map((mention) => ({
-              post_id: post.id,
+              post_id: postId,
               mentioned_user_id: mention.user_id,
               created_by: user.id,
               username_at_mention: mention.username,
@@ -987,7 +2382,7 @@ export default function CreatePostScreen() {
       if (uniqueTags.length) {
         const { error: tagError } = await supabase.from("post_tags").insert(
           uniqueTags.map((tag) => ({
-            post_id: post.id,
+            post_id: postId,
             tagged_user_id: tag.user_id,
             tagged_by: user.id,
           })),
@@ -995,20 +2390,65 @@ export default function CreatePostScreen() {
         if (tagError) throw tagError;
       }
 
-      Alert.alert("Posted", "Your post has been published.", [
-        {
-          text: "Done",
-          onPress: () =>
-            router.replace({
-              pathname: "/(app)/(tabs)/profile",
-            } as never),
-        },
-      ]);
+      if (resharePostId) {
+        const { error: shareError } = await supabase
+          .from("post_shares")
+          .insert({
+            post_id: String(resharePostId),
+            user_id: user.id,
+          });
+        if (shareError) throw shareError;
+
+        if (markAsReshared) {
+          const { error: markerError } = await supabase
+            .from("post_shares")
+            .insert({
+              post_id: postId,
+              user_id: user.id,
+            });
+          if (markerError) throw markerError;
+        }
+      }
+
+      if (isEditingPost) {
+        const retainedPaths = new Set(uploaded.map((item) => item.path));
+        const removedPaths = previousMediaRows
+          .map((row) => normalizePostMediaPath(String(row.media_url || "")))
+          .filter(
+            (path) =>
+              Boolean(path) &&
+              !/^https?:\/\//i.test(path) &&
+              !retainedPaths.has(path),
+          );
+        if (removedPaths.length) {
+          const { error: cleanupOldMediaError } = await supabase.storage
+            .from(STORAGE_BUCKET)
+            .remove(removedPaths);
+          if (cleanupOldMediaError)
+            console.warn(
+              "[1Go Create Post] Old edited-post media could not be removed:",
+              cleanupOldMediaError.message,
+            );
+        }
+        Alert.alert("Post updated", "Your changes have been saved.", [
+          { text: "Done", onPress: () => router.back() },
+        ]);
+      } else {
+        Alert.alert("Posted", "Your post has been published.", [
+          {
+            text: "Done",
+            onPress: () =>
+              router.replace({
+                pathname: "/(app)/(tabs)/profile",
+              } as never),
+          },
+        ]);
+      }
     } catch (error: any) {
       // If any post_media/mention/tag insert fails, remove the incomplete post
       // as well as its uploaded objects. The database triggers then cascade
       // cleanly and do not leave a half-published post behind.
-      if (createdPostId) {
+      if (createdPostId && !isEditingPost) {
         const { error: rollbackError } = await supabase
           .from("posts")
           .delete()
@@ -1042,6 +2482,10 @@ export default function CreatePostScreen() {
   };
 
   const audienceLabel = audience === "public" ? "Public" : "Private";
+  const visibleRooms =
+    selectedRoom && !rooms.some((room) => room.id === selectedRoom.id)
+      ? [selectedRoom, ...rooms]
+      : rooms;
 
   return (
     <SafeAreaView
@@ -1070,13 +2514,18 @@ export default function CreatePostScreen() {
           </Pressable>
 
           <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
-            Create Post
+            {isOriginalReshare
+              ? "Share post"
+              : isEditingPost
+                ? "Edit Post"
+                : "Create Post"}
           </Text>
 
           <Pressable
             disabled={
               !canPost ||
               posting ||
+              reshareLoading ||
               audioRecorder.isRecording ||
               recorderState.isRecording ||
               recordingBusy
@@ -1103,7 +2552,11 @@ export default function CreatePostScreen() {
                   { color: canPost ? "#FFFFFF" : colors.disabledText },
                 ]}
               >
-                Post
+                {isOriginalReshare
+                  ? "Reshare"
+                  : isEditingPost
+                    ? "Save changes"
+                    : "Post"}
               </Text>
             )}
           </Pressable>
@@ -1118,129 +2571,217 @@ export default function CreatePostScreen() {
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          <View style={styles.identityRow}>
-            <View
-              style={[
-                styles.avatar,
-                {
-                  backgroundColor: colors.disabledBackground,
-                  borderColor: colors.border,
-                },
-              ]}
-            >
-              <Ionicons
-                name="person-outline"
-                size={25}
-                color={colors.textSecondary}
-              />
+          {reshareLoading ? (
+            <View style={styles.loader}>
+              <ActivityIndicator color={colors.primary} />
             </View>
-
-            <View style={styles.identityText}>
-              <Text
-                style={[styles.identityName, { color: colors.textPrimary }]}
-              >
-                Your post
-              </Text>
-              <Text
-                style={[styles.identityHandle, { color: colors.textSecondary }]}
-              >
-                Published from your 1Go profile
-              </Text>
-            </View>
-
-            <View style={styles.audienceWrap}>
-              <Pressable
-                onPress={() => setShowAudienceMenu((value) => !value)}
+          ) : null}
+          {!isOriginalReshare ? (
+            <View style={styles.identityRow}>
+              <View
                 style={[
-                  styles.audienceButton,
+                  styles.avatar,
                   {
-                    backgroundColor: colors.surface,
+                    backgroundColor: colors.disabledBackground,
                     borderColor: colors.border,
                   },
                 ]}
               >
                 <Ionicons
-                  name={
-                    audience === "public"
-                      ? "globe-outline"
-                      : "lock-closed-outline"
-                  }
-                  size={16}
+                  name="person-outline"
+                  size={25}
                   color={colors.textSecondary}
                 />
-                <Text
-                  style={[styles.audienceText, { color: colors.textSecondary }]}
-                >
-                  {audienceLabel}
-                </Text>
-                <Ionicons
-                  name={showAudienceMenu ? "chevron-up" : "chevron-down"}
-                  size={14}
-                  color={colors.textSecondary}
-                />
-              </Pressable>
+              </View>
 
-              {showAudienceMenu && (
-                <View
+              <View style={styles.identityText}>
+                <Text
+                  style={[styles.identityName, { color: colors.textPrimary }]}
+                >
+                  Your post
+                </Text>
+                <Text
                   style={[
-                    styles.audienceMenu,
+                    styles.identityHandle,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Published from your 1Go profile
+                </Text>
+              </View>
+
+              <View style={styles.audienceWrap}>
+                <Pressable
+                  onPress={() => setShowAudienceMenu((value) => !value)}
+                  style={[
+                    styles.audienceButton,
                     {
                       backgroundColor: colors.surface,
                       borderColor: colors.border,
                     },
                   ]}
                 >
-                  {(["public", "private"] as const).map((value) => (
-                    <Pressable
-                      key={value}
-                      onPress={() => {
-                        setAudience(value);
-                        setShowAudienceMenu(false);
-                      }}
-                      style={styles.menuRow}
-                    >
-                      <Ionicons
-                        name={
-                          value === "public"
-                            ? "globe-outline"
-                            : "lock-closed-outline"
-                        }
-                        size={18}
-                        color={colors.primary}
-                      />
-                      <View style={styles.menuText}>
-                        <Text
-                          style={[
-                            styles.menuTitle,
-                            { color: colors.textPrimary },
-                          ]}
-                        >
-                          {value === "public" ? "Public" : "Private"}
-                        </Text>
-                        <Text
-                          style={[
-                            styles.menuDescription,
-                            { color: colors.textSecondary },
-                          ]}
-                        >
-                          {value === "public"
-                            ? "Visible in the public feed."
-                            : "Not included in the public feed."}
-                        </Text>
-                      </View>
-                      {audience === value && (
+                  <Ionicons
+                    name={
+                      audience === "public"
+                        ? "globe-outline"
+                        : "lock-closed-outline"
+                    }
+                    size={16}
+                    color={colors.textSecondary}
+                  />
+                  <Text
+                    style={[
+                      styles.audienceText,
+                      { color: colors.textSecondary },
+                    ]}
+                  >
+                    {audienceLabel}
+                  </Text>
+                  <Ionicons
+                    name={showAudienceMenu ? "chevron-up" : "chevron-down"}
+                    size={14}
+                    color={colors.textSecondary}
+                  />
+                </Pressable>
+
+                {showAudienceMenu && (
+                  <View
+                    style={[
+                      styles.audienceMenu,
+                      {
+                        backgroundColor: colors.surface,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    {(["public", "private"] as const).map((value) => (
+                      <Pressable
+                        key={value}
+                        onPress={() => {
+                          setAudience(value);
+                          setShowAudienceMenu(false);
+                        }}
+                        style={styles.menuRow}
+                      >
                         <Ionicons
-                          name="checkmark"
-                          size={20}
+                          name={
+                            value === "public"
+                              ? "globe-outline"
+                              : "lock-closed-outline"
+                          }
+                          size={18}
                           color={colors.primary}
                         />
-                      )}
-                    </Pressable>
-                  ))}
-                </View>
-              )}
+                        <View style={styles.menuText}>
+                          <Text
+                            style={[
+                              styles.menuTitle,
+                              { color: colors.textPrimary },
+                            ]}
+                          >
+                            {value === "public" ? "Public" : "Private"}
+                          </Text>
+                          <Text
+                            style={[
+                              styles.menuDescription,
+                              { color: colors.textSecondary },
+                            ]}
+                          >
+                            {value === "public"
+                              ? "Visible in the public feed."
+                              : "Not included in the public feed."}
+                          </Text>
+                        </View>
+                        {audience === value && (
+                          <Ionicons
+                            name="checkmark"
+                            size={20}
+                            color={colors.primary}
+                          />
+                        )}
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
+              </View>
             </View>
-          </View>
+          ) : (
+            <View style={[styles.identityRow, { paddingBottom: 12 }]}>
+              <View
+                style={[
+                  styles.avatar,
+                  {
+                    backgroundColor: colors.disabledBackground,
+                    borderColor: colors.border,
+                  },
+                ]}
+              >
+                <Ionicons
+                  name="repeat-outline"
+                  size={23}
+                  color={colors.primary}
+                />
+              </View>
+              <View style={styles.identityText}>
+                <Text
+                  style={[styles.identityName, { color: colors.textPrimary }]}
+                >
+                  Resharing to your profile
+                </Text>
+                <Text
+                  style={[
+                    styles.identityHandle,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  The original author and content will remain attached.
+                </Text>
+              </View>
+            </View>
+          )}
+
+          {resharePostId && !isOriginalReshare ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingVertical: 12,
+                borderBottomWidth: StyleSheet.hairlineWidth,
+                borderBottomColor: colors.divider,
+              }}
+            >
+              <View style={{ flex: 1, paddingRight: 12 }}>
+                <Text
+                  style={{
+                    color: colors.textPrimary,
+                    fontSize: 14,
+                    fontWeight: "600",
+                  }}
+                >
+                  Mark as reshared
+                </Text>
+                <Text
+                  style={{
+                    color: colors.textSecondary,
+                    fontSize: 12,
+                    marginTop: 3,
+                  }}
+                >
+                  Show a small Reshared label on your post.
+                </Text>
+              </View>
+              <Switch
+                value={markAsReshared}
+                onValueChange={setMarkAsReshared}
+                trackColor={{ false: colors.border, true: colors.primary }}
+                thumbColor={markAsReshared ? "#FFFFFF" : colors.surface}
+                accessibilityRole="switch"
+                accessibilityLabel="Mark this post as reshared"
+              />
+            </View>
+          ) : null}
 
           <View
             style={[
@@ -1256,14 +2797,278 @@ export default function CreatePostScreen() {
               onSelectionChange={(event) =>
                 setPostTextCursor(event.nativeEvent.selection.end)
               }
-              placeholder="What's on your mind?"
+              placeholder={
+                isOriginalReshare
+                  ? "Say something about this…"
+                  : "What's on your mind?"
+              }
               placeholderTextColor={colors.textSecondary}
               textAlignVertical="top"
               style={[styles.composer, { color: colors.textPrimary }]}
             />
           </View>
 
-          {activeMention && (
+          {!isOriginalReshare && activeHashtag ? (
+            <View
+              style={[
+                styles.suggestionPanel,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                  marginTop: 8,
+                },
+              ]}
+            >
+              <View style={styles.suggestionHeader}>
+                <Text
+                  style={[
+                    styles.suggestionHeaderText,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Hashtag suggestions
+                </Text>
+                {hashtagLoading ? (
+                  <ActivityIndicator size="small" color={colors.primary} />
+                ) : null}
+              </View>
+              {!hashtagLoading && hashtagSuggestions.length === 0 ? (
+                <Text
+                  style={[
+                    styles.helperText,
+                    { color: colors.textSecondary, margin: 12 },
+                  ]}
+                >
+                  No matches yet. You can still use any hashtag you type.
+                </Text>
+              ) : (
+                hashtagSuggestions.map((tag) => (
+                  <Pressable
+                    key={`body-hashtag-${tag}`}
+                    onPress={() => selectHashtag(tag)}
+                    style={styles.suggestionRow}
+                  >
+                    <View
+                      style={[
+                        styles.smallPersonChip,
+                        {
+                          backgroundColor: colors.disabledBackground,
+                          borderColor: colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.smallPersonChipText,
+                          { color: colors.primary },
+                        ]}
+                      >
+                        #{tag}
+                      </Text>
+                    </View>
+                    <View style={{ flex: 1 }} />
+                    <Ionicons
+                      name="add-circle-outline"
+                      size={19}
+                      color={colors.primary}
+                    />
+                  </Pressable>
+                ))
+              )}
+            </View>
+          ) : null}
+
+          {isOriginalReshare && originalPostPreview ? (
+            <View
+              style={{
+                marginTop: 16,
+                marginBottom: 18,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: colors.border,
+                borderRadius: 14,
+                backgroundColor: colors.surface,
+                overflow: "hidden",
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  paddingHorizontal: 13,
+                  paddingTop: 13,
+                  paddingBottom: 10,
+                }}
+              >
+                {originalPostPreview.authorAvatarUrl ? (
+                  <Image
+                    source={{ uri: originalPostPreview.authorAvatarUrl }}
+                    style={{ width: 38, height: 38, borderRadius: 19 }}
+                  />
+                ) : (
+                  <View
+                    style={{
+                      width: 38,
+                      height: 38,
+                      borderRadius: 19,
+                      backgroundColor: colors.disabledBackground,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Ionicons
+                      name="person-outline"
+                      size={19}
+                      color={colors.textSecondary}
+                    />
+                  </View>
+                )}
+                <View style={{ flex: 1, marginLeft: 10 }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: colors.textPrimary,
+                      fontSize: 14,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {originalPostPreview.authorName}
+                  </Text>
+                  {normalizeUsername(originalPostPreview.authorUsername) ||
+                  originalPostPreview.postedAt ? (
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: colors.textSecondary,
+                        fontSize: 12,
+                        marginTop: 2,
+                      }}
+                    >
+                      {normalizeUsername(originalPostPreview.authorUsername)
+                        ? `@${normalizeUsername(originalPostPreview.authorUsername)}`
+                        : ""}
+                      {normalizeUsername(originalPostPreview.authorUsername) &&
+                      originalPostPreview.postedAt
+                        ? " · "
+                        : ""}
+                      {originalPostPreview.postedAt
+                        ? new Date(
+                            originalPostPreview.postedAt,
+                          ).toLocaleDateString([], {
+                            day: "numeric",
+                            month: "short",
+                          })
+                        : ""}
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
+
+              {originalPostPreview.taggedPeople.length ||
+              originalPostPreview.roomName ||
+              originalPostPreview.topicName ? (
+                <View
+                  style={{
+                    paddingHorizontal: 13,
+                    paddingBottom: 9,
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    columnGap: 10,
+                    rowGap: 5,
+                  }}
+                >
+                  {originalPostPreview.taggedPeople.length ? (
+                    <Text
+                      style={{ color: colors.textSecondary, fontSize: 11.5 }}
+                    >
+                      with {originalPostPreview.taggedPeople[0].displayName}
+                      {originalPostPreview.taggedPeople.length > 1
+                        ? ` and ${originalPostPreview.taggedPeople.length - 1} ${originalPostPreview.taggedPeople.length - 1 === 1 ? "other" : "others"}`
+                        : ""}
+                    </Text>
+                  ) : null}
+                  {originalPostPreview.roomName ? (
+                    <View
+                      style={{ flexDirection: "row", alignItems: "center" }}
+                    >
+                      <Ionicons
+                        name="chatbubbles-outline"
+                        size={12}
+                        color={colors.textSecondary}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: colors.textSecondary,
+                          fontSize: 11.5,
+                          marginLeft: 4,
+                        }}
+                      >
+                        {originalPostPreview.roomName}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {originalPostPreview.topicName ? (
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: colors.textSecondary, fontSize: 11.5 }}
+                    >
+                      {originalPostPreview.topicName}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {originalPostPreview.text ? (
+                <Text
+                  style={{
+                    color: colors.textPrimary,
+                    fontSize: 14,
+                    lineHeight: 21,
+                    paddingHorizontal: 13,
+                    paddingBottom: originalPostPreview.media.length ? 10 : 13,
+                  }}
+                >
+                  {originalPostPreview.text}
+                </Text>
+              ) : null}
+              {originalPostPreview.media.map((item, index) => (
+                <View
+                  key={item.id}
+                  style={{
+                    marginBottom:
+                      index === originalPostPreview.media.length - 1 ? 0 : 2,
+                  }}
+                >
+                  {item.mediaType === "image" ? (
+                    <Image
+                      source={{ uri: item.uri }}
+                      style={{
+                        width: "100%",
+                        height: 245,
+                        backgroundColor: colors.disabledBackground,
+                      }}
+                      resizeMode="contain"
+                    />
+                  ) : item.mediaType === "video" ? (
+                    <OriginalVideoAttachment uri={item.uri} />
+                  ) : (
+                    <View
+                      style={{ paddingHorizontal: 12, paddingVertical: 10 }}
+                    >
+                      <AudioAttachmentPreview
+                        uri={item.uri}
+                        durationMs={item.durationMs}
+                        colors={colors}
+                      />
+                    </View>
+                  )}
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {!isOriginalReshare && activeMention && (
             <View
               style={[
                 styles.suggestionPanel,
@@ -1335,7 +3140,7 @@ export default function CreatePostScreen() {
             </View>
           )}
 
-          {selectedMentions.length > 0 && (
+          {!isOriginalReshare && selectedMentions.length > 0 && (
             <View style={styles.selectedPeopleLine}>
               <Text
                 style={[
@@ -1369,532 +3174,885 @@ export default function CreatePostScreen() {
             </View>
           )}
 
-          <View style={styles.section}>
-            <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
-              Hashtags
-            </Text>
-            <TextInput
-              value={hashtagInput}
-              onChangeText={setHashtagInput}
-              autoCapitalize="none"
-              autoCorrect={false}
-              placeholder="#Technology #Music #Football"
-              placeholderTextColor={colors.textSecondary}
-              style={[
-                styles.hashtagInput,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.border,
-                  color: colors.textPrimary,
-                },
-              ]}
-            />
-            <Text style={[styles.helperText, { color: colors.textSecondary }]}>
-              Add up to 10 hashtags. People can tap them to discover public
-              posts using the same hashtag.
-            </Text>
-            {normalizeHashtagInput(hashtagInput).length > 0 && (
-              <View style={styles.hashtagPreview}>
-                {normalizeHashtagInput(hashtagInput).map((tag) => (
-                  <View
-                    key={tag.toLowerCase()}
-                    style={[
-                      styles.chip,
-                      {
-                        backgroundColor: colors.disabledBackground,
-                        borderColor: colors.border,
-                      },
-                    ]}
-                  >
-                    <Text style={[styles.chipText, { color: colors.primary }]}>
-                      #{tag}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            )}
-          </View>
-
-          <View style={styles.section}>
-            <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
-              Tag people
-            </Text>
-            <Text style={[styles.helperText, { color: colors.textSecondary }]}>
-              Add people who appear in or are part of this post. Their account
-              settings control who can tag them.
-            </Text>
-            {selectedTags.length > 0 && (
-              <View style={styles.selectedPeopleLine}>
-                {selectedTags.map((person) => (
-                  <Pressable
-                    key={person.user_id}
-                    onPress={() =>
-                      setSelectedTags((current) =>
-                        current.filter(
-                          (item) => item.user_id !== person.user_id,
-                        ),
-                      )
-                    }
-                    style={[
-                      styles.smallPersonChip,
-                      {
-                        backgroundColor: colors.disabledBackground,
-                        borderColor: colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
+          {!isOriginalReshare ? (
+            <View style={styles.section}>
+              <Text
+                style={[styles.sectionTitle, { color: colors.textPrimary }]}
+              >
+                Hashtags
+              </Text>
+              {selectedHashtags.length > 0 ? (
+                <View style={styles.hashtagPreview}>
+                  {selectedHashtags.map((tag) => (
+                    <Pressable
+                      key={tag.toLowerCase()}
+                      onPress={() =>
+                        setSelectedHashtags((current) =>
+                          current.filter(
+                            (item) => item.toLowerCase() !== tag.toLowerCase(),
+                          ),
+                        )
+                      }
                       style={[
-                        styles.smallPersonChipText,
-                        { color: colors.primary },
+                        styles.chip,
+                        {
+                          backgroundColor: colors.disabledBackground,
+                          borderColor: colors.border,
+                        },
                       ]}
                     >
-                      {person.display_name || person.username || "1Go User"}
-                    </Text>
-                    <Ionicons
-                      name="close-circle"
-                      size={15}
-                      color={colors.textSecondary}
-                    />
-                  </Pressable>
-                ))}
-              </View>
-            )}
-            <TextInput
-              value={tagSearch}
-              onChangeText={setTagSearch}
-              autoCapitalize="none"
-              autoCorrect={false}
-              placeholder="Search people to tag"
-              placeholderTextColor={colors.textSecondary}
-              style={[
-                styles.hashtagInput,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.border,
-                  color: colors.textPrimary,
-                },
-              ]}
-            />
-            {tagSearch.trim().length > 0 && (
-              <View
+                      <Text
+                        style={[styles.chipText, { color: colors.primary }]}
+                      >
+                        #{tag}
+                      </Text>
+                      <Ionicons
+                        name="close-circle"
+                        size={14}
+                        color={colors.textSecondary}
+                        style={{ marginLeft: 4 }}
+                      />
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
+              <TextInput
+                value={hashtagInputValue}
+                onChangeText={(value) => {
+                  setHashtagInputValue(value);
+                  setHashtagSearch(value);
+                }}
+                onSubmitEditing={commitHashtagInput}
+                returnKeyType="done"
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="Type a hashtag (optional)"
+                placeholderTextColor={colors.textSecondary}
+                editable={selectedHashtags.length < MAX_HASHTAGS}
                 style={[
-                  styles.suggestionPanel,
+                  styles.hashtagInput,
                   {
                     backgroundColor: colors.surface,
                     borderColor: colors.border,
-                    marginTop: 8,
+                    color: colors.textPrimary,
                   },
                 ]}
+              />
+              <Text
+                style={[styles.helperText, { color: colors.textSecondary }]}
               >
-                <View style={styles.suggestionHeader}>
-                  <Text
-                    style={[
-                      styles.suggestionHeaderText,
-                      { color: colors.textSecondary },
-                    ]}
-                  >
-                    People you can tag
-                  </Text>
-                  {tagLoading && (
-                    <ActivityIndicator size="small" color={colors.primary} />
+                Type any hashtag you want. Suggestions are optional; press Done
+                to add it here, or include hashtags directly in your caption.
+              </Text>
+              {hashtagSearch.trim().length > 0 ? (
+                <View
+                  style={[
+                    styles.suggestionPanel,
+                    {
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                      marginTop: 8,
+                    },
+                  ]}
+                >
+                  <View style={styles.suggestionHeader}>
+                    <Text
+                      style={[
+                        styles.suggestionHeaderText,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      Hashtag suggestions
+                    </Text>
+                    {hashtagLoading ? (
+                      <ActivityIndicator size="small" color={colors.primary} />
+                    ) : null}
+                  </View>
+                  {!hashtagLoading && hashtagSuggestions.length === 0 ? (
+                    <Text
+                      style={[
+                        styles.helperText,
+                        { color: colors.textSecondary, margin: 12 },
+                      ]}
+                    >
+                      No matching hashtag suggestions. You can still use the
+                      hashtag you typed.
+                    </Text>
+                  ) : (
+                    hashtagSuggestions.map((tag) => (
+                      <Pressable
+                        key={tag}
+                        onPress={() => {
+                          setSelectedHashtags((current) =>
+                            current.length >= MAX_HASHTAGS ||
+                            current.some(
+                              (item) =>
+                                item.toLowerCase() === tag.toLowerCase(),
+                            )
+                              ? current
+                              : [...current, tag],
+                          );
+                          setHashtagInputValue("");
+                          setHashtagSearch("");
+                          setHashtagSuggestions([]);
+                        }}
+                        style={styles.suggestionRow}
+                      >
+                        <View
+                          style={[
+                            styles.smallPersonChip,
+                            {
+                              backgroundColor: colors.disabledBackground,
+                              borderColor: colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.smallPersonChipText,
+                              { color: colors.primary },
+                            ]}
+                          >
+                            #{tag}
+                          </Text>
+                        </View>
+                        <View style={{ flex: 1 }} />
+                        <Ionicons
+                          name="add-circle-outline"
+                          size={19}
+                          color={colors.primary}
+                        />
+                      </Pressable>
+                    ))
                   )}
                 </View>
-                {!tagLoading && tagSuggestions.length === 0 ? (
-                  <Text
-                    style={[
-                      styles.helperText,
-                      { color: colors.textSecondary, margin: 12 },
-                    ]}
-                  >
-                    No eligible people found. Tag preferences are respected.
-                  </Text>
-                ) : (
-                  tagSuggestions.map((person) => (
-                    <Pressable
-                      key={person.user_id}
-                      onPress={() => addTag(person)}
-                      style={styles.suggestionRow}
-                    >
-                      <SuggestionAvatar
-                        photoPath={person.profile_photo_url}
-                        colors={colors}
-                      />
-                      <View style={styles.suggestionPersonText}>
+              ) : null}
+            </View>
+          ) : null}
+
+          {!isOriginalReshare ? (
+            <>
+              <View style={styles.section}>
+                <Text
+                  style={[styles.sectionTitle, { color: colors.textPrimary }]}
+                >
+                  Tag people
+                </Text>
+                <Text
+                  style={[styles.helperText, { color: colors.textSecondary }]}
+                >
+                  Add people who appear in or are part of this post. Their
+                  account settings control who can tag them.
+                </Text>
+                {selectedTags.length > 0 && (
+                  <View style={styles.selectedPeopleLine}>
+                    {selectedTags.map((person) => (
+                      <Pressable
+                        key={person.user_id}
+                        onPress={() =>
+                          setSelectedTags((current) =>
+                            current.filter(
+                              (item) => item.user_id !== person.user_id,
+                            ),
+                          )
+                        }
+                        style={[
+                          styles.smallPersonChip,
+                          {
+                            backgroundColor: colors.disabledBackground,
+                            borderColor: colors.border,
+                          },
+                        ]}
+                      >
                         <Text
-                          numberOfLines={1}
                           style={[
-                            styles.suggestionName,
-                            { color: colors.textPrimary },
+                            styles.smallPersonChipText,
+                            { color: colors.primary },
                           ]}
                         >
                           {person.display_name || person.username || "1Go User"}
                         </Text>
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            styles.suggestionUsername,
-                            { color: colors.textSecondary },
-                          ]}
-                        >
-                          @{person.username || "user"}
-                        </Text>
-                      </View>
-                      <Ionicons
-                        name="person-add-outline"
-                        size={18}
-                        color={colors.primary}
-                      />
-                    </Pressable>
-                  ))
+                        <Ionicons
+                          name="close-circle"
+                          size={15}
+                          color={colors.textSecondary}
+                        />
+                      </Pressable>
+                    ))}
+                  </View>
                 )}
-              </View>
-            )}
-          </View>
-
-          <View style={styles.section}>
-            <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
-              Photos, videos and voice notes
-            </Text>
-            <Text style={[styles.helperText, { color: colors.textSecondary }]}>
-              Add pictures, videos and voice notes in any order. You can publish
-              a voice note on its own or combine it with pictures and videos.
-            </Text>
-
-            <View style={styles.mediaButtons}>
-              <Pressable
-                onPress={() => pickMedia("image")}
-                disabled={
-                  posting ||
-                  recorderState.isRecording ||
-                  audioRecorder.isRecording ||
-                  recordingBusy
-                }
-                style={[
-                  styles.mediaActionButton,
-                  {
-                    backgroundColor: colors.disabledBackground,
-                    borderColor: colors.border,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name="image-outline"
-                  size={21}
-                  color={colors.primary}
+                <TextInput
+                  value={tagSearch}
+                  onChangeText={setTagSearch}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder="Search people to tag"
+                  placeholderTextColor={colors.textSecondary}
+                  style={[
+                    styles.hashtagInput,
+                    {
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                      color: colors.textPrimary,
+                    },
+                  ]}
                 />
-                <Text
-                  style={[
-                    styles.mediaActionText,
-                    { color: colors.textPrimary },
-                  ]}
-                >
-                  Photos
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => pickMedia("video")}
-                disabled={
-                  posting ||
-                  recorderState.isRecording ||
-                  audioRecorder.isRecording ||
-                  recordingBusy
-                }
-                style={[
-                  styles.mediaActionButton,
-                  {
-                    backgroundColor: colors.disabledBackground,
-                    borderColor: colors.border,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name="videocam-outline"
-                  size={21}
-                  color={colors.primary}
-                />
-                <Text
-                  style={[
-                    styles.mediaActionText,
-                    { color: colors.textPrimary },
-                  ]}
-                >
-                  Videos
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={startVoiceRecording}
-                disabled={
-                  posting ||
-                  recordingBusy ||
-                  recorderState.isRecording ||
-                  audioRecorder.isRecording
-                }
-                style={[
-                  styles.mediaActionButton,
-                  {
-                    backgroundColor: colors.disabledBackground,
-                    borderColor: colors.border,
-                  },
-                ]}
-              >
-                {recordingBusy && !recorderState.isRecording ? (
-                  <ActivityIndicator size="small" color={colors.primary} />
-                ) : (
-                  <Ionicons
-                    name="mic-outline"
-                    size={21}
-                    color={colors.primary}
-                  />
-                )}
-                <Text
-                  style={[
-                    styles.mediaActionText,
-                    { color: colors.textPrimary },
-                  ]}
-                >
-                  Voice note
-                </Text>
-              </Pressable>
-            </View>
-
-            {recorderState.isRecording && (
-              <View
-                style={[
-                  styles.recordingBar,
-                  {
-                    backgroundColor: colors.surface,
-                    borderColor: colors.border,
-                  },
-                ]}
-              >
-                <View style={styles.recordingIndicator} />
-                <View style={styles.recordingTextWrap}>
-                  <Text
-                    style={[
-                      styles.recordingTitle,
-                      { color: colors.textPrimary },
-                    ]}
-                  >
-                    Recording voice note
-                  </Text>
-                  <Text
-                    style={[
-                      styles.recordingDuration,
-                      { color: colors.textSecondary },
-                    ]}
-                  >
-                    {formatAudioTime(recorderState.durationMillis)}
-                  </Text>
-                </View>
-                <Pressable
-                  onPress={() => void finishVoiceRecording(false)}
-                  disabled={recordingBusy}
-                  style={[
-                    styles.recordingAction,
-                    { backgroundColor: colors.disabledBackground },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.recordingActionText,
-                      { color: colors.textSecondary },
-                    ]}
-                  >
-                    Discard
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => void finishVoiceRecording(true)}
-                  disabled={recordingBusy}
-                  style={[
-                    styles.recordingAction,
-                    { backgroundColor: colors.primary },
-                  ]}
-                >
-                  <Text
-                    style={[styles.recordingActionText, { color: "#FFFFFF" }]}
-                  >
-                    Done
-                  </Text>
-                </Pressable>
-              </View>
-            )}
-
-            {media.length > 0 && (
-              <View style={styles.previewGrid}>
-                {media.map((item, index) => (
+                {tagSearch.trim().length > 0 && (
                   <View
-                    key={`${item.uri}-${index}`}
                     style={[
-                      styles.previewItem,
-                      item.mediaType === "audio" && {
-                        width: Math.min(width - horizontalPadding * 2, 270),
-                        height: 82,
+                      styles.suggestionPanel,
+                      {
                         backgroundColor: colors.surface,
                         borderColor: colors.border,
-                        borderWidth: 1,
+                        marginTop: 8,
                       },
                     ]}
                   >
-                    {item.mediaType === "image" ? (
-                      <Image
-                        source={{ uri: item.uri }}
-                        style={styles.previewImage}
-                      />
-                    ) : item.mediaType === "video" ? (
-                      <View style={styles.videoPreview}>
-                        <Ionicons
-                          name="play-circle"
-                          size={34}
-                          color="#FFFFFF"
+                    <View style={styles.suggestionHeader}>
+                      <Text
+                        style={[
+                          styles.suggestionHeaderText,
+                          { color: colors.textSecondary },
+                        ]}
+                      >
+                        {/^@+$/.test(tagSearch.trim())
+                          ? "People connected to you"
+                          : "People you can tag"}
+                      </Text>
+                      {tagLoading && (
+                        <ActivityIndicator
+                          size="small"
+                          color={colors.primary}
                         />
-                        <Text style={styles.videoPreviewText}>Video</Text>
-                      </View>
+                      )}
+                    </View>
+
+                    {!tagLoading && tagSearchError ? (
+                      <Text
+                        style={[
+                          styles.helperText,
+                          { color: colors.textSecondary, margin: 12 },
+                        ]}
+                      >
+                        People suggestions could not be loaded. Check your
+                        connection and try again.
+                      </Text>
+                    ) : /^@+$/.test(tagSearch.trim()) ? (
+                      tagFollowSuggestions.length === 0 && !tagLoading ? (
+                        <Text
+                          style={[
+                            styles.helperText,
+                            { color: colors.textSecondary, margin: 12 },
+                          ]}
+                        >
+                          No eligible followers or followed people found. Type a
+                          name or username after @ to search across 1Go.
+                        </Text>
+                      ) : (
+                        <>
+                          {tagFollowSuggestions.some(
+                            (person) =>
+                              person.relationship_group === "following",
+                          ) ? (
+                            <>
+                              <Text
+                                style={[
+                                  styles.tagSuggestionGroupTitle,
+                                  { color: colors.textSecondary },
+                                ]}
+                              >
+                                People you follow
+                              </Text>
+                              {tagFollowSuggestions
+                                .filter(
+                                  (person) =>
+                                    person.relationship_group === "following",
+                                )
+                                .map((person) => (
+                                  <Pressable
+                                    key={person.user_id}
+                                    onPress={() => addTag(person)}
+                                    style={styles.suggestionRow}
+                                  >
+                                    <SuggestionAvatar
+                                      photoPath={person.profile_photo_url}
+                                      colors={colors}
+                                    />
+                                    <View style={styles.suggestionPersonText}>
+                                      <Text
+                                        numberOfLines={1}
+                                        style={[
+                                          styles.suggestionName,
+                                          { color: colors.textPrimary },
+                                        ]}
+                                      >
+                                        {person.display_name ||
+                                          person.username ||
+                                          "1Go User"}
+                                      </Text>
+                                      <Text
+                                        numberOfLines={1}
+                                        style={[
+                                          styles.suggestionUsername,
+                                          { color: colors.textSecondary },
+                                        ]}
+                                      >
+                                        @{person.username || "user"}
+                                      </Text>
+                                    </View>
+                                    <Ionicons
+                                      name="person-add-outline"
+                                      size={18}
+                                      color={colors.primary}
+                                    />
+                                  </Pressable>
+                                ))}
+                            </>
+                          ) : null}
+                          {tagFollowSuggestions.some(
+                            (person) =>
+                              person.relationship_group === "follower",
+                          ) ? (
+                            <>
+                              <Text
+                                style={[
+                                  styles.tagSuggestionGroupTitle,
+                                  { color: colors.textSecondary },
+                                ]}
+                              >
+                                People following you
+                              </Text>
+                              {tagFollowSuggestions
+                                .filter(
+                                  (person) =>
+                                    person.relationship_group === "follower",
+                                )
+                                .map((person) => (
+                                  <Pressable
+                                    key={person.user_id}
+                                    onPress={() => addTag(person)}
+                                    style={styles.suggestionRow}
+                                  >
+                                    <SuggestionAvatar
+                                      photoPath={person.profile_photo_url}
+                                      colors={colors}
+                                    />
+                                    <View style={styles.suggestionPersonText}>
+                                      <Text
+                                        numberOfLines={1}
+                                        style={[
+                                          styles.suggestionName,
+                                          { color: colors.textPrimary },
+                                        ]}
+                                      >
+                                        {person.display_name ||
+                                          person.username ||
+                                          "1Go User"}
+                                      </Text>
+                                      <Text
+                                        numberOfLines={1}
+                                        style={[
+                                          styles.suggestionUsername,
+                                          { color: colors.textSecondary },
+                                        ]}
+                                      >
+                                        @{person.username || "user"}
+                                      </Text>
+                                    </View>
+                                    <Ionicons
+                                      name="person-add-outline"
+                                      size={18}
+                                      color={colors.primary}
+                                    />
+                                  </Pressable>
+                                ))}
+                            </>
+                          ) : null}
+                          {tagFollowHasMore ? (
+                            <Pressable
+                              onPress={loadMoreTagFollowSuggestions}
+                              disabled={tagFollowLoadingMore}
+                              style={styles.tagLoadMoreButton}
+                            >
+                              {tagFollowLoadingMore ? (
+                                <ActivityIndicator
+                                  size="small"
+                                  color={colors.primary}
+                                />
+                              ) : (
+                                <Text
+                                  style={[
+                                    styles.tagLoadMoreText,
+                                    { color: colors.primary },
+                                  ]}
+                                >
+                                  Load more
+                                </Text>
+                              )}
+                            </Pressable>
+                          ) : null}
+                        </>
+                      )
+                    ) : !tagLoading && tagSuggestions.length === 0 ? (
+                      <Text
+                        style={[
+                          styles.helperText,
+                          { color: colors.textSecondary, margin: 12 },
+                        ]}
+                      >
+                        No eligible people found. Tag preferences are respected.
+                      </Text>
                     ) : (
-                      <AudioAttachmentPreview
-                        uri={item.uri}
-                        durationMs={item.durationMs}
-                        colors={colors}
+                      tagSuggestions.map((person) => (
+                        <Pressable
+                          key={person.user_id}
+                          onPress={() => addTag(person)}
+                          style={styles.suggestionRow}
+                        >
+                          <SuggestionAvatar
+                            photoPath={person.profile_photo_url}
+                            colors={colors}
+                          />
+                          <View style={styles.suggestionPersonText}>
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.suggestionName,
+                                { color: colors.textPrimary },
+                              ]}
+                            >
+                              {person.display_name ||
+                                person.username ||
+                                "1Go User"}
+                            </Text>
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.suggestionUsername,
+                                { color: colors.textSecondary },
+                              ]}
+                            >
+                              @{person.username || "user"}
+                            </Text>
+                          </View>
+                          <Ionicons
+                            name="person-add-outline"
+                            size={18}
+                            color={colors.primary}
+                          />
+                        </Pressable>
+                      ))
+                    )}
+                  </View>
+                )}
+              </View>
+
+              <View style={styles.section}>
+                <Text
+                  style={[styles.sectionTitle, { color: colors.textPrimary }]}
+                >
+                  Photos, videos and voice notes
+                </Text>
+                <Text
+                  style={[styles.helperText, { color: colors.textSecondary }]}
+                >
+                  Add pictures, videos and voice notes in any order. You can
+                  publish a voice note on its own or combine it with pictures
+                  and videos.
+                </Text>
+
+                <View style={styles.mediaButtons}>
+                  <Pressable
+                    onPress={() => pickMedia("image")}
+                    disabled={
+                      posting ||
+                      recorderState.isRecording ||
+                      audioRecorder.isRecording ||
+                      recordingBusy
+                    }
+                    style={[
+                      styles.mediaActionButton,
+                      {
+                        backgroundColor: colors.disabledBackground,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="image-outline"
+                      size={21}
+                      color={colors.primary}
+                    />
+                    <Text
+                      style={[
+                        styles.mediaActionText,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Photos
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={() => pickMedia("video")}
+                    disabled={
+                      posting ||
+                      recorderState.isRecording ||
+                      audioRecorder.isRecording ||
+                      recordingBusy
+                    }
+                    style={[
+                      styles.mediaActionButton,
+                      {
+                        backgroundColor: colors.disabledBackground,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="videocam-outline"
+                      size={21}
+                      color={colors.primary}
+                    />
+                    <Text
+                      style={[
+                        styles.mediaActionText,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Videos
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={startVoiceRecording}
+                    disabled={
+                      posting ||
+                      recordingBusy ||
+                      recorderState.isRecording ||
+                      audioRecorder.isRecording
+                    }
+                    style={[
+                      styles.mediaActionButton,
+                      {
+                        backgroundColor: colors.disabledBackground,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    {recordingBusy && !recorderState.isRecording ? (
+                      <ActivityIndicator size="small" color={colors.primary} />
+                    ) : (
+                      <Ionicons
+                        name="mic-outline"
+                        size={21}
+                        color={colors.primary}
                       />
                     )}
-                    <View style={styles.orderBadge}>
-                      <Text style={styles.orderBadgeText}>{index + 1}</Text>
+                    <Text
+                      style={[
+                        styles.mediaActionText,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Voice note
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {recorderState.isRecording && (
+                  <View
+                    style={[
+                      styles.recordingBar,
+                      {
+                        backgroundColor: colors.surface,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={styles.recordingIndicator} />
+                    <View style={styles.recordingTextWrap}>
+                      <Text
+                        style={[
+                          styles.recordingTitle,
+                          { color: colors.textPrimary },
+                        ]}
+                      >
+                        Recording voice note
+                      </Text>
+                      <Text
+                        style={[
+                          styles.recordingDuration,
+                          { color: colors.textSecondary },
+                        ]}
+                      >
+                        {formatAudioTime(recorderState.durationMillis)}
+                      </Text>
                     </View>
                     <Pressable
-                      onPress={() =>
-                        setMedia((current) =>
-                          current.filter(
-                            (_, mediaIndex) => mediaIndex !== index,
-                          ),
-                        )
-                      }
-                      style={styles.removeMedia}
+                      onPress={() => void finishVoiceRecording(false)}
+                      disabled={recordingBusy}
+                      style={[
+                        styles.recordingAction,
+                        { backgroundColor: colors.disabledBackground },
+                      ]}
                     >
-                      <Ionicons name="close" size={17} color="#FFFFFF" />
+                      <Text
+                        style={[
+                          styles.recordingActionText,
+                          { color: colors.textSecondary },
+                        ]}
+                      >
+                        Discard
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void finishVoiceRecording(true)}
+                      disabled={recordingBusy}
+                      style={[
+                        styles.recordingAction,
+                        { backgroundColor: colors.primary },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.recordingActionText,
+                          { color: "#FFFFFF" },
+                        ]}
+                      >
+                        Done
+                      </Text>
                     </Pressable>
                   </View>
-                ))}
+                )}
+
+                {media.length > 0 && (
+                  <View style={styles.previewGrid}>
+                    {media.map((item, index) => (
+                      <View
+                        key={`${item.uri}-${index}`}
+                        style={[
+                          styles.previewItem,
+                          item.mediaType === "audio" && {
+                            width: Math.min(width - horizontalPadding * 2, 270),
+                            height: 82,
+                            backgroundColor: colors.surface,
+                            borderColor: colors.border,
+                            borderWidth: 1,
+                          },
+                        ]}
+                      >
+                        {item.mediaType === "image" ? (
+                          <Image
+                            source={{ uri: item.uri }}
+                            style={styles.previewImage}
+                          />
+                        ) : item.mediaType === "video" ? (
+                          <View style={styles.videoPreview}>
+                            <Ionicons
+                              name="play-circle"
+                              size={34}
+                              color="#FFFFFF"
+                            />
+                            <Text style={styles.videoPreviewText}>Video</Text>
+                          </View>
+                        ) : (
+                          <AudioAttachmentPreview
+                            uri={item.uri}
+                            durationMs={item.durationMs}
+                            colors={colors}
+                          />
+                        )}
+                        <View style={styles.orderBadge}>
+                          <Text style={styles.orderBadgeText}>{index + 1}</Text>
+                        </View>
+                        <Pressable
+                          onPress={() =>
+                            setMedia((current) =>
+                              current.filter(
+                                (_, mediaIndex) => mediaIndex !== index,
+                              ),
+                            )
+                          }
+                          style={styles.removeMedia}
+                        >
+                          <Ionicons name="close" size={17} color="#FFFFFF" />
+                        </Pressable>
+                      </View>
+                    ))}
+                  </View>
+                )}
               </View>
-            )}
-          </View>
 
-          <View style={styles.section}>
-            <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
-              Add a topic
-            </Text>
+              <View style={styles.section}>
+                <Text
+                  style={[styles.sectionTitle, { color: colors.textPrimary }]}
+                >
+                  Add a topic
+                </Text>
 
-            {loadingOptions ? (
-              <ActivityIndicator color={colors.primary} style={styles.loader} />
-            ) : topics.length ? (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.horizontalOptions}
-              >
-                {topics.map((topic) => {
-                  const selected = selectedTopic?.id === topic.id;
-                  return (
-                    <Pressable
-                      key={topic.id}
-                      onPress={() => setSelectedTopic(selected ? null : topic)}
-                      style={[
-                        styles.chip,
-                        {
-                          backgroundColor: selected
-                            ? colors.primary
-                            : colors.disabledBackground,
-                          borderColor: selected
-                            ? colors.primary
-                            : colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
+                {loadingOptions ? (
+                  <ActivityIndicator
+                    color={colors.primary}
+                    style={styles.loader}
+                  />
+                ) : topics.length ? (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.horizontalOptions}
+                  >
+                    {topics.map((topic) => {
+                      const selected = selectedTopic?.id === topic.id;
+                      return (
+                        <Pressable
+                          key={topic.id}
+                          onPress={() =>
+                            setSelectedTopic(selected ? null : topic)
+                          }
+                          style={[
+                            styles.chip,
+                            {
+                              backgroundColor: selected
+                                ? colors.primary
+                                : colors.disabledBackground,
+                              borderColor: selected
+                                ? colors.primary
+                                : colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.chipText,
+                              {
+                                color: selected
+                                  ? "#FFFFFF"
+                                  : colors.textSecondary,
+                              },
+                            ]}
+                          >
+                            {topic.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                ) : (
+                  <Text
+                    style={[styles.helperText, { color: colors.textSecondary }]}
+                  >
+                    No topics are available yet.
+                  </Text>
+                )}
+              </View>
+
+              <View style={styles.section}>
+                <Text
+                  style={[styles.sectionTitle, { color: colors.textPrimary }]}
+                >
+                  Connect to a room
+                </Text>
+
+                {loadingOptions ? (
+                  <ActivityIndicator
+                    color={colors.primary}
+                    style={styles.loader}
+                  />
+                ) : visibleRooms.length || resharePostId ? (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.horizontalOptions}
+                  >
+                    {resharePostId ? (
+                      <Pressable
+                        onPress={() => setSelectedRoom(null)}
                         style={[
-                          styles.chipText,
+                          styles.roomChip,
                           {
-                            color: selected ? "#FFFFFF" : colors.textSecondary,
+                            backgroundColor: !selectedRoom
+                              ? colors.primary
+                              : colors.surface,
+                            borderColor: !selectedRoom
+                              ? colors.primary
+                              : colors.border,
                           },
                         ]}
                       >
-                        {topic.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            ) : (
-              <Text
-                style={[styles.helperText, { color: colors.textSecondary }]}
-              >
-                No topics are available yet.
-              </Text>
-            )}
-          </View>
-
-          <View style={styles.section}>
-            <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
-              Connect to a room
-            </Text>
-
-            {loadingOptions ? (
-              <ActivityIndicator color={colors.primary} style={styles.loader} />
-            ) : rooms.length ? (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.horizontalOptions}
-              >
-                {rooms.map((room) => {
-                  const selected = selectedRoom?.id === room.id;
-                  return (
-                    <Pressable
-                      key={room.id}
-                      onPress={() => setSelectedRoom(selected ? null : room)}
-                      style={[
-                        styles.roomChip,
-                        {
-                          backgroundColor: selected
-                            ? colors.primary
-                            : colors.surface,
-                          borderColor: selected
-                            ? colors.primary
-                            : colors.border,
-                        },
-                      ]}
-                    >
-                      <Ionicons
-                        name="radio-outline"
-                        size={17}
-                        color={selected ? "#FFFFFF" : colors.primary}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.roomChipText,
-                          {
-                            color: selected ? "#FFFFFF" : colors.textPrimary,
-                          },
-                        ]}
-                      >
-                        {room.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            ) : (
-              <Text
-                style={[styles.helperText, { color: colors.textSecondary }]}
-              >
-                Join a room first to attach a post to one.
-              </Text>
-            )}
-          </View>
-
+                        <Ionicons
+                          name="close-circle-outline"
+                          size={17}
+                          color={
+                            !selectedRoom ? "#FFFFFF" : colors.textSecondary
+                          }
+                        />
+                        <Text
+                          style={[
+                            styles.roomChipText,
+                            {
+                              color: !selectedRoom
+                                ? "#FFFFFF"
+                                : colors.textPrimary,
+                            },
+                          ]}
+                        >
+                          No room
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {visibleRooms.map((room) => {
+                      const selected = selectedRoom?.id === room.id;
+                      return (
+                        <Pressable
+                          key={room.id}
+                          onPress={() =>
+                            setSelectedRoom(selected ? null : room)
+                          }
+                          style={[
+                            styles.roomChip,
+                            {
+                              backgroundColor: selected
+                                ? colors.primary
+                                : colors.surface,
+                              borderColor: selected
+                                ? colors.primary
+                                : colors.border,
+                            },
+                          ]}
+                        >
+                          <RoomOptionThumbnail
+                            uri={room.imageUrl ?? null}
+                            selected={selected}
+                            colors={colors}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.roomChipText,
+                              {
+                                color: selected
+                                  ? "#FFFFFF"
+                                  : colors.textPrimary,
+                              },
+                            ]}
+                          >
+                            {room.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                ) : (
+                  <Text
+                    style={[styles.helperText, { color: colors.textSecondary }]}
+                  >
+                    Join a room first to attach a post to one.
+                  </Text>
+                )}
+              </View>
+            </>
+          ) : null}
           <View style={{ height: 24 }} />
         </ScrollView>
       </KeyboardAvoidingView>
@@ -2012,6 +4170,19 @@ const styles = StyleSheet.create({
   },
   section: { paddingVertical: 17 },
   sectionTitle: { fontSize: 15.5, fontWeight: "800" },
+  tagSuggestionGroupTitle: {
+    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 5,
+    fontSize: 11.5,
+    fontWeight: "800",
+  },
+  tagLoadMoreButton: {
+    minHeight: 42,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  tagLoadMoreText: { fontSize: 12.5, fontWeight: "800" },
   mediaButtons: {
     flexDirection: "row",
     gap: 12,
@@ -2214,6 +4385,16 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 7,
+  },
+  roomChipAvatar: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    overflow: "hidden",
+  },
+  roomChipAvatarFallback: {
+    alignItems: "center",
+    justifyContent: "center",
   },
   roomChipText: { fontSize: 13.5, fontWeight: "700", flexShrink: 1 },
   helperText: { marginTop: 10, fontSize: 13, lineHeight: 18 },

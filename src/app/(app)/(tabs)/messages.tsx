@@ -5,12 +5,14 @@ import React, {
   useRef,
   useState,
 } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import {
   Alert,
   Animated,
   BackHandler,
   Image,
+  LayoutAnimation,
   PanResponder,
   Pressable,
   RefreshControl,
@@ -19,6 +21,8 @@ import {
   Text,
   TextInput,
   ToastAndroid,
+  UIManager,
+  Platform,
   useColorScheme,
   useWindowDimensions,
   View,
@@ -45,6 +49,12 @@ const MESSAGE_META_SEPARATOR = "\u2063";
 const CENTER_CACHE_TTL = 30 * 1000;
 
 const CONVERSATION_PREFERENCES_TABLE = "conversation_preferences";
+const PRIVATE_DRAFT_STORAGE_PREFIX = "1GO_PRIVATE_DRAFT:";
+const ROOM_DRAFT_STORAGE_PREFIX = "1GO_ROOM_DRAFT:";
+
+if (Platform.OS === "android") {
+  (UIManager as any).setLayoutAnimationEnabledExperimental?.(true);
+}
 
 const LIVE_WINDOW_MS = 5 * 60 * 1000;
 const LIVE_RECENT_WINDOW_MS = 60 * 1000;
@@ -128,6 +138,7 @@ type RoomConversation = {
   lastActivity: number;
   unread: number;
   people: number;
+  maxParticipants: number | null;
   messageCount: number;
   status: "Live now" | "Upcoming" | "Active";
   isLive: boolean;
@@ -144,6 +155,7 @@ type SuggestedRoom = {
   description: string;
   imageUrl: string | null;
   people: string;
+  maxParticipants: number | null;
   status: "Live now" | "Starting soon" | "Active";
   category: string;
   categoryId: string | null;
@@ -171,6 +183,21 @@ type ForwardPayload = {
   messageType: string;
   messageBody: string | null;
   mediaPath: string | null;
+  sourceType?: "room" | "private";
+  sourceBucket?: string;
+  sourceRoomId?: string | null;
+  sourceRoomName?: string | null;
+  sourceRoomImageUrl?: string | null;
+  sourceChatId?: string | null;
+  sourceChatName?: string | null;
+  sourceSenderId?: string | null;
+  sourceSenderName?: string | null;
+  attachmentKind?: "document" | "location" | null;
+  attachmentMetadata?: DynamicRecord | null;
+  messageMeta?: DynamicRecord | null;
+  audioDurationMs?: number | null;
+  isAnonymous?: boolean;
+  viewOnce?: boolean;
 };
 
 type ForwardDestination =
@@ -184,6 +211,44 @@ type ForwardDestination =
       id: string;
       label: string;
     };
+
+type ShareRoomPayload = {
+  id: string;
+  name: string;
+  description: string;
+  imageUrl: string | null;
+  people: number;
+};
+
+function decodeShareRoomPayload(
+  value: string | undefined,
+): ShareRoomPayload | null {
+  if (!value) return null;
+  try {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      parsed = JSON.parse(decodeURIComponent(value));
+    }
+    if (
+      !parsed ||
+      typeof parsed.id !== "string" ||
+      typeof parsed.name !== "string"
+    )
+      return null;
+    return {
+      id: parsed.id,
+      name: parsed.name,
+      description:
+        typeof parsed.description === "string" ? parsed.description : "",
+      imageUrl: typeof parsed.imageUrl === "string" ? parsed.imageUrl : null,
+      people: Math.max(0, Number(parsed.people || 0) || 0),
+    };
+  } catch {
+    return null;
+  }
+}
 
 type RoomThumbnailWithFallbackProps = {
   imageUrl: string | null;
@@ -399,6 +464,9 @@ function getMessageBody(record: DynamicRecord): string {
   );
 }
 
+const SHARED_POST_MESSAGE_PREFIX = "\u20631GO_SHARED_POST:";
+const SHARED_ROOM_MESSAGE_PREFIX = "\u20631GO_SHARED_ROOM:";
+
 function decodeMessageBody(value: string | null): {
   body: string | null;
   replyToId: string | null;
@@ -409,6 +477,9 @@ function decodeMessageBody(value: string | null): {
   }[];
   kind: string | null;
   payload: DynamicRecord | null;
+  editedAt: string | null;
+  isAnonymous: boolean;
+  forwardedFrom: DynamicRecord | null;
 } {
   const emptyDecoded = {
     body: null,
@@ -416,6 +487,9 @@ function decodeMessageBody(value: string | null): {
     mentions: [],
     kind: null,
     payload: null,
+    editedAt: null,
+    isAnonymous: false,
+    forwardedFrom: null,
   };
 
   if (typeof value !== "string") {
@@ -444,6 +518,9 @@ function decodeMessageBody(value: string | null): {
       mentions: [],
       kind: null,
       payload: null,
+      editedAt: null,
+      isAnonymous: false,
+      forwardedFrom: null,
     };
   }
 
@@ -482,6 +559,12 @@ function decodeMessageBody(value: string | null): {
           : null,
       payload:
         isPrivateMeta && isRecord(metadata?.payload) ? metadata.payload : null,
+      editedAt:
+        typeof metadata?.editedAt === "string" ? metadata.editedAt : null,
+      isAnonymous: Boolean(metadata?.isAnonymous),
+      forwardedFrom: isRecord(metadata?.forwardedFrom)
+        ? metadata.forwardedFrom
+        : null,
     };
   } catch {
     // If legacy or malformed metadata is encountered, hide the internal
@@ -495,6 +578,9 @@ function decodeMessageBody(value: string | null): {
       mentions: [],
       kind: null,
       payload: null,
+      editedAt: null,
+      isAnonymous: false,
+      forwardedFrom: null,
     };
   }
 }
@@ -508,6 +594,16 @@ function getMessagePreview(
   }
 
   const messageType = getMessageType(record);
+  if (getString(record, ["deleted_at"])) {
+    const deletedLabel = "This message was deleted";
+    return senderLabel ? `${senderLabel}: ${deletedLabel}` : deletedLabel;
+  }
+
+  // Never reveal the payload or attachment type in the Messages list.
+  // Both sender and recipient receive the same generic View once preview.
+  if (getBoolean(record, ["view_once", "viewOnce"]) === true) {
+    return senderLabel ? `${senderLabel}: View once` : "View once";
+  }
   const decoded = decodeMessageBody(getMessageBody(record));
   const body = decoded.body?.trim() ?? "";
   const metaKind = decoded.kind?.toLowerCase();
@@ -522,7 +618,11 @@ function getMessagePreview(
 
   let preview = body;
 
-  if (metaKind === "document") {
+  if (messageType === "post" || body.startsWith(SHARED_POST_MESSAGE_PREFIX)) {
+    preview = "Shared a post";
+  } else if (body.startsWith(SHARED_ROOM_MESSAGE_PREFIX)) {
+    preview = "Shared a room";
+  } else if (metaKind === "document") {
     const documentName =
       getString(payload, ["name", "fileName", "filename", "title"]) ??
       (body && !/^document$/i.test(body) ? body : null);
@@ -656,23 +756,41 @@ async function loadRoomLiveMetrics(
   roomIds: string[],
 ): Promise<Map<string, boolean>> {
   const result = new Map<string, boolean>();
-
   if (roomIds.length === 0) return result;
 
+  const uniqueRoomIds = Array.from(new Set(roomIds.filter(Boolean)));
   const now = Date.now();
   const fiveMinuteCutoff = new Date(now - LIVE_WINDOW_MS).toISOString();
 
-  const { data, error } = await supabase
-    .from("room_messages")
-    .select("room_id, sender_id, created_at")
-    .in("room_id", roomIds)
-    .gte("created_at", fiveMinuteCutoff)
-    .is("deleted_at", null)
-    .order("created_at", { ascending: false })
-    .limit(Math.min(Math.max(roomIds.length * 60, 500), 5000));
+  const [messagesResult, roomCapacityResult] = await Promise.all([
+    supabase
+      .from("room_messages")
+      .select("room_id, sender_id, created_at")
+      .in("room_id", uniqueRoomIds)
+      .gte("created_at", fiveMinuteCutoff)
+      .is("deleted_at", null)
+      .order("created_at", { ascending: false })
+      .limit(Math.min(Math.max(uniqueRoomIds.length * 60, 500), 5000)),
+    supabase
+      .from("rooms")
+      .select("id,max_participants")
+      .in("id", uniqueRoomIds),
+  ]);
 
-  if (error) {
-    console.warn("[1Go Messages] Room live metrics unavailable:", error);
+  if (messagesResult.error) {
+    console.warn(
+      "[1Go Messages] Room live metrics unavailable:",
+      messagesResult.error,
+    );
+    return result;
+  }
+  if (roomCapacityResult.error) {
+    console.warn(
+      "[1Go Messages] Room capacity metrics unavailable:",
+      roomCapacityResult.error.message,
+    );
+    // Fail closed: do not advertise a room as LIVE when its join capacity
+    // cannot be verified.
     return result;
   }
 
@@ -680,14 +798,12 @@ async function loadRoomLiveMetrics(
     string,
     { timestamps: number[]; senders: Set<string> }
   >();
-
-  for (const raw of data ?? []) {
+  for (const raw of messagesResult.data ?? []) {
     if (!isRecord(raw)) continue;
     const roomId = getString(raw, ["room_id"]);
     const senderId = getString(raw, ["sender_id"]);
     const createdAt = getDateValue(raw, ["created_at"]);
     if (!roomId || !createdAt) continue;
-
     const bucket = byRoom.get(roomId) ?? {
       timestamps: [],
       senders: new Set<string>(),
@@ -697,28 +813,59 @@ async function loadRoomLiveMetrics(
     byRoom.set(roomId, bucket);
   }
 
-  for (const roomId of roomIds) {
+  const maxByRoom = new Map<string, number>();
+  for (const raw of roomCapacityResult.data ?? []) {
+    if (!isRecord(raw)) continue;
+    const roomId = getString(raw, ["id"]);
+    if (roomId) maxByRoom.set(roomId, getNumber(raw, ["max_participants"]));
+  }
+
+  // Room membership count is obtained from the same database RPC used by the
+  // room screens, so a full room never receives a LIVE badge.
+  const fullCapacityCounts = await Promise.all(
+    uniqueRoomIds
+      .filter((roomId) => (maxByRoom.get(roomId) ?? 0) > 0)
+      .map(async (roomId) => {
+        try {
+          const { data, error } = await (supabase as any).rpc(
+            "get_room_participant_count",
+            { p_room_id: roomId },
+          );
+          return [roomId, error ? Number.NaN : Number(data)] as const;
+        } catch {
+          return [roomId, Number.NaN] as const;
+        }
+      }),
+  );
+  const participantCountByRoom = new Map<string, number>(fullCapacityCounts);
+
+  for (const roomId of uniqueRoomIds) {
+    const maxParticipants = maxByRoom.get(roomId) ?? 0;
+    const participantCount = participantCountByRoom.get(roomId);
+    const hasCapacity =
+      maxParticipants <= 0 ||
+      (Number.isFinite(participantCount) &&
+        participantCount! < maxParticipants);
+    if (!hasCapacity) {
+      result.set(roomId, false);
+      continue;
+    }
+
     const bucket = byRoom.get(roomId);
     if (!bucket) {
       result.set(roomId, false);
       continue;
     }
-
-    const recentCutoff = now - LIVE_RECENT_WINDOW_MS;
     const messagesLastMinute = bucket.timestamps.filter(
-      (time) => time >= recentCutoff,
+      (time) => time >= now - LIVE_RECENT_WINDOW_MS,
     ).length;
-    const messagesLastFive = bucket.timestamps.length;
-    const uniqueUsersLastFive = bucket.senders.size;
-
     result.set(
       roomId,
-      messagesLastFive >= LIVE_MIN_MESSAGES_5M &&
-        uniqueUsersLastFive >= LIVE_MIN_UNIQUE_USERS_5M &&
+      bucket.timestamps.length >= LIVE_MIN_MESSAGES_5M &&
+        bucket.senders.size >= LIVE_MIN_UNIQUE_USERS_5M &&
         messagesLastMinute >= LIVE_MIN_MESSAGES_1M,
     );
   }
-
   return result;
 }
 
@@ -747,6 +894,32 @@ function getRouteParam(
   return Array.isArray(value) ? value[0] : value;
 }
 
+function stripForwardSourceMessageIds(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => stripForwardSourceMessageIds(entry));
+  }
+  if (!isRecord(value)) return value;
+
+  const sourceMessageIdKeys = new Set([
+    "forwardedfrommessageid",
+    "forwarded_from_message_id",
+    "sourcemessageid",
+    "source_message_id",
+    "messageid",
+    "message_id",
+    "roommessageid",
+    "room_message_id",
+    "privatemessageid",
+    "private_message_id",
+  ]);
+  const safe: DynamicRecord = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (sourceMessageIdKeys.has(key.toLowerCase())) continue;
+    safe[key] = stripForwardSourceMessageIds(child);
+  }
+  return safe;
+}
+
 function decodeForwardPayload(
   value: string | undefined,
 ): ForwardPayload | null {
@@ -769,6 +942,49 @@ function decodeForwardPayload(
         typeof decoded.messageBody === "string" ? decoded.messageBody : null,
       mediaPath:
         typeof decoded.mediaPath === "string" ? decoded.mediaPath : null,
+      sourceType: decoded.sourceType === "private" ? "private" : "room",
+      sourceBucket:
+        typeof decoded.sourceBucket === "string"
+          ? decoded.sourceBucket
+          : "room-media",
+      sourceRoomId:
+        typeof decoded.sourceRoomId === "string" ? decoded.sourceRoomId : null,
+      sourceRoomName:
+        typeof decoded.sourceRoomName === "string"
+          ? decoded.sourceRoomName
+          : null,
+      sourceRoomImageUrl:
+        typeof decoded.sourceRoomImageUrl === "string"
+          ? decoded.sourceRoomImageUrl
+          : null,
+      sourceChatId:
+        typeof decoded.sourceChatId === "string" ? decoded.sourceChatId : null,
+      sourceChatName:
+        typeof decoded.sourceChatName === "string"
+          ? decoded.sourceChatName
+          : null,
+      sourceSenderId:
+        typeof decoded.sourceSenderId === "string"
+          ? decoded.sourceSenderId
+          : null,
+      sourceSenderName:
+        typeof decoded.sourceSenderName === "string"
+          ? decoded.sourceSenderName
+          : null,
+      attachmentKind:
+        decoded.attachmentKind === "document" ||
+        decoded.attachmentKind === "location"
+          ? decoded.attachmentKind
+          : null,
+      attachmentMetadata: isRecord(decoded.attachmentMetadata)
+        ? decoded.attachmentMetadata
+        : null,
+      messageMeta: isRecord(decoded.messageMeta) ? decoded.messageMeta : null,
+      audioDurationMs: Number.isFinite(Number(decoded.audioDurationMs))
+        ? Number(decoded.audioDurationMs)
+        : null,
+      isAnonymous: Boolean(decoded.isAnonymous),
+      viewOnce: Boolean(decoded.viewOnce),
     };
   } catch {
     return null;
@@ -879,6 +1095,7 @@ export default function MessagesScreen() {
     tab?: string | string[];
     filter?: string | string[];
     forward?: string | string[];
+    shareRoom?: string | string[];
   }>();
 
   const [activeTab, setActiveTab] = useState<"all" | "rooms" | "messages">(
@@ -901,6 +1118,9 @@ export default function MessagesScreen() {
   const [privateMessages, setPrivateMessages] = useState<PrivateConversation[]>(
     [],
   );
+  const [draftPreviews, setDraftPreviews] = useState<Record<string, string>>(
+    {},
+  );
 
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -911,6 +1131,8 @@ export default function MessagesScreen() {
   const [forwardPayload, setForwardPayload] = useState<ForwardPayload | null>(
     null,
   );
+  const [shareRoomPayload, setShareRoomPayload] =
+    useState<ShareRoomPayload | null>(null);
   const [selectedForwardDestination, setSelectedForwardDestination] =
     useState<ForwardDestination | null>(null);
   const [forwarding, setForwarding] = useState(false);
@@ -918,6 +1140,45 @@ export default function MessagesScreen() {
   const horizontalPadding = Math.max(18, Math.min(26, width * 0.06));
 
   const currentUserId = session?.userId ?? null;
+
+  const refreshDraftPreviews = useCallback(async () => {
+    if (!currentUserId) {
+      setDraftPreviews({});
+      return;
+    }
+    try {
+      const allKeys = await AsyncStorage.getAllKeys();
+      const privatePrefix = `${PRIVATE_DRAFT_STORAGE_PREFIX}${currentUserId}:`;
+      const roomPrefix = `${ROOM_DRAFT_STORAGE_PREFIX}${currentUserId}:`;
+      const draftKeys = allKeys.filter(
+        (key) => key.startsWith(privatePrefix) || key.startsWith(roomPrefix),
+      );
+      if (!draftKeys.length) {
+        setDraftPreviews({});
+        return;
+      }
+      const pairs = await AsyncStorage.multiGet(draftKeys);
+      const next: Record<string, string> = {};
+      for (const [key, value] of pairs) {
+        if (!value?.trim()) continue;
+        if (key.startsWith(privatePrefix)) {
+          next[`message:${key.slice(privatePrefix.length)}`] = value;
+        } else if (key.startsWith(roomPrefix)) {
+          next[`room:${key.slice(roomPrefix.length)}`] = value;
+        }
+      }
+      setDraftPreviews(next);
+    } catch (error) {
+      console.warn("[1Go Messages] Draft previews unavailable:", error);
+    }
+  }, [currentUserId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void refreshDraftPreviews();
+      return undefined;
+    }, [refreshDraftPreviews]),
+  );
   const userIdRef = useRef<string | null>(currentUserId);
   const suggestedRoomRequestVersionRef = useRef(0);
   const joinedRoomIdsRef = useRef<Set<string>>(new Set());
@@ -1190,7 +1451,6 @@ export default function MessagesScreen() {
             .from("room_messages")
             .select("*")
             .in("room_id", roomIds)
-            .is("deleted_at", null)
             .order("created_at", { ascending: false })
             .limit(messageLimit),
           Promise.all(roomMetricPromises),
@@ -1291,8 +1551,18 @@ export default function MessagesScreen() {
           const senderProfile = latestSenderId
             ? profileMap.get(latestSenderId)
             : undefined;
-          const senderName =
-            latestSenderId === userId
+          const latestDecoded = latest
+            ? decodeMessageBody(getMessageBody(latest))
+            : null;
+          const latestIsAnonymous = Boolean(
+            getBoolean(latest ?? {}, ["is_anonymous", "isAnonymous"]) ||
+            latestDecoded?.isAnonymous,
+          );
+          const senderName = latestIsAnonymous
+            ? latestSenderId === userId
+              ? "You"
+              : "Anonymous"
+            : latestSenderId === userId
               ? "You"
               : getString(senderProfile ?? {}, [
                   "display_name",
@@ -1324,6 +1594,16 @@ export default function MessagesScreen() {
                 const senderId = getString(message, ["sender_id"]);
                 return senderId !== userId;
               }).length;
+          const hasUnreadMention = roomMessages.some((message) => {
+            const senderId = getString(message, ["sender_id"]);
+            const createdAt = getDateValue(message, ["created_at"]);
+            const isUnread = !readAt || createdAt > readAt;
+            return (
+              senderId !== userId &&
+              isUnread &&
+              getMentionState(message, userId)
+            );
+          });
 
           const isPresenting = (memberships ?? []).some(
             (membership) =>
@@ -1356,11 +1636,17 @@ export default function MessagesScreen() {
             people:
               roomMetrics.get(roomId)?.people ??
               getNumber(raw, ["current_participants", "participants"]),
+            maxParticipants:
+              getNumber(raw, [
+                "max_participants",
+                "participant_limit",
+                "max_members",
+              ]) || null,
             messageCount: roomMetrics.get(roomId)?.messageCount ?? 0,
             status: getRoomStatus(raw),
             isLive: liveMetrics.get(roomId) === true,
             isPresenting,
-            hasMention: getMentionState(latest, userId),
+            hasMention: hasUnreadMention,
             lastMessageIsOwn: latestSenderId === userId,
             lastMessageStatus: getMessageStatus(
               latest,
@@ -1615,6 +1901,21 @@ export default function MessagesScreen() {
         }
       }
 
+      const limitedCapacityRoomIds = candidateIds.filter((roomId) => {
+        const raw =
+          canonicalById.get(roomId) ?? candidateById.get(roomId) ?? {};
+        return (
+          getNumber(raw, [
+            "max_participants",
+            "participant_limit",
+            "max_members",
+          ]) > 0
+        );
+      });
+      const authoritativeParticipantCounts = await loadRoomParticipantCounts(
+        limitedCapacityRoomIds,
+      );
+
       const interestNameKeys = new Set<string>();
       if (interestNamesResult.error) {
         console.warn(
@@ -1752,12 +2053,35 @@ export default function MessagesScreen() {
             7,
             (previousMembership ? 1.5 : 0) + previousRoomMessages * 0.2,
           );
-          const participantCount =
+          const cachedParticipantCount =
             discoverParticipantCounts.get(roomId) ??
             getNumber(raw, ["current_participants", "participants"]);
+          const maxParticipants = getNumber(raw, [
+            "max_participants",
+            "participant_limit",
+            "max_members",
+          ]);
+          const measuredParticipantCount =
+            authoritativeParticipantCounts.get(roomId);
+          const participantCount =
+            maxParticipants > 0
+              ? measuredParticipantCount
+              : cachedParticipantCount;
+          // A full room, or a limited room whose member count cannot be
+          // verified, must not consume a suggestion slot.
+          if (
+            maxParticipants > 0 &&
+            (!Number.isFinite(participantCount) ||
+              participantCount! >= maxParticipants)
+          ) {
+            return null;
+          }
+          const safeParticipantCount = Number.isFinite(participantCount)
+            ? Number(participantCount)
+            : 0;
           const popularityScore = Math.min(
             5,
-            Math.log2(1 + Math.max(0, participantCount)),
+            Math.log2(1 + Math.max(0, safeParticipantCount)),
           );
           const createdAt = getDateValue(raw, ["created_at", "updated_at"]);
           const ageDays = createdAt
@@ -1784,7 +2108,7 @@ export default function MessagesScreen() {
             room: normalizedRoom,
             raw,
             score,
-            participantCount,
+            participantCount: safeParticipantCount,
           };
         })
         .filter(
@@ -1839,10 +2163,11 @@ export default function MessagesScreen() {
       const normalized: SuggestedRoom[] = selected.map((item) => ({
         ...item.room,
         imageUrl: imageMap.get(item.room.id) ?? null,
-        people: formatSuggestedPeopleCount(
-          item.participantCount ||
-            getNumber(item.raw, ["current_participants", "participants"]),
+        people: formatRoomOccupancy(
+          item.participantCount,
+          item.room.maxParticipants,
         ),
+        maxParticipants: item.room.maxParticipants,
         status: (liveMetrics.get(item.room.id)
           ? "Live now"
           : item.room.status === "Starting soon"
@@ -2270,6 +2595,7 @@ export default function MessagesScreen() {
   ========================================================== */
 
   const routeForwardValue = getRouteParam(params.forward);
+  const routeShareRoomValue = getRouteParam(params.shareRoom);
   const routeTabValue = getRouteParam(params.tab);
   const routeFilterValue = getRouteParam(params.filter);
 
@@ -2298,17 +2624,26 @@ export default function MessagesScreen() {
       setConversationFilter(routeFilterValue);
     }
 
-    if (routeForwardValue) {
+    if (routeShareRoomValue) {
+      const payload = decodeShareRoomPayload(routeShareRoomValue);
+      setShareRoomPayload(payload);
+      setForwardPayload(null);
+      setSelectedForwardDestination(null);
+      setActiveTab("all");
+      setConversationFilter("all");
+    } else if (routeForwardValue) {
       const payload = decodeForwardPayload(routeForwardValue);
       setForwardPayload(payload);
+      setShareRoomPayload(null);
       setSelectedForwardDestination(null);
       setActiveTab("all");
       setConversationFilter("all");
     } else {
       setForwardPayload(null);
+      setShareRoomPayload(null);
       setSelectedForwardDestination(null);
     }
-  }, [routeFilterValue, routeForwardValue, routeTabValue]);
+  }, [routeFilterValue, routeForwardValue, routeShareRoomValue, routeTabValue]);
 
   /* ==========================================================
      REALTIME MESSAGE CENTER
@@ -2404,7 +2739,9 @@ export default function MessagesScreen() {
                 unread: incomingFromOther
                   ? existing.unread + 1
                   : existing.unread,
-                hasMention: getMentionState(row, currentUser ?? ""),
+                hasMention:
+                  existing.hasMention ||
+                  getMentionState(row, currentUser ?? ""),
                 lastMessageIsOwn: senderId === currentUser,
                 lastMessageStatus: getMessageStatus(
                   row,
@@ -2508,7 +2845,7 @@ export default function MessagesScreen() {
                 ),
                 lastActivity: createdAt,
                 time: formatConversationTimestamp(createdAt),
-                hasMention: getMentionState(row, userId),
+                hasMention: existing.hasMention || getMentionState(row, userId),
                 lastMessageIsOwn: senderId === userId,
                 lastMessageStatus: getMessageStatus(row, senderId === userId),
                 searchText:
@@ -2832,6 +3169,7 @@ export default function MessagesScreen() {
           ? {
               ...room,
               unread: 0,
+              hasMention: false,
             }
           : room,
       ),
@@ -2906,7 +3244,7 @@ export default function MessagesScreen() {
         return;
       }
 
-      if (forwardPayload) {
+      if (forwardPayload || shareRoomPayload) {
         const selected = joinedRooms.find((room) => room.id === roomId);
         if (selected) {
           setSelectedForwardDestination({
@@ -2926,6 +3264,7 @@ export default function MessagesScreen() {
     },
     [
       forwardPayload,
+      shareRoomPayload,
       joinedRooms,
       markRoomRead,
       selectedConversations.size,
@@ -2945,7 +3284,7 @@ export default function MessagesScreen() {
         return;
       }
 
-      if (forwardPayload) {
+      if (forwardPayload || shareRoomPayload) {
         const selected = privateMessages.find(
           (message) => message.id === chatId,
         );
@@ -2964,6 +3303,7 @@ export default function MessagesScreen() {
     },
     [
       forwardPayload,
+      shareRoomPayload,
       markPrivateRead,
       privateMessages,
       selectedConversations.size,
@@ -3118,100 +3458,446 @@ export default function MessagesScreen() {
 
   const cancelForward = useCallback(() => {
     setForwardPayload(null);
+    setShareRoomPayload(null);
     setSelectedForwardDestination(null);
     router.replace("/(app)/(tabs)/messages");
   }, []);
 
-  const copyForwardedMedia = useCallback(
-    async (sourcePath: string, destinationRoomId: string) => {
-      if (!sourcePath || /^https?:\/\//i.test(sourcePath)) {
-        return sourcePath;
-      }
-
-      const extension = sourcePath.includes(".")
-        ? sourcePath.split(".").pop() || "bin"
-        : "bin";
-
-      const destinationPath = `${destinationRoomId}/${userIdRef.current || "user"}/forward-${Date.now()}-${Math.random()
-        .toString(36)
-        .slice(2, 8)}.${extension}`;
-
-      const { error } = await supabase.storage
-        .from(STORAGE_BUCKET)
-        .copy(sourcePath, destinationPath);
-
-      if (error) {
-        throw error;
-      }
-
-      return destinationPath;
-    },
-    [],
-  );
-
-  const completeForward = useCallback(async () => {
-    if (!forwardPayload || !selectedForwardDestination || forwarding) {
-      return;
-    }
-
+  const completeShareRoom = useCallback(async () => {
+    if (!shareRoomPayload || !selectedForwardDestination || forwarding) return;
     const userId = userIdRef.current;
-
-    if (!userId) {
-      return;
-    }
+    if (!userId) return;
 
     try {
       setForwarding(true);
+      const messageBody = `${SHARED_ROOM_MESSAGE_PREFIX}${JSON.stringify({
+        id: shareRoomPayload.id,
+        name: shareRoomPayload.name,
+        description: shareRoomPayload.description,
+        imageUrl: shareRoomPayload.imageUrl,
+        people: shareRoomPayload.people,
+      })}`;
 
       if (selectedForwardDestination.kind === "message") {
-        const encoded = encodeURIComponent(JSON.stringify(forwardPayload));
-
-        setForwarding(false);
-        setForwardPayload(null);
-        setSelectedForwardDestination(null);
-
-        router.push({
-          pathname: "/(app)/chat/[id]",
-          params: {
-            id: selectedForwardDestination.id,
-            forward: encoded,
-          },
+        const { error } = await supabase.from("private_messages").insert({
+          chat_id: selectedForwardDestination.id,
+          sender_id: userId,
+          message_type: "text",
+          message_body: messageBody,
+          media_url: null,
         });
-
-        return;
+        if (error) throw error;
+      } else {
+        const { error } = await (supabase as any).from("room_messages").insert({
+          room_id: selectedForwardDestination.id,
+          sender_id: userId,
+          message_type: "text",
+          message_body: messageBody,
+          media_url: null,
+          is_anonymous: false,
+          view_once: false,
+        });
+        if (error) throw error;
       }
 
-      let mediaPath = forwardPayload.mediaPath;
+      Alert.alert(
+        "Room shared",
+        `Sent to ${selectedForwardDestination.label}.`,
+      );
+      setForwarding(false);
+      setShareRoomPayload(null);
+      setSelectedForwardDestination(null);
+      router.replace("/(app)/(tabs)/messages");
+      void loadData("background");
+    } catch (error: any) {
+      setForwarding(false);
+      Alert.alert(
+        "Unable to share room",
+        error?.message || "The room could not be shared.",
+      );
+    }
+  }, [forwarding, loadData, selectedForwardDestination, shareRoomPayload]);
 
-      if (mediaPath && forwardPayload.messageType !== "text") {
-        mediaPath = await copyForwardedMedia(
-          mediaPath,
+  const copyForwardedMedia = useCallback(
+    async (
+      sourcePath: string,
+      destinationId: string,
+      destinationBucket: "room-media" | "private-chat-media",
+    ) => {
+      if (!sourcePath) return sourcePath;
+
+      const storageMatch = sourcePath.match(
+        /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/(.+)$/i,
+      );
+      const sourceBucket =
+        storageMatch?.[1] ||
+        (forwardPayload?.sourceBucket === "private-chat-media"
+          ? "private-chat-media"
+          : "room-media");
+      let normalizedPath = storageMatch
+        ? decodeURIComponent(storageMatch[2].split("?")[0])
+        : sourcePath.replace(/^\/+/, "");
+      if (normalizedPath.startsWith(`${sourceBucket}/`))
+        normalizedPath = normalizedPath.slice(sourceBucket.length + 1);
+
+      const extension =
+        (normalizedPath.split("?")[0].split(".").pop() || "bin")
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, "") || "bin";
+      const destinationPath = `${destinationId}/${userIdRef.current || "user"}/forward-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${extension}`;
+      let bytes: ArrayBuffer | null = null;
+      let detectedContentType: string | null = null;
+
+      if (storageMatch || !/^https?:\/\//i.test(sourcePath)) {
+        // Same-bucket forwarding can use a server-side copy without downloading
+        // large media into the React Native JS runtime.
+        if (sourceBucket === destinationBucket) {
+          const { error: copyError } = await supabase.storage
+            .from(sourceBucket)
+            .copy(normalizedPath, destinationPath);
+          if (!copyError) return destinationPath;
+        }
+        const { data: signedData, error: signedError } = await supabase.storage
+          .from(sourceBucket)
+          .createSignedUrl(normalizedPath, 10 * 60);
+        if (signedError || !signedData?.signedUrl)
+          throw (
+            signedError ||
+            new Error("The original attachment could not be accessed.")
+          );
+        const response = await fetch(signedData.signedUrl);
+        if (!response.ok)
+          throw new Error(
+            "The original attachment could not be downloaded for forwarding.",
+          );
+        bytes = await response.arrayBuffer();
+        detectedContentType = response.headers.get("content-type");
+      } else {
+        // External HTTP attachments are supported too: download and move them
+        // into the destination's own bucket so the recipient does not depend on
+        // the original external URL remaining available.
+        const response = await fetch(sourcePath);
+        if (!response.ok)
+          throw new Error(
+            "The original attachment could not be downloaded for forwarding.",
+          );
+        bytes = await response.arrayBuffer();
+        detectedContentType = response.headers.get("content-type");
+      }
+
+      if (!bytes?.byteLength)
+        throw new Error("The original attachment was empty.");
+      const extensionContentType: Record<string, string> = {
+        m4a: "audio/mp4",
+        mp3: "audio/mpeg",
+        wav: "audio/wav",
+        aac: "audio/aac",
+        ogg: "audio/ogg",
+        mp4: "video/mp4",
+        mov: "video/quicktime",
+        webm: "video/webm",
+        png: "image/png",
+        webp: "image/webp",
+        jpg: "image/jpeg",
+        jpeg: "image/jpeg",
+        gif: "image/gif",
+        pdf: "application/pdf",
+        doc: "application/msword",
+        docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        xls: "application/vnd.ms-excel",
+        xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ppt: "application/vnd.ms-powerpoint",
+        pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        txt: "text/plain",
+        csv: "text/csv",
+        rtf: "application/rtf",
+        zip: "application/zip",
+        json: "application/json",
+      };
+      const headerContentType =
+        detectedContentType?.split(";")[0]?.trim() || "";
+      const contentType =
+        headerContentType &&
+        headerContentType.toLowerCase() !== "application/octet-stream"
+          ? headerContentType
+          : extensionContentType[extension] ||
+            headerContentType ||
+            "application/octet-stream";
+      const { error: uploadError } = await supabase.storage
+        .from(destinationBucket)
+        .upload(destinationPath, bytes, {
+          contentType,
+          cacheControl: "3600",
+          upsert: false,
+        });
+      if (uploadError) throw uploadError;
+      return destinationPath;
+    },
+    [forwardPayload?.sourceBucket],
+  );
+
+  const completeForward = useCallback(async () => {
+    if (!forwardPayload || !selectedForwardDestination || forwarding) return;
+    if (forwardPayload.viewOnce) {
+      Alert.alert(
+        "Can't forward this item",
+        "View Once messages cannot be forwarded.",
+      );
+      return;
+    }
+    const userId = userIdRef.current;
+    if (!userId) return;
+
+    try {
+      setForwarding(true);
+      const originalBody = forwardPayload.messageBody || "";
+      const sharedPostPrefix = "\u20631GO_SHARED_POST:";
+      const isSharedPost =
+        forwardPayload.messageType === "post" ||
+        originalBody.startsWith(sharedPostPrefix);
+      const decodedSource = isSharedPost
+        ? {
+            body: originalBody,
+            replyToId: null,
+            mentions: [],
+            kind: null,
+            payload: null,
+            editedAt: null,
+            isAnonymous: false,
+            forwardedFrom: null,
+          }
+        : decodeMessageBody(originalBody);
+      const visibleBody = isSharedPost
+        ? originalBody
+        : (decodedSource.body ?? originalBody);
+      const sourceMeta = forwardPayload.messageMeta || {};
+      const sourceMetaPayload = isRecord(sourceMeta.payload)
+        ? sourceMeta.payload
+        : {};
+      const decodedPayload = decodedSource.payload || {};
+      const forwardedKind =
+        (typeof decodedSource.kind === "string" && decodedSource.kind) ||
+        (typeof sourceMeta.kind === "string" && sourceMeta.kind) ||
+        (typeof sourceMetaPayload.kind === "string" &&
+          sourceMetaPayload.kind) ||
+        forwardPayload.attachmentKind ||
+        null;
+      const attachmentKind =
+        forwardedKind === "document" || forwardedKind === "location"
+          ? forwardedKind
+          : null;
+      const attachmentMetadata = stripForwardSourceMessageIds({
+        ...(isRecord(decodedPayload) ? decodedPayload : {}),
+        ...sourceMetaPayload,
+        ...(forwardPayload.attachmentMetadata || {}),
+      }) as DynamicRecord;
+
+      let forwardedMediaPath = forwardPayload.mediaPath;
+      const destinationBucket =
+        selectedForwardDestination.kind === "room"
+          ? "room-media"
+          : "private-chat-media";
+      // Documents are stored as text messages with an attachment path. Copy
+      // every non-post attachment, regardless of message_type.
+      if (forwardedMediaPath && !isSharedPost) {
+        forwardedMediaPath = await copyForwardedMedia(
+          forwardedMediaPath,
           selectedForwardDestination.id,
+          destinationBucket,
         );
       }
 
-      const { error } = await supabase.from("room_messages").insert({
-        room_id: selectedForwardDestination.id,
-        sender_id: userId,
-        message_type: forwardPayload.messageType,
-        message_body: forwardPayload.messageBody,
-        media_url: mediaPath,
-      });
+      const currentSourceIdentity: DynamicRecord = {
+        type: forwardPayload.sourceType === "private" ? "private" : "room",
+        roomId:
+          forwardPayload.sourceType === "private"
+            ? null
+            : forwardPayload.sourceRoomId || forwardPayload.roomId || null,
+        roomName: forwardPayload.sourceRoomName || null,
+        roomImageUrl: forwardPayload.sourceRoomImageUrl || null,
+        chatId: forwardPayload.sourceChatId || null,
+        chatName: forwardPayload.sourceChatName || null,
+        senderId:
+          forwardPayload.isAnonymous || decodedSource.isAnonymous
+            ? null
+            : forwardPayload.sourceSenderId || null,
+        senderName:
+          forwardPayload.isAnonymous || decodedSource.isAnonymous
+            ? "Anonymous"
+            : forwardPayload.sourceSenderName || null,
+      };
 
-      if (error) {
-        throw error;
+      // If this message was forwarded before, retain its first origin (especially
+      // the room name) while also recording the immediate source as forwardedVia.
+      let previousOrigin: DynamicRecord | null = isRecord(
+        decodedSource.forwardedFrom,
+      )
+        ? decodedSource.forwardedFrom
+        : isRecord(sourceMeta.forwardedFrom)
+          ? sourceMeta.forwardedFrom
+          : isRecord(sourceMetaPayload.forwardedFrom)
+            ? sourceMetaPayload.forwardedFrom
+            : null;
+      if (!previousOrigin && sourceMetaPayload.forwardedFromRoomId) {
+        previousOrigin = {
+          type: "room",
+          roomId: sourceMetaPayload.forwardedFromRoomId,
+          roomName: sourceMetaPayload.forwardedFromRoomName || null,
+          senderId: sourceMetaPayload.forwardedFromSenderId || null,
+          senderName:
+            sourceMetaPayload.forwardedFromSenderName ||
+            sourceMetaPayload.forwardedFromName ||
+            null,
+        };
+      } else if (!previousOrigin && sourceMetaPayload.forwardedFromChatId) {
+        previousOrigin = {
+          type: "private",
+          chatId: sourceMetaPayload.forwardedFromChatId,
+          chatName: sourceMetaPayload.forwardedFromChatName || null,
+          senderId: sourceMetaPayload.forwardedFromSenderId || null,
+          senderName:
+            sourceMetaPayload.forwardedFromSenderName ||
+            sourceMetaPayload.forwardedFromName ||
+            null,
+        };
+      }
+      const sourceIdentity = stripForwardSourceMessageIds(
+        previousOrigin || currentSourceIdentity,
+      ) as DynamicRecord;
+      const forwardedVia = previousOrigin ? currentSourceIdentity : null;
+      const audioDurationMs =
+        forwardPayload.audioDurationMs ??
+        (Number.isFinite(Number(sourceMetaPayload.audioDurationMs))
+          ? Number(sourceMetaPayload.audioDurationMs)
+          : null) ??
+        (Number.isFinite(Number(sourceMetaPayload.audioDurationSeconds))
+          ? Number(sourceMetaPayload.audioDurationSeconds) * 1000
+          : null);
+
+      if (selectedForwardDestination.kind === "message") {
+        const privateMarker = "\u20631GO_PRIVATE_META:";
+        const separator = "\u2063";
+        let messageBody = visibleBody;
+        if (isSharedPost) {
+          try {
+            const snapshot = JSON.parse(
+              originalBody.slice(sharedPostPrefix.length),
+            );
+            messageBody = `${sharedPostPrefix}${JSON.stringify({ ...snapshot, forwardedFrom: sourceIdentity, ...(forwardedVia ? { forwardedVia } : {}) })}`;
+          } catch {
+            messageBody = originalBody;
+          }
+        } else {
+          const privateMeta = {
+            replyToId: null,
+            mentions: Array.isArray(decodedSource.mentions)
+              ? decodedSource.mentions
+              : [],
+            editedAt: null,
+            deleted: false,
+            forwarded: true,
+            forwardedFrom: sourceIdentity,
+            ...(forwardedVia ? { forwardedVia } : {}),
+            kind: forwardedKind,
+            payload: {
+              ...attachmentMetadata,
+              ...(sourceIdentity.roomId
+                ? {
+                    forwardedFromRoomId: sourceIdentity.roomId,
+                    forwardedFromRoomName: sourceIdentity.roomName || null,
+                  }
+                : {}),
+              forwardedFromChatId: sourceIdentity.chatId || null,
+              forwardedFromName:
+                sourceIdentity.roomName ||
+                sourceIdentity.senderName ||
+                sourceIdentity.chatName ||
+                "another conversation",
+              forwardedFromSenderId: sourceIdentity.senderId || null,
+              forwardedFromSenderName: sourceIdentity.senderName || null,
+              ...(forwardedVia ? { forwardedVia } : {}),
+              ...(audioDurationMs != null
+                ? {
+                    audioDurationMs,
+                    audioDurationSeconds: audioDurationMs / 1000,
+                  }
+                : {}),
+            },
+          };
+          messageBody = `${privateMarker}${encodeURIComponent(JSON.stringify(privateMeta))}${separator}${visibleBody}`;
+        }
+        const outgoingType = isSharedPost ? "post" : forwardPayload.messageType;
+        const { error } = await supabase.from("private_messages").insert({
+          chat_id: selectedForwardDestination.id,
+          sender_id: userId,
+          message_type: outgoingType,
+          message_body: messageBody,
+          // Documents also have a storage path even though their message_type is text.
+          media_url: isSharedPost ? messageBody : forwardedMediaPath,
+        });
+        if (error) throw error;
+      } else {
+        const roomMarker = "\u20631GO_META:";
+        const separator = "\u2063";
+        let messageBody = visibleBody;
+        if (isSharedPost) {
+          try {
+            const snapshot = JSON.parse(
+              originalBody.slice(sharedPostPrefix.length),
+            );
+            messageBody = `${sharedPostPrefix}${JSON.stringify({ ...snapshot, forwardedFrom: sourceIdentity, ...(forwardedVia ? { forwardedVia } : {}) })}`;
+          } catch {
+            messageBody = originalBody;
+          }
+        } else {
+          const roomMeta = {
+            replyToId: null,
+            mentions: Array.isArray(decodedSource.mentions)
+              ? decodedSource.mentions
+              : [],
+            editedAt: null,
+            isAnonymous: false,
+            forwardedFrom: sourceIdentity,
+            ...(forwardedVia ? { forwardedVia } : {}),
+          };
+          messageBody = `${roomMarker}${encodeURIComponent(JSON.stringify(roomMeta))}${separator}${visibleBody}`;
+        }
+        const roomAttachmentMetadata = {
+          ...attachmentMetadata,
+          ...(forwardedKind
+            ? { kind: forwardedKind, payload: attachmentMetadata }
+            : {}),
+          ...(audioDurationMs != null
+            ? { audioDurationMs, audioDurationSeconds: audioDurationMs / 1000 }
+            : {}),
+          forwardedFrom: sourceIdentity,
+          ...(forwardedVia ? { forwardedVia } : {}),
+        };
+        const { error } = await (supabase as any).from("room_messages").insert({
+          room_id: selectedForwardDestination.id,
+          sender_id: userId,
+          message_type: isSharedPost ? "post" : forwardPayload.messageType,
+          message_body: messageBody || null,
+          media_url: forwardedMediaPath,
+          attachment_kind: attachmentKind,
+          attachment_metadata: roomAttachmentMetadata,
+          is_anonymous: false,
+          view_once: false,
+          ...(audioDurationMs != null
+            ? { audio_duration_ms: audioDurationMs }
+            : {}),
+        });
+        if (error) throw error;
       }
 
       Alert.alert(
         "Message forwarded",
         `Sent to ${selectedForwardDestination.label}.`,
       );
-
       setForwarding(false);
       setForwardPayload(null);
       setSelectedForwardDestination(null);
       router.replace("/(app)/(tabs)/messages");
-
       void loadData("background");
     } catch (error: any) {
       setForwarding(false);
@@ -3225,6 +3911,7 @@ export default function MessagesScreen() {
     forwardPayload,
     forwarding,
     loadData,
+    router,
     selectedForwardDestination,
   ]);
 
@@ -3600,7 +4287,7 @@ export default function MessagesScreen() {
 
           {/* FORWARD MODE */}
 
-          {forwardPayload ? (
+          {forwardPayload || shareRoomPayload ? (
             <View
               style={[
                 styles.forwardBar,
@@ -3627,7 +4314,7 @@ export default function MessagesScreen() {
                     },
                   ]}
                 >
-                  Forward message
+                  {shareRoomPayload ? "Share room" : "Forward message"}
                 </Text>
 
                 <Text
@@ -3641,13 +4328,19 @@ export default function MessagesScreen() {
                 >
                   {selectedForwardDestination
                     ? `Selected: ${selectedForwardDestination.label}`
-                    : "Select a room or conversation"}
+                    : shareRoomPayload
+                      ? "Choose a room or conversation"
+                      : "Select a room or conversation"}
                 </Text>
               </View>
 
               <Pressable
                 disabled={!selectedForwardDestination || forwarding}
-                onPress={() => void completeForward()}
+                onPress={() =>
+                  void (shareRoomPayload
+                    ? completeShareRoom()
+                    : completeForward())
+                }
                 style={[
                   styles.forwardAction,
                   {
@@ -3659,7 +4352,13 @@ export default function MessagesScreen() {
                 ]}
               >
                 <Ionicons
-                  name={forwarding ? "hourglass-outline" : "arrow-forward"}
+                  name={
+                    forwarding
+                      ? "hourglass-outline"
+                      : shareRoomPayload
+                        ? "share-social-outline"
+                        : "arrow-forward"
+                  }
                   size={17}
                   color={
                     selectedForwardDestination && !forwarding
@@ -3707,11 +4406,12 @@ export default function MessagesScreen() {
                     key={item.id}
                     room={item.room}
                     colors={colors}
+                    draftPreview={draftPreviews[`room:${item.room.id}`]}
                     forwardSelected={
                       selectedForwardDestination?.kind === "room" &&
                       selectedForwardDestination.id === item.room.id
                     }
-                    forwardMode={Boolean(forwardPayload)}
+                    forwardMode={Boolean(forwardPayload || shareRoomPayload)}
                     selected={selectedConversations.has(`room:${item.room.id}`)}
                     selectionMode={selectedConversations.size > 0}
                     isFavorite={
@@ -3725,11 +4425,12 @@ export default function MessagesScreen() {
                     key={item.id}
                     message={item.message}
                     colors={colors}
+                    draftPreview={draftPreviews[`message:${item.message.id}`]}
                     forwardSelected={
                       selectedForwardDestination?.kind === "message" &&
                       selectedForwardDestination.id === item.message.id
                     }
-                    forwardMode={Boolean(forwardPayload)}
+                    forwardMode={Boolean(forwardPayload || shareRoomPayload)}
                     selected={selectedConversations.has(
                       `message:${item.message.id}`,
                     )}
@@ -3898,6 +4599,7 @@ function MessageStatus({
 function RoomConversationRow({
   room,
   colors,
+  draftPreview,
   onPress,
   onLongPress,
   forwardMode,
@@ -3908,6 +4610,7 @@ function RoomConversationRow({
 }: {
   room: RoomConversation;
   colors: ThemeColors;
+  draftPreview?: string;
   onPress: () => void;
   forwardMode: boolean;
   forwardSelected: boolean;
@@ -3987,7 +4690,7 @@ function RoomConversationRow({
         </View>
 
         <View style={styles.roomPreviewRow}>
-          {room.lastMessageIsOwn ? (
+          {room.lastMessageIsOwn && !draftPreview?.trim() ? (
             <MessageStatus status={room.lastMessageStatus} colors={colors} />
           ) : null}
 
@@ -4001,7 +4704,16 @@ function RoomConversationRow({
               },
             ]}
           >
-            {room.preview}
+            {draftPreview?.trim() ? (
+              <>
+                <Text style={{ color: colors.primary, fontWeight: "800" }}>
+                  Draft:{" "}
+                </Text>
+                {truncatePreview(draftPreview, 54)}
+              </>
+            ) : (
+              room.preview
+            )}
           </Text>
         </View>
 
@@ -4020,7 +4732,7 @@ function RoomConversationRow({
                 },
               ]}
             >
-              {room.people}
+              {formatRoomOccupancy(room.people, room.maxParticipants)}
             </Text>
           </View>
 
@@ -4052,7 +4764,7 @@ function RoomConversationRow({
               style={[
                 styles.mentionMeta,
                 {
-                  backgroundColor: colors.disabledBackground,
+                  backgroundColor: colors.primary + "18",
                 },
               ]}
             >
@@ -4129,6 +4841,7 @@ function RoomConversationRow({
 function PrivateMessageRow({
   message,
   colors,
+  draftPreview,
   onPress,
   onLongPress,
   forwardMode,
@@ -4139,6 +4852,7 @@ function PrivateMessageRow({
 }: {
   message: PrivateConversation;
   colors: ThemeColors;
+  draftPreview?: string;
   onPress: () => void;
   forwardMode: boolean;
   forwardSelected: boolean;
@@ -4238,7 +4952,7 @@ function PrivateMessageRow({
         </View>
 
         <View style={styles.privatePreviewRow}>
-          {message.lastMessageIsOwn ? (
+          {message.lastMessageIsOwn && !draftPreview?.trim() ? (
             <MessageStatus status={message.lastMessageStatus} colors={colors} />
           ) : null}
 
@@ -4252,7 +4966,16 @@ function PrivateMessageRow({
               },
             ]}
           >
-            {message.preview}
+            {draftPreview?.trim() ? (
+              <>
+                <Text style={{ color: colors.primary, fontWeight: "800" }}>
+                  Draft:{" "}
+                </Text>
+                {truncatePreview(draftPreview, 54)}
+              </>
+            ) : (
+              message.preview
+            )}
           </Text>
         </View>
       </View>
@@ -4590,160 +5313,177 @@ function SuggestedRoomsSection({
   onRefresh: () => void;
   refreshing: boolean;
 }) {
+  const [expanded, setExpanded] = useState(true);
+  const toggleExpanded = () => {
+    LayoutAnimation.configureNext({
+      duration: 260,
+      update: { type: "easeInEaseOut" },
+      create: { type: "easeInEaseOut", property: "opacity" },
+      delete: { type: "easeInEaseOut", property: "opacity" },
+    });
+    setExpanded((current) => !current);
+  };
+
   return (
     <View style={styles.suggestedSection}>
-      <View style={styles.suggestedHeader}>
-        <View style={styles.suggestedHeaderText}>
-          <Text
-            style={[
-              styles.suggestedTitle,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
-            Rooms for you
-          </Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={
+          expanded ? "Hide Rooms for you" : "Show Rooms for you"
+        }
+        accessibilityState={{ expanded }}
+        onPress={toggleExpanded}
+        hitSlop={8}
+        style={({ pressed }) => ({
+          minHeight: 38,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          opacity: pressed ? 0.65 : 1,
+          marginBottom: expanded ? 4 : 0,
+        })}
+      >
+        <Ionicons
+          name={expanded ? "chevron-down" : "chevron-up"}
+          size={19}
+          color={colors.textSecondary}
+        />
+      </Pressable>
 
-          <Text
-            style={[
-              styles.suggestedSubtitle,
-              {
-                color: colors.textSecondary,
-              },
-            ]}
-          >
-            Based on your interests and the rooms you spend time in.
-          </Text>
-        </View>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Show different room recommendations"
-          disabled={refreshing}
-          onPress={onRefresh}
-          hitSlop={8}
-          style={({ pressed }) => [
-            styles.suggestedRefreshAction,
-            { opacity: refreshing ? 0.5 : pressed ? 0.65 : 1 },
-          ]}
-        >
-          <Ionicons
-            name={refreshing ? "sync" : "refresh-outline"}
-            size={16}
-            color={colors.primary}
-          />
-          <Text
-            style={[styles.suggestedRefreshText, { color: colors.primary }]}
-          >
-            {refreshing ? "Loading" : "Refresh"}
-          </Text>
-        </Pressable>
-      </View>
-
-      {rooms.map((room) => {
-        const isLive = room.status === "Live now";
-
-        return (
-          <Pressable
-            key={room.id}
-            accessibilityRole="button"
-            accessibilityLabel={`Open ${room.name}`}
-            onPress={() => onRoomPress(room.id)}
-            style={({ pressed }) => [
-              styles.suggestedRoomCard,
-              {
-                backgroundColor: colors.background,
-                borderBottomColor: colors.divider,
-                opacity: pressed ? 0.72 : 1,
-              },
-            ]}
-          >
-            <RoomThumbnailWithFallback
-              imageUrl={room.imageUrl}
-              colors={colors}
-              size={59}
-              showLiveDot={isLive}
-            />
-
-            <View style={styles.suggestedRoomContent}>
-              <View style={styles.suggestedRoomTopRow}>
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.suggestedRoomName,
-                    {
-                      color: colors.textPrimary,
-                    },
-                  ]}
-                >
-                  {room.name}
-                </Text>
-              </View>
-
+      {expanded ? (
+        <View>
+          <View style={styles.suggestedHeader}>
+            <View style={styles.suggestedHeaderText}>
               <Text
-                numberOfLines={1}
+                style={[styles.suggestedTitle, { color: colors.textPrimary }]}
+              >
+                Rooms for you
+              </Text>
+              <Text
                 style={[
-                  styles.suggestedRoomDescription,
+                  styles.suggestedSubtitle,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                Based on your interests and the rooms you spend time in.
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Show different room recommendations"
+              disabled={refreshing}
+              onPress={onRefresh}
+              hitSlop={8}
+              style={({ pressed }) => [
+                styles.suggestedRefreshAction,
+                { opacity: refreshing ? 0.5 : pressed ? 0.65 : 1 },
+              ]}
+            >
+              <Ionicons
+                name={refreshing ? "sync" : "refresh-outline"}
+                size={16}
+                color={colors.primary}
+              />
+              <Text
+                style={[styles.suggestedRefreshText, { color: colors.primary }]}
+              >
+                {refreshing ? "Loading" : "Refresh"}
+              </Text>
+            </Pressable>
+          </View>
+
+          {rooms.map((room) => {
+            const isLive = room.status === "Live now";
+            return (
+              <Pressable
+                key={room.id}
+                accessibilityRole="button"
+                accessibilityLabel={`Open ${room.name}`}
+                onPress={() => onRoomPress(room.id)}
+                style={({ pressed }) => [
+                  styles.suggestedRoomCard,
                   {
-                    color: colors.textSecondary,
+                    backgroundColor: colors.background,
+                    borderBottomColor: colors.divider,
+                    opacity: pressed ? 0.72 : 1,
                   },
                 ]}
               >
-                {room.description}
-              </Text>
-
-              <View style={styles.suggestedRoomMeta}>
-                <View style={styles.suggestedStatus}>
-                  <View
-                    style={[
-                      styles.suggestedStatusDot,
-                      {
-                        backgroundColor: isLive
-                          ? colors.online
-                          : colors.textSecondary,
-                      },
-                    ]}
-                  />
-
+                <RoomThumbnailWithFallback
+                  imageUrl={room.imageUrl}
+                  colors={colors}
+                  size={59}
+                  showLiveDot={isLive}
+                />
+                <View style={styles.suggestedRoomContent}>
+                  <View style={styles.suggestedRoomTopRow}>
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.suggestedRoomName,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      {room.name}
+                    </Text>
+                  </View>
                   <Text
+                    numberOfLines={1}
                     style={[
-                      styles.suggestedStatusText,
-                      {
-                        color: isLive ? colors.online : colors.textSecondary,
-                      },
+                      styles.suggestedRoomDescription,
+                      { color: colors.textSecondary },
                     ]}
                   >
-                    {room.status}
+                    {room.description}
                   </Text>
+                  <View style={styles.suggestedRoomMeta}>
+                    <View style={styles.suggestedStatus}>
+                      <View
+                        style={[
+                          styles.suggestedStatusDot,
+                          {
+                            backgroundColor: isLive
+                              ? colors.online
+                              : colors.textSecondary,
+                          },
+                        ]}
+                      />
+                      <Text
+                        style={[
+                          styles.suggestedStatusText,
+                          {
+                            color: isLive
+                              ? colors.online
+                              : colors.textSecondary,
+                          },
+                        ]}
+                      >
+                        {room.status}
+                      </Text>
+                    </View>
+                    <Text
+                      style={[
+                        styles.suggestedPeople,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      {room.people}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.suggestedCategory,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      {room.category}
+                    </Text>
+                  </View>
                 </View>
-
-                <Text
-                  style={[
-                    styles.suggestedPeople,
-                    {
-                      color: colors.textSecondary,
-                    },
-                  ]}
-                >
-                  {room.people}
-                </Text>
-
-                <Text
-                  style={[
-                    styles.suggestedCategory,
-                    {
-                      color: colors.textSecondary,
-                    },
-                  ]}
-                >
-                  {room.category}
-                </Text>
-              </View>
-            </View>
-          </Pressable>
-        );
-      })}
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -4752,16 +5492,42 @@ function SuggestedRoomsSection({
    NORMALIZE SUGGESTED ROOM
 ============================================================ */
 
-function formatSuggestedPeopleCount(value: number): string {
-  const count = Number(value || 0);
-  const formattedCount =
-    count >= 1_000_000
-      ? `${(count / 1_000_000).toFixed(count % 1_000_000 === 0 ? 0 : 1)}M`
-      : count >= 1_000
-        ? `${(count / 1_000).toFixed(count % 1_000 === 0 ? 0 : 1)}K`
-        : String(count);
+function formatRoomOccupancy(
+  current: number | null | undefined,
+  maximum: number | null | undefined,
+) {
+  const count = Math.max(0, Number(current ?? 0));
+  const limit = Number(maximum ?? 0);
+  const formattedCurrent = Number.isFinite(count)
+    ? String(Math.floor(count))
+    : "0";
+  return `${formattedCurrent}/${Number.isFinite(limit) && limit > 0 ? String(Math.floor(limit)) : "∞"}`;
+}
 
-  return `${formattedCount} ${count === 1 ? "person" : "people"}`;
+async function loadRoomParticipantCounts(
+  roomIds: string[],
+): Promise<Map<string, number>> {
+  const ids = Array.from(new Set(roomIds.filter(Boolean)));
+  const counts = new Map<string, number>();
+  for (let offset = 0; offset < ids.length; offset += 8) {
+    const batch = ids.slice(offset, offset + 8);
+    const results = await Promise.all(
+      batch.map(async (roomId) => {
+        try {
+          const { data, error } = await (supabase as any).rpc(
+            "get_room_participant_count",
+            { p_room_id: roomId },
+          );
+          const count = error ? Number.NaN : Number(data);
+          return [roomId, Number.isFinite(count) ? count : Number.NaN] as const;
+        } catch {
+          return [roomId, Number.NaN] as const;
+        }
+      }),
+    );
+    results.forEach(([roomId, count]) => counts.set(roomId, count));
+  }
+  return counts;
 }
 
 function normalizeRecommendationCategory(value: unknown): string {
@@ -4789,13 +5555,17 @@ function normalizeSuggestedRoom(raw: DynamicRecord): SuggestedRoom {
   }
 
   const people = getNumber(raw, ["current_participants", "participants"]);
+  const maxParticipants =
+    getNumber(raw, ["max_participants", "participant_limit", "max_members"]) ||
+    null;
 
   return {
     id: getString(raw, ["id", "room_id"]) ?? "",
     name: getString(raw, ["name", "title"]) ?? "1Go Room",
     description: getString(raw, ["description"]) ?? "",
     imageUrl: getOptionalImageUrl(raw),
-    people: `${people} ${people === 1 ? "person" : "people"}`,
+    people: formatRoomOccupancy(people, maxParticipants),
+    maxParticipants,
     status,
     category:
       getString(raw, ["category_name", "category", "topic_name"]) ??
@@ -5163,9 +5933,9 @@ const styles = StyleSheet.create({
   },
 
   mentionMeta: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
     alignItems: "center",
     justifyContent: "center",
     marginRight: 7,

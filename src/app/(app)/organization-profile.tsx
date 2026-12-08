@@ -84,6 +84,7 @@ type RoomItem = {
   description: string | null;
   imageUrl: string | null;
   people: number;
+  maxParticipants: number | null;
   status: "Live now" | "Upcoming" | "Active";
   isMember: boolean;
 };
@@ -143,12 +144,41 @@ function relativeTime(value: string) {
 }
 
 function roomStatus(row: any): RoomItem["status"] {
-  const now = Date.now();
   const start = parseDate(row.start_time);
-  const expires = parseDate(row.expires_at);
-  if (start && start > now) return "Upcoming";
-  if (!expires || expires > now) return "Live now";
+  if (start && start > Date.now()) return "Upcoming";
+  // The LIVE status is assigned separately, and only after the strict
+  // Discovery activity + visibility + schedule + capacity checks succeed.
   return "Active";
+}
+
+function isEligibleForOrganizationLive(row: any, currentParticipants: number) {
+  const now = Date.now();
+  if (row.status !== "active") return false;
+  if (row.visibility !== "public") return false;
+  const start = parseDate(row.start_time);
+  if (!start || start > now) return false;
+  const expires = parseDate(row.expires_at);
+  if (row.room_type !== "permanent" && expires && expires <= now) {
+    return false;
+  }
+  const maximum = Number(row.max_participants ?? 0);
+  if (
+    Number.isFinite(maximum) &&
+    maximum > 0 &&
+    currentParticipants >= maximum
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function formatRoomOccupancy(
+  current: number,
+  maximum: number | null | undefined,
+) {
+  const count = Math.max(0, Number(current || 0));
+  const limit = Number(maximum ?? 0);
+  return `${Math.floor(count)}/${Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : "∞"}`;
 }
 
 function buildCommentTree(rows: CommentItem[]) {
@@ -523,7 +553,7 @@ export default function OrganizationProfileScreen() {
             supabase
               .from("rooms")
               .select(
-                "id,name,description,image_url,status,start_time,expires_at,current_participants,creator_id",
+                "id,name,description,image_url,status,visibility,room_type,start_time,expires_at,current_participants,max_participants,creator_id",
               )
               .eq("creator_id", org.ownerId)
               .order("created_at", { ascending: false })
@@ -532,7 +562,7 @@ export default function OrganizationProfileScreen() {
               ? supabase
                   .from("rooms")
                   .select(
-                    "id,name,description,image_url,status,start_time,expires_at,current_participants,creator_id",
+                    "id,name,description,image_url,status,visibility,room_type,start_time,expires_at,current_participants,max_participants,creator_id",
                   )
                   .in("id", linkedRoomIds)
               : Promise.resolve({ data: [], error: null } as any),
@@ -566,20 +596,93 @@ export default function OrganizationProfileScreen() {
           const id = String(row.room_id);
           roomPeople.set(id, (roomPeople.get(id) ?? 0) + 1);
         });
+        const roomRowsArray = Array.from(roomRows.values());
+        const participantCountByRoom = new Map<string, number>();
+        await Promise.all(
+          roomIds.map(async (roomId) => {
+            try {
+              const { data, error } = await (supabase as any).rpc(
+                "get_room_participant_count",
+                { p_room_id: roomId },
+              );
+              if (!error && Number.isFinite(Number(data))) {
+                participantCountByRoom.set(roomId, Number(data));
+              }
+            } catch {
+              // Use the already-loaded active room_members count below for
+              // display; limited rooms fail closed for LIVE when RPC is absent.
+            }
+          }),
+        );
+        const getCurrentRoomPeople = (row: any) => {
+          const id = String(row.id);
+          return (
+            participantCountByRoom.get(id) ??
+            roomPeople.get(id) ??
+            Number(row.current_participants || 0)
+          );
+        };
+        const liveCandidateIds = roomRowsArray
+          .filter((row: any) =>
+            isEligibleForOrganizationLive(row, getCurrentRoomPeople(row)),
+          )
+          .map((row: any) => String(row.id))
+          .filter(Boolean);
+        let strictLiveIds = new Set<string>();
+        if (liveCandidateIds.length) {
+          try {
+            const { data, error } = await (supabase as any).rpc(
+              "get_discover_live_rooms",
+              { p_room_ids: liveCandidateIds },
+            );
+            if (error) {
+              console.warn(
+                "[1Go Organization Profile] Strict live-room check unavailable:",
+                error.message,
+              );
+            } else {
+              strictLiveIds = new Set(
+                ((data ?? []) as Array<Record<string, unknown>>)
+                  .map((row) => String(row.room_id ?? row.id ?? ""))
+                  .filter(Boolean),
+              );
+            }
+          } catch (liveError) {
+            console.warn(
+              "[1Go Organization Profile] Strict live-room check failed:",
+              liveError,
+            );
+          }
+        }
         const roomItems: RoomItem[] = await Promise.all(
-          Array.from(roomRows.values()).map(async (row: any) => ({
-            id: String(row.id),
-            name: safeString(row.name, "Room"),
-            description: row.description ? String(row.description) : null,
-            imageUrl: row.image_url
-              ? await resolvePrivateUrl(ROOM_BUCKET, String(row.image_url))
-              : null,
-            people:
-              roomPeople.get(String(row.id)) ??
-              Number(row.current_participants || 0),
-            status: roomStatus(row),
-            isMember: memberMap.get(String(row.id)) === "active",
-          })),
+          roomRowsArray.map(async (row: any) => {
+            const id = String(row.id);
+            const people = getCurrentRoomPeople(row);
+            const maxValue = Number(row.max_participants ?? 0);
+            const maxParticipants =
+              Number.isFinite(maxValue) && maxValue > 0 ? maxValue : null;
+            const hasVerifiedCapacity =
+              maxParticipants === null || participantCountByRoom.has(id);
+            const hasCapacity =
+              maxParticipants === null ||
+              (hasVerifiedCapacity && people < maxParticipants);
+            const isStrictlyLive =
+              strictLiveIds.has(id) &&
+              hasCapacity &&
+              isEligibleForOrganizationLive(row, people);
+            return {
+              id,
+              name: safeString(row.name, "Room"),
+              description: row.description ? String(row.description) : null,
+              imageUrl: row.image_url
+                ? await resolvePrivateUrl(ROOM_BUCKET, String(row.image_url))
+                : null,
+              people,
+              maxParticipants,
+              status: isStrictlyLive ? "Live now" : roomStatus(row),
+              isMember: memberMap.get(id) === "active",
+            };
+          }),
         );
 
         const value = {
@@ -1251,7 +1354,7 @@ export default function OrganizationProfileScreen() {
       const { data, error } = await supabase
         .from("rooms")
         .select(
-          "id,name,description,image_url,status,start_time,expires_at,current_participants",
+          "id,name,description,image_url,status,visibility,room_type,start_time,expires_at,current_participants,max_participants",
         )
         .in("id", ids)
         .order("current_participants", { ascending: false });
@@ -1265,6 +1368,7 @@ export default function OrganizationProfileScreen() {
             ? await resolvePrivateUrl(ROOM_BUCKET, String(row.image_url))
             : null,
           people: Number(row.current_participants || 0),
+          maxParticipants: Number(row.max_participants || 0) || null,
           status: roomStatus(row),
           isMember: true,
         })),
@@ -1749,7 +1853,7 @@ export default function OrganizationProfileScreen() {
   const tabs: OrganizationProfileTab[] = ["Posts", "Rooms", "About"];
 
   const liveRooms = rooms.filter((room) => room.status === "Live now");
-  const currentRoom = liveRooms[0] ?? rooms[0] ?? null;
+  const currentRoom = liveRooms[0] ?? null;
 
   if (loading && !organization) {
     return (
@@ -2184,8 +2288,10 @@ export default function OrganizationProfileScreen() {
                             { color: colors.textSecondary },
                           ]}
                         >
-                          {currentRoom.people}{" "}
-                          {currentRoom.people === 1 ? "person" : "people"}
+                          {formatRoomOccupancy(
+                            currentRoom.people,
+                            currentRoom.maxParticipants,
+                          )}
                         </Text>
                       </View>
                     </View>
@@ -3427,7 +3533,7 @@ function OrganizationRoomCard({
               { color: colors.textSecondary },
             ]}
           >
-            {room.people} {room.people === 1 ? "person" : "people"}
+            {formatRoomOccupancy(room.people, room.maxParticipants)}
           </Text>
         </View>
       </View>

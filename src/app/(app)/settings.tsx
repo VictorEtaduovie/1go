@@ -489,6 +489,19 @@ export default function SettingsScreen() {
           </View>
 
           <Text style={[styles.sectionTitle, { color: colors.textSecondary }]}>
+            DATE & TIME
+          </Text>
+          <View style={styles.sectionGroup}>
+            <SettingRow
+              icon="time-outline"
+              title="Time format"
+              subtitle="Choose between 12-hour and 24-hour time display."
+              onPress={() => openSection("time-format")}
+              colors={colors}
+            />
+          </View>
+
+          <Text style={[styles.sectionTitle, { color: colors.textSecondary }]}>
             APPEARANCE
           </Text>
           <View style={styles.sectionGroup}>

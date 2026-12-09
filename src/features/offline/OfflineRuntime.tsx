@@ -1,0 +1,86 @@
+import { useEffect } from "react";
+import { AppState } from "react-native";
+import Constants from "expo-constants";
+
+import { useAuth } from "@/features/auth/AuthProvider";
+import { openOfflineDatabase } from "@/lib/offline/database";
+import { forgetActiveAccount, setActiveOfflineAccount } from "@/lib/offline/account-storage";
+import { getOfflineNetworkState, subscribeToOfflineNetwork } from "@/lib/offline/network";
+import { runOfflineSyncCycle } from "@/lib/offline/sync-engine";
+import { registerCoreChatOfflineHandlers } from "@/lib/offline/chat-sync-handlers";
+
+/**
+ * Mount once beneath AuthProvider. It prepares the account's local database
+ * and retries registered outbox handlers when connectivity/app foregrounds.
+ */
+export default function OfflineRuntime() {
+  const { isReady, session } = useAuth();
+  const userId = session?.userId ?? null;
+
+  useEffect(() => {
+    if (!isReady) return;
+
+    // Expo Go includes standard SQLite but not SQLCipher. Do not initialize an
+    // unencrypted database or attempt to create an encryption key in that host.
+    // The chat screens continue to use their existing AsyncStorage snapshots
+    // while the custom SQLCipher-enabled 1Go development build is being built.
+    if (Constants.appOwnership === "expo") {
+      console.info(
+        "[1Go Offline] SQLCipher storage is paused in Expo Go. Use the custom 1Go development build to test encrypted offline storage.",
+      );
+      return;
+    }
+
+    const unregisterChatHandlers = registerCoreChatOfflineHandlers();
+    let disposed = false;
+    let databaseReady = false;
+
+    const syncIfPossible = async () => {
+      if (!userId || !databaseReady || disposed) return;
+      const network = await getOfflineNetworkState();
+      if (network.isOnline && !disposed) {
+        try {
+          await runOfflineSyncCycle(userId);
+        } catch (error) {
+          console.warn("[1Go Offline] Sync cycle did not complete:", error);
+        }
+      }
+    };
+
+    if (!userId) {
+      void forgetActiveAccount();
+      return () => {
+        disposed = true;
+        unregisterChatHandlers();
+      };
+    }
+
+    void (async () => {
+      try {
+        await openOfflineDatabase(userId);
+        if (disposed) return;
+        await setActiveOfflineAccount(userId);
+        databaseReady = true;
+        await syncIfPossible();
+      } catch (error) {
+        console.error("[1Go Offline] Local database initialization failed:", error);
+      }
+    })();
+
+    const unsubscribeNetwork = subscribeToOfflineNetwork((state) => {
+      if (state.isOnline) void syncIfPossible();
+    });
+    const appStateSubscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") void syncIfPossible();
+    });
+
+    return () => {
+      disposed = true;
+      unregisterChatHandlers();
+      unsubscribeNetwork();
+      appStateSubscription.remove();
+    };
+  }, [isReady, userId]);
+
+  return null;
+}

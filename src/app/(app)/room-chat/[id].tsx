@@ -33,6 +33,7 @@ import {
 } from "react-native";
 import * as Camera from "expo-camera";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as Crypto from "expo-crypto";
 import { CameraView } from "expo-camera";
 import { useVideoPlayer, VideoView } from "expo-video";
 import * as Clipboard from "expo-clipboard";
@@ -60,6 +61,23 @@ import {
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 
 import { supabase } from "@/lib/supabase";
+import {
+  cacheRecord,
+  getCachedRecord,
+  getCachedRecords,
+  getFeedPosition,
+  getOfflinePreference,
+  getOfflineNetworkState,
+  getStoredMedia,
+  getSyncCheckpoint,
+  runOfflineSyncCycle,
+  enqueueOfflineOperation,
+  persistMediaForOffline,
+  saveFeedPosition,
+  saveSyncCheckpoint,
+  setOfflinePreference,
+  subscribeToOfflineNetwork,
+} from "@/lib/offline";
 import { themes, type ThemeColors } from "@/theme/colors";
 import ChatWallpaper from "@/components/chat/ChatWallpaper";
 import {
@@ -1677,6 +1695,11 @@ type RoomScreenCacheEntry = {
 };
 
 const roomScreenCache = new Map<string, RoomScreenCacheEntry>();
+function isRoomNetworkFailure(error: unknown): boolean {
+  const message = String((error as any)?.message || error || "");
+  return /network request failed|fetch failed|offline|timed? out|connection lost|failed to fetch/i.test(message);
+}
+
 const ROOM_CHAT_CACHE_PREFIX = "1go:room-chat-cache:v2:";
 const ROOM_MEDIA_CACHE_PREFIX = "1go:room-media-cache:v1:";
 const ROOM_PREVIEW_CACHE_PREFIX = "1go:room-preview-cache:v1:";
@@ -2749,11 +2772,13 @@ function AudioMessageBubble({
   isOwn,
   colors,
   duration,
+  onPlaybackStart,
 }: {
   uri: string;
   isOwn: boolean;
   colors: ThemeColors;
   duration?: number;
+  onPlaybackStart?: () => void;
 }) {
   const player = useAudioPlayer(uri || null, {
     updateInterval: 100,
@@ -2883,6 +2908,7 @@ function AudioMessageBubble({
     }
 
     try {
+      onPlaybackStart?.();
       if (totalDuration > 0 && currentTime >= totalDuration - 0.25) {
         await player.seekTo(0);
       }
@@ -3146,6 +3172,7 @@ const MessageBubble = memo(function MessageBubble({
   downloadingMedia = false,
   onVideoPress,
   mediaPreviewUri,
+  onAudioPlaybackStart,
   onLocationPress,
   onOpenPost,
   onOpenAuthor,
@@ -3173,6 +3200,7 @@ const MessageBubble = memo(function MessageBubble({
   downloadingMedia?: boolean;
   onVideoPress: (message: ChatMessage, currentTime: number, wasPlaying: boolean) => void;
   mediaPreviewUri?: string | null;
+  onAudioPlaybackStart?: () => void;
   onLocationPress: (message: ChatMessage) => void;
   onOpenPost: (postId: string, mediaIndex?: number, autoPlay?: boolean) => void;
   onOpenAuthor: (
@@ -3725,7 +3753,7 @@ const MessageBubble = memo(function MessageBubble({
               </View>
             )
           ) : item.messageType === "audio" ? (
-            <AudioMessageBubble uri={item.mediaUrl || ""} isOwn={isOwn} colors={colors} duration={item.audioDuration} />
+            <AudioMessageBubble uri={item.mediaUrl || ""} isOwn={isOwn} colors={colors} duration={item.audioDuration} onPlaybackStart={onAudioPlaybackStart} />
           ) : item.attachmentKind === "document" ? (
             <TouchableOpacity
               activeOpacity={0.82}
@@ -4199,6 +4227,10 @@ export default function RoomChatScreen() {
   const realtimeDeletedMessageIdsRef = useRef<Set<string>>(new Set());
 
   const listRef = useRef<FlatList<RoomTimelineItem> | null>(null);
+  const offlineCacheSignaturesRef = useRef<Map<string, string>>(new Map());
+  const restoredRoomScrollOffsetRef = useRef<number | null>(null);
+  const roomScrollRestoreAppliedRef = useRef(false);
+  const hasRestoredRoomDataRef = useRef(false);
   const initialScrollDoneRef = useRef(false);
   const isNearBottomRef = useRef(true);
 
@@ -4443,16 +4475,25 @@ export default function RoomChatScreen() {
     const key = `1GO_ROOM_DRAFT:${draftUserId}:${roomId}`;
     let active = true;
     draftLoadedKeyRef.current = null;
-    void AsyncStorage.getItem(key)
-      .then((draft) => {
+    void (async () => {
+      try {
+        const localDraft = await getOfflinePreference<string | null>(
+          draftUserId,
+          `room_draft:${roomId}`,
+          null,
+        ).catch(() => null);
+        const legacyDraft = localDraft === null ? await AsyncStorage.getItem(key) : null;
         if (!active) return;
-        setMessageText(draft ?? "");
+        setMessageText(localDraft ?? legacyDraft ?? "");
         draftLoadedKeyRef.current = key;
-      })
-      .catch((error) => {
+        if (localDraft === null && legacyDraft) {
+          void setOfflinePreference(draftUserId, `room_draft:${roomId}`, legacyDraft).catch(() => undefined);
+        }
+      } catch (error) {
         console.warn("[1Go Room Chat] Could not restore room draft:", error);
         if (active) draftLoadedKeyRef.current = key;
-      });
+      }
+    })();
     return () => { active = false; };
   }, [roomId, draftUserId, editingMessageId]);
 
@@ -4462,11 +4503,15 @@ export default function RoomChatScreen() {
     if (draftLoadedKeyRef.current !== key) return;
     const value = messageText;
     if (value.trim()) {
-      void AsyncStorage.setItem(key, value).catch((error) =>
-        console.warn("[1Go Room Chat] Could not save room draft:", error),
-      );
+      void Promise.all([
+        AsyncStorage.setItem(key, value),
+        setOfflinePreference(draftUserId, `room_draft:${roomId}`, value),
+      ]).catch((error) => console.warn("[1Go Room Chat] Could not save room draft:", error));
     } else {
-      void AsyncStorage.removeItem(key).catch(() => undefined);
+      void Promise.all([
+        AsyncStorage.removeItem(key),
+        setOfflinePreference(draftUserId, `room_draft:${roomId}`, ""),
+      ]).catch(() => undefined);
     }
   }, [roomId, draftUserId, messageText, editingMessageId]);
 
@@ -5441,6 +5486,20 @@ export default function RoomChatScreen() {
       const currentUserId = userIdRef.current;
       if (!currentUserId || !roomId || !messageList.length) return;
       try {
+        const durableRestored: Record<string, string> = {};
+        await Promise.all(messageList.filter((message) => !message.viewOnce).map(async (message) => {
+          try {
+            const stored = await getStoredMedia(currentUserId, `room:${roomId}:${message.id}`);
+            if (stored) durableRestored[message.id] = stored.localUri;
+          } catch {
+            // Continue with the existing AsyncStorage media index.
+          }
+        }));
+        if (Object.keys(durableRestored).length && mountedRef.current) {
+          setMessages((current) => current.map((message) => durableRestored[message.id]
+            ? { ...message, mediaUrl: durableRestored[message.id] }
+            : message));
+        }
         const key = `${ROOM_MEDIA_CACHE_PREFIX}${currentUserId}:${roomId}`;
         const raw = await AsyncStorage.getItem(key);
         const stored = raw ? JSON.parse(raw) as Record<string, string> : {};
@@ -5460,6 +5519,33 @@ export default function RoomChatScreen() {
     },
     [roomId],
   );
+
+  const cacheRoomVoiceNoteOffline = useCallback(async (item: ChatMessage) => {
+    const currentUserId = userIdRef.current;
+    if (!currentUserId || !roomId || item.viewOnce || !item.mediaPath) return;
+    try {
+      const existing = await getStoredMedia(currentUserId, `room:${roomId}:${item.id}`);
+      if (existing) {
+        setMessages((current) => current.map((message) => message.id === item.id
+          ? { ...message, mediaUrl: existing.localUri }
+          : message));
+        return;
+      }
+      const uri = item.mediaUrl || await createMediaUrl(item.mediaPath, false, SIGNED_URL_SECONDS);
+      if (!uri) return;
+      const stored = await persistMediaForOffline(currentUserId, {
+        mediaKey: `room:${roomId}:${item.id}`,
+        uri,
+        mimeType: String(item.attachmentMetadata?.mimeType || "audio/mp4"),
+        pinned: false,
+      });
+      setMessages((current) => current.map((message) => message.id === item.id
+        ? { ...message, mediaUrl: stored.localUri }
+        : message));
+    } catch (error) {
+      console.warn("[1Go Offline] Room voice note could not be cached:", error);
+    }
+  }, [createMediaUrl, roomId]);
 
   const audioUrlAttemptedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -5573,7 +5659,7 @@ export default function RoomChatScreen() {
     const currentUserId = userIdRef.current;
     if (!currentUserId || !roomId || !room) return;
     const key = `${ROOM_CHAT_CACHE_PREFIX}${currentUserId}:${roomId}`;
-    const snapshotMessages = messages.slice(-MAX_MESSAGES).map((message) => ({
+    const snapshotMessages = messages.filter((message) => !message.viewOnce).slice(-MAX_MESSAGES).map((message) => ({
       ...message,
       // View-once links must never be persisted; ordinary media is restored
       // only via the verified local-download index below.
@@ -5592,6 +5678,55 @@ export default function RoomChatScreen() {
     })).catch((error) => console.warn("Room chat snapshot write failed:", error));
   }, [roomId, room, roomName, roomDescription, participantCount, historyCutoffAt, isMember, roomImage, messages]);
 
+  // Persist every non-View-Once room message into the account's encrypted
+  // SQLite database. Remote signed URLs are deliberately not cached.
+  useEffect(() => {
+    const currentUserId = userIdRef.current;
+    if (!currentUserId || !roomId) return;
+    let active = true;
+    const namespace = `room_messages:${roomId}`;
+    void (async () => {
+      try {
+        await cacheRecord(currentUserId, `room_meta:${roomId}`, "meta", {
+          room,
+          roomName,
+          roomDescription,
+          participantCount,
+          historyCutoffAt,
+          isMember: Boolean(isMember),
+          isRoomAdmin,
+          imageUrl: roomImage,
+        });
+        for (const message of messages.slice(-MAX_MESSAGES)) {
+          if (!active || message.viewOnce) continue;
+          const safeMessage = {
+            ...message,
+            mediaUrl: message.mediaUrl?.startsWith("file://") || message.mediaUrl?.startsWith("content://")
+              ? message.mediaUrl
+              : null,
+          };
+          const signature = JSON.stringify(safeMessage);
+          const signatureKey = `${namespace}:${message.id}`;
+          if (offlineCacheSignaturesRef.current.get(signatureKey) === signature) continue;
+          await cacheRecord(
+            currentUserId,
+            namespace,
+            message.id,
+            safeMessage,
+            {
+              serverUpdatedAt: message.createdAt,
+              syncState: message.isOptimistic ? "pending" : "synced",
+            },
+          );
+          offlineCacheSignaturesRef.current.set(signatureKey, signature);
+        }
+      } catch (error) {
+        console.warn("[1Go Offline] Room chat cache write skipped:", error);
+      }
+    })();
+    return () => { active = false; };
+  }, [roomId, room, roomName, roomDescription, participantCount, historyCutoffAt, isMember, isRoomAdmin, roomImage, messages]);
+
   /* ------------------------------------------------------------------------ */
   /* Load room                                                                */
   /* ------------------------------------------------------------------------ */
@@ -5601,7 +5736,47 @@ export default function RoomChatScreen() {
       // Reuse screen memory first, then restore the persistent snapshot before
       // any network request so previously opened conversations appear instantly.
       initialScrollDoneRef.current = false;
+      roomScrollRestoreAppliedRef.current = false;
+      hasRestoredRoomDataRef.current = false;
       let persistedMessages: ChatMessage[] = [];
+      const messageNamespace = `room_messages:${roomId}`;
+      try {
+        const [sqliteMessages, sqliteMeta, savedPosition] = await Promise.all([
+          getCachedRecords<ChatMessage>(currentUserId, messageNamespace, MAX_MESSAGES),
+          getCachedRecord<Record<string, any>>(currentUserId, `room_meta:${roomId}`, "meta"),
+          getFeedPosition(currentUserId, `room_chat:${roomId}`),
+        ]);
+        const sqliteHistoryCutoff = typeof sqliteMeta?.data?.historyCutoffAt === "string"
+          ? Date.parse(sqliteMeta.data.historyCutoffAt)
+          : 0;
+        persistedMessages = sqliteMessages
+          .map((entry) => entry.data)
+          .filter((message) => message && !message.viewOnce && (!sqliteHistoryCutoff || Date.parse(message.createdAt) >= sqliteHistoryCutoff))
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        if (sqliteMeta?.data) {
+          const meta = sqliteMeta.data;
+          if (meta.room) setRoom(meta.room as RoomData);
+          if (meta.roomName) setRoomName(String(meta.roomName));
+          if (meta.roomDescription != null) setRoomDescription(String(meta.roomDescription));
+          if (meta.imageUrl) setRoomImage(String(meta.imageUrl));
+          if (Number.isFinite(Number(meta.participantCount))) setParticipantCount(Number(meta.participantCount));
+          if (typeof meta.historyCutoffAt === "string" || meta.historyCutoffAt === null) setHistoryCutoffAt(meta.historyCutoffAt);
+          setIsMember(Boolean(meta.isMember));
+          setIsRoomAdmin(Boolean(meta.isRoomAdmin));
+          hasRestoredRoomDataRef.current = true;
+        }
+        if (savedPosition) restoredRoomScrollOffsetRef.current = savedPosition.offsetY;
+        if (persistedMessages.length) {
+          const restored = persistedMessages.map((message) => ({ ...message, mediaUrl: message.viewOnce ? null : (message.mediaUrl?.startsWith("file://") || message.mediaUrl?.startsWith("content://") ? message.mediaUrl : null) }));
+          persistedMessages = restored;
+          setMessages(restored);
+          hasRestoredRoomDataRef.current = true;
+          setLoading(false);
+          void hydrateImageMessages(restored);
+        }
+      } catch (sqliteCacheError) {
+        console.warn("[1Go Offline] SQLite room restore unavailable:", sqliteCacheError);
+      }
       try {
         const snapshotRaw = await AsyncStorage.getItem(`${ROOM_CHAT_CACHE_PREFIX}${currentUserId}:${roomId}`);
         const snapshot = snapshotRaw ? JSON.parse(snapshotRaw) : null;
@@ -5616,12 +5791,15 @@ export default function RoomChatScreen() {
               ? snapshot.historyCutoffAt
               : null;
           setHistoryCutoffAt(savedHistoryCutoff);
-          persistedMessages = Array.isArray(snapshot.messages)
+          if (typeof snapshot.isMember === "boolean") setIsMember(snapshot.isMember);
+          const snapshotMessages = Array.isArray(snapshot.messages)
             ? (snapshot.messages as ChatMessage[]).filter((message) =>
-                !savedHistoryCutoff ||
-                Date.parse(message.createdAt) >= Date.parse(savedHistoryCutoff),
+                !message.viewOnce && (!savedHistoryCutoff || Date.parse(message.createdAt) >= Date.parse(savedHistoryCutoff)),
               )
             : [];
+          const mergedSnapshotMessages = new Map<string, ChatMessage>(persistedMessages.map((message) => [message.id, message]));
+          for (const message of snapshotMessages) if (!mergedSnapshotMessages.has(message.id)) mergedSnapshotMessages.set(message.id, message);
+          persistedMessages = [...mergedSnapshotMessages.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(-MAX_MESSAGES);
           const mediaRaw = await AsyncStorage.getItem(`${ROOM_MEDIA_CACHE_PREFIX}${currentUserId}:${roomId}`);
           const mediaMap = mediaRaw ? JSON.parse(mediaRaw) as Record<string, string> : {};
           const restoredMessages = await Promise.all(persistedMessages.map(async (message) => {
@@ -5633,11 +5811,27 @@ export default function RoomChatScreen() {
           }));
           persistedMessages = restoredMessages;
           setMessages(restoredMessages);
+          hasRestoredRoomDataRef.current = true;
           setLoading(false);
+          for (const message of restoredMessages) {
+            if (!message.viewOnce) {
+              void cacheRecord(currentUserId, messageNamespace, message.id, message, { serverUpdatedAt: message.createdAt, syncState: message.isOptimistic ? "pending" : "synced" }).catch(() => undefined);
+            }
+          }
         }
       } catch (cacheError) {
         console.warn("Room persistent snapshot restore failed:", cacheError);
       }
+      const networkState = await getOfflineNetworkState();
+      if (!networkState.isOnline) {
+        if (hasRestoredRoomDataRef.current || persistedMessages.length) {
+          setErrorMessage("");
+          setLoading(false);
+          return;
+        }
+        throw new Error("This room has not been saved on this device yet. Connect to the internet to load it for offline use.");
+      }
+      const syncCheckpoint = await getSyncCheckpoint(currentUserId, messageNamespace).catch(() => null);
       const cachedRoom = roomScreenCache.get(roomId);
       if (cachedRoom) {
         setRoom(cachedRoom.room);
@@ -5683,7 +5877,8 @@ export default function RoomChatScreen() {
 
         (() => {
           let query: any = supabase.from("room_messages").select("*").eq("room_id", roomId);
-          const latestCachedAt = persistedMessages[persistedMessages.length - 1]?.createdAt;
+          const lastSyncedCachedAt = [...persistedMessages].reverse().find((message) => !message.isOptimistic)?.createdAt;
+          const latestCachedAt = syncCheckpoint?.cursor || lastSyncedCachedAt;
           if (latestCachedAt) query = query.gte("created_at", latestCachedAt);
           return query.order("created_at", { ascending: true }).limit(MAX_MESSAGES);
         })(),
@@ -6014,6 +6209,25 @@ export default function RoomChatScreen() {
         messages: latestCacheMessages,
         savedAt: Date.now(),
       });
+      const roomMetaSnapshot = {
+        room: roomData,
+        roomName: getRoomName(roomData),
+        roomDescription: getRoomDescription(roomData),
+        participantCount: Number.isFinite(publicParticipantTotal) ? publicParticipantTotal : 0,
+        isMember: Boolean(membershipResult.data) || isRoomCreator,
+        isRoomAdmin: isRoomCreator || ["admin", "moderator", "owner"].includes(String((membershipResult.data as any)?.role || "")),
+        historyCutoffAt: historyCutoff,
+        imageUrl: directRoomImage,
+      };
+      void cacheRecord(currentUserId, `room_meta:${roomId}`, "meta", roomMetaSnapshot).catch(() => undefined);
+      const latestServerMessageAt = (messagesResult.data || []).reduce((latest: string | null, row: any) => {
+        const value = typeof row.created_at === "string" ? row.created_at : null;
+        return value && (!latest || value > latest) ? value : latest;
+      }, syncCheckpoint?.cursor || null);
+      if (latestServerMessageAt) {
+        void saveSyncCheckpoint(currentUserId, messageNamespace, latestServerMessageAt).catch(() => undefined);
+      }
+      hasRestoredRoomDataRef.current = true;
 
       /*
        * Profile names/avatars resolve
@@ -6836,18 +7050,28 @@ export default function RoomChatScreen() {
         setLoading(false);
 
         setTimeout(() => {
-          listRef.current?.scrollToEnd({
-            animated: false,
-          });
+          if (roomScrollRestoreAppliedRef.current) return;
+          if (restoredRoomScrollOffsetRef.current !== null) {
+            roomScrollRestoreAppliedRef.current = true;
+            listRef.current?.scrollToOffset({
+              offset: Math.max(0, restoredRoomScrollOffsetRef.current),
+              animated: false,
+            });
+            restoredRoomScrollOffsetRef.current = null;
+          } else {
+            roomScrollRestoreAppliedRef.current = true;
+            listRef.current?.scrollToEnd({ animated: false });
+          }
         }, 80);
       } catch (error: any) {
         console.error("Room initialization failed:", error);
 
         if (mountedRef.current) {
-          setErrorMessage(
-            error?.message || "Unable to open this room right now.",
-          );
-
+          if (hasRestoredRoomDataRef.current) {
+            setErrorMessage("");
+          } else {
+            setErrorMessage(error?.message || "Unable to open this room right now.");
+          }
           setLoading(false);
         }
       }
@@ -6894,6 +7118,21 @@ export default function RoomChatScreen() {
     stopRoomRecordingPresence,
     stopRoomTyping,
   ]);
+
+  useEffect(() => {
+    return subscribeToOfflineNetwork((state) => {
+      const currentUserId = userIdRef.current;
+      if (state.isOnline && currentUserId && roomId) {
+        void runOfflineSyncCycle(currentUserId)
+          .catch((syncError) => console.warn("[1Go Offline] Room outbox retry deferred:", syncError))
+          .finally(() => {
+            void loadRoom(currentUserId).catch((error: any) => {
+              console.warn("[1Go Offline] Room reconnect refresh deferred:", error?.message || error);
+            });
+          });
+      }
+    });
+  }, [loadRoom, roomId]);
 
   useFocusEffect(
     useCallback(() => {
@@ -8183,9 +8422,7 @@ export default function RoomChatScreen() {
 
       setShowEmojiPicker(false);
 
-      const optimisticId = `local-${Date.now()}-${Math.random()
-        .toString(36)
-        .slice(2, 8)}`;
+      const optimisticId = Crypto.randomUUID();
 
       const optimistic: ChatMessage = {
         id: optimisticId,
@@ -8230,10 +8467,47 @@ export default function RoomChatScreen() {
         });
       }, 30);
 
+      const offlineRow = {
+        id: optimisticId,
+        room_id: roomId,
+        sender_id: currentUserId,
+        message_type: "text",
+        message_body: encodeMessageBody(text, {
+          replyToId: replyContext?.id || null,
+          mentions,
+          isAnonymous: anonymousPosting,
+        }),
+        is_anonymous: anonymousPosting,
+        view_once: false,
+        created_at: optimistic.createdAt,
+      };
+      const queueRoomMessage = async () => {
+        if (viewOnceNext) {
+          throw new Error("View Once messages require an internet connection and cannot be queued offline.");
+        }
+        await enqueueOfflineOperation(currentUserId, {
+          operation: "room_message.send",
+          entityType: "room_message",
+          entityId: optimisticId,
+          idempotencyId: optimisticId,
+          payload: { row: offlineRow, cachedMessage: { ...optimistic, viewOnce: false }, mentions },
+        });
+        void runOfflineSyncCycle(currentUserId).catch((syncError) =>
+          console.warn("[1Go Offline] Room message sync will retry:", syncError),
+        );
+        consumeComposerModes();
+      };
+
       try {
+        const networkState = await getOfflineNetworkState();
+        if (!networkState.isOnline) {
+          await queueRoomMessage();
+          return;
+        }
         const { data, error } = await supabase
           .from("room_messages")
           .insert({
+            id: optimisticId,
             room_id: roomId,
             sender_id: currentUserId,
             message_type: "text",
@@ -8300,6 +8574,15 @@ export default function RoomChatScreen() {
         );
         consumeComposerModes();
       } catch (error: any) {
+        const networkState = await getOfflineNetworkState();
+        if ((!networkState.isOnline || isRoomNetworkFailure(error)) && !viewOnceNext) {
+          try {
+            await queueRoomMessage();
+            return;
+          } catch (queueError: any) {
+            console.warn("[1Go Room Chat] Could not queue offline message:", queueError);
+          }
+        }
         setMessages((current) =>
           current.filter((message) => message.id !== optimisticId),
         );
@@ -9244,10 +9527,29 @@ export default function RoomChatScreen() {
     if (!currentUserId || !roomId || item.viewOnce || mediaDownloading[item.id]) return null;
     setMediaDownloading((current) => ({ ...current, [item.id]: true }));
     try {
+      try {
+        const durable = await getStoredMedia(currentUserId, `room:${roomId}:${item.id}`);
+        if (durable) {
+          setMessages((current) => current.map((message) => message.id === item.id ? { ...message, mediaUrl: durable.localUri } : message));
+          return durable.localUri;
+        }
+      } catch {
+        // Fall through to the legacy per-room media cache.
+      }
       const existing = item.mediaUrl;
       if (existing && (existing.startsWith("file://") || existing.startsWith("content://"))) {
         const info = await FileSystem.getInfoAsync(existing);
-        if (info.exists) return existing;
+        if (info.exists) {
+          const fileName = String(item.attachmentMetadata?.name || `${item.messageType}-${item.id}`);
+          const mimeType = getRoomAttachmentMimeType(fileName, item.attachmentMetadata?.mimeType);
+          const durable = await persistMediaForOffline(currentUserId, {
+            mediaKey: `room:${roomId}:${item.id}`,
+            uri: existing,
+            mimeType,
+            pinned: true,
+          });
+          return durable.localUri;
+        }
       }
       const remoteUrl = await createMediaUrl(item.mediaPath || item.mediaUrl, false);
       if (!remoteUrl) throw new Error("The attachment could not be prepared for download.");
@@ -9273,6 +9575,13 @@ export default function RoomChatScreen() {
       // confirming that the returned info shape contains it.
       const downloadedSizeBytes =
         "size" in info && typeof info.size === "number" ? info.size : 0;
+      const durable = await persistMediaForOffline(currentUserId, {
+        mediaKey: `room:${roomId}:${item.id}`,
+        uri: localUri,
+        mimeType,
+        pinned: true,
+      });
+      localUri = durable.localUri;
       setMessages((current) => current.map((message) => message.id === item.id
         ? {
             ...message,
@@ -9625,6 +9934,7 @@ export default function RoomChatScreen() {
             setViewerUrl(selected.mediaUrl);
           }}
           mediaPreviewUri={mediaPreviewUrls[item.id] || null}
+          onAudioPlaybackStart={() => void cacheRoomVoiceNoteOffline(item)}
           onLocationPress={openRoomAttachmentLocation}
           onOpenPost={(postId, mediaIndex, autoPlay) =>
             router.push({
@@ -9695,6 +10005,7 @@ export default function RoomChatScreen() {
       startMessageReplyFromGesture,
       highlightedMessageId,
       openViewOnce,
+      cacheRoomVoiceNoteOffline,
       router,
       screenWidth,
       mediaPreviewUrls,
@@ -9826,6 +10137,16 @@ export default function RoomChatScreen() {
       setFloatingDateLabel(getDateSeparatorLabel(first.createdAt));
     },
   ).current;
+
+  const persistRoomScrollPosition = useCallback((event: any) => {
+    const currentUserId = userIdRef.current;
+    if (!currentUserId || !roomId) return;
+    const offsetY = Number(event?.nativeEvent?.contentOffset?.y ?? 0);
+    void saveFeedPosition(currentUserId, `room_chat:${roomId}`, {
+      itemId: null,
+      offsetY: Math.max(0, offsetY),
+    }).catch(() => undefined);
+  }, [roomId]);
 
   const handleMessagesScroll = useCallback(
     (event: any) => {
@@ -10802,25 +11123,33 @@ export default function RoomChatScreen() {
               viewabilityConfig={messageViewabilityConfig}
               onViewableItemsChanged={handleViewableMessagesChanged}
               onScroll={handleMessagesScroll}
+              onScrollEndDrag={persistRoomScrollPosition}
+              onMomentumScrollEnd={(event) => {
+                persistRoomScrollPosition(event);
+                if (floatingDateTimeoutRef.current) {
+                  clearTimeout(floatingDateTimeoutRef.current);
+                }
+                floatingDateTimeoutRef.current = setTimeout(() => setShowFloatingDate(false), 500);
+              }}
               onScrollBeginDrag={() => setUnreadMessageId(null)}
               onContentSizeChange={() => {
                 if (!initialScrollDoneRef.current && timelineItems.length) {
                   initialScrollDoneRef.current = true;
                   requestAnimationFrame(() => {
                     const unreadIndex = unreadMessageId ? timelineItems.findIndex((entry) => entry.kind === "unread") : -1;
-                    if (unreadIndex >= 0) listRef.current?.scrollToIndex({ index: unreadIndex, animated: false, viewPosition: 0.12 });
-                    else listRef.current?.scrollToEnd({ animated: false });
+                    if (unreadIndex >= 0) {
+                      roomScrollRestoreAppliedRef.current = true;
+                      listRef.current?.scrollToIndex({ index: unreadIndex, animated: false, viewPosition: 0.12 });
+                    } else if (restoredRoomScrollOffsetRef.current !== null && !roomScrollRestoreAppliedRef.current) {
+                      roomScrollRestoreAppliedRef.current = true;
+                      listRef.current?.scrollToOffset({ offset: Math.max(0, restoredRoomScrollOffsetRef.current), animated: false });
+                      restoredRoomScrollOffsetRef.current = null;
+                    } else {
+                      roomScrollRestoreAppliedRef.current = true;
+                      listRef.current?.scrollToEnd({ animated: false });
+                    }
                   });
                 }
-              }}
-              onMomentumScrollEnd={() => {
-                if (floatingDateTimeoutRef.current) {
-                  clearTimeout(floatingDateTimeoutRef.current);
-                }
-                floatingDateTimeoutRef.current = setTimeout(
-                  () => setShowFloatingDate(false),
-                  500,
-                );
               }}
               onScrollToIndexFailed={(info) => {
                 setTimeout(() => {

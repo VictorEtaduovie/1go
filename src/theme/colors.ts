@@ -16,9 +16,9 @@ const themePalettes = {
       inputBackground: "#FFFFFF",
       primary: "#2563EB",
       primaryPressed: "#1D4ED8",
-      recipient: "#DBEAFE",
       accent: "#06B6D4",
       accentPressed: "#0891B2",
+      recipient: "#0891B2",
       online: "#16A34A",
       warning: "#D97706",
       textPrimary: "#101828",
@@ -36,9 +36,9 @@ const themePalettes = {
       inputBackground: "#141A2D",
       primary: "#2563EB",
       primaryPressed: "#1D4ED8",
-      recipient: "#DBEAFE",
       accent: "#06B6D4",
       accentPressed: "#0891B2",
+      recipient: "#0891B2",
       online: "#22C55E",
       warning: "#F59E0B",
       textPrimary: "#FFFFFF",
@@ -58,9 +58,9 @@ const themePalettes = {
       inputBackground: "#FFFFFF",
       primary: "#0F766E",
       primaryPressed: "#115E59",
-      recipient: "#CCFBF1",
       accent: "#2DD4BF",
       accentPressed: "#14B8A6",
+      recipient: "#14B8A6",
       online: "#16A34A",
       warning: "#D97706",
       textPrimary: "#101828",
@@ -78,9 +78,9 @@ const themePalettes = {
       inputBackground: "#112321",
       primary: "#0F766E",
       primaryPressed: "#115E59",
-      recipient: "#CCFBF1",
       accent: "#2DD4BF",
       accentPressed: "#14B8A6",
+      recipient: "#14B8A6",
       online: "#22C55E",
       warning: "#F59E0B",
       textPrimary: "#FFFFFF",
@@ -100,9 +100,9 @@ const themePalettes = {
       inputBackground: "#FFFFFF",
       primary: "#6D28D9",
       primaryPressed: "#5B21B6",
-      recipient: "#DDD6FE",
       accent: "#A78BFA",
       accentPressed: "#8B5CF6",
+      recipient: "#8B5CF6",
       online: "#16A34A",
       warning: "#D97706",
       textPrimary: "#101828",
@@ -120,9 +120,9 @@ const themePalettes = {
       inputBackground: "#1B1428",
       primary: "#6D28D9",
       primaryPressed: "#5B21B6",
-      recipient: "#DDD6FE",
       accent: "#A78BFA",
       accentPressed: "#8B5CF6",
+      recipient: "#8B5CF6",
       online: "#22C55E",
       warning: "#F59E0B",
       textPrimary: "#FFFFFF",
@@ -142,9 +142,9 @@ const themePalettes = {
       inputBackground: "#FFFFFF",
       primary: "#E11D48",
       primaryPressed: "#BE123C",
-      recipient: "#FFE4E6",
       accent: "#FB7185",
       accentPressed: "#F43F5E",
+      recipient: "#F43F5E",
       online: "#16A34A",
       warning: "#D97706",
       textPrimary: "#101828",
@@ -162,9 +162,9 @@ const themePalettes = {
       inputBackground: "#2A151C",
       primary: "#E11D48",
       primaryPressed: "#BE123C",
-      recipient: "#FFE4E6",
       accent: "#FB7185",
       accentPressed: "#F43F5E",
+      recipient: "#F43F5E",
       online: "#22C55E",
       warning: "#F59E0B",
       textPrimary: "#FFFFFF",
@@ -184,9 +184,9 @@ const themePalettes = {
       inputBackground: "#FFFFFF",
       primary: "#059669",
       primaryPressed: "#047857",
-      recipient: "#ECFDF5",
       accent: "#34D399",
       accentPressed: "#10B981",
+      recipient: "#10B981",
       online: "#16A34A",
       warning: "#D97706",
       textPrimary: "#101828",
@@ -204,9 +204,9 @@ const themePalettes = {
       inputBackground: "#11241C",
       primary: "#059669",
       primaryPressed: "#047857",
-      recipient: "#ECFDF5",
       accent: "#34D399",
       accentPressed: "#10B981",
+      recipient: "#10B981",
       online: "#22C55E",
       warning: "#F59E0B",
       textPrimary: "#FFFFFF",
@@ -263,6 +263,24 @@ export const THEME_OPTIONS: {
 ];
 
 let activeThemeName: ThemeName = "electricAzure";
+
+/**
+ * Backwards-compatible dynamic aliases used by older screens.
+ * They follow the currently active 1Go theme instead of being fixed to one palette.
+ */
+export const lightColors = new Proxy(themePalettes.electricAzure.light, {
+  get(target, property, receiver) {
+    const activePalette = themePalettes[activeThemeName].light;
+    return Reflect.get(activePalette, property, receiver);
+  },
+}) as typeof themePalettes.electricAzure.light;
+
+export const darkColors = new Proxy(themePalettes.electricAzure.dark, {
+  get(target, property, receiver) {
+    const activePalette = themePalettes[activeThemeName].dark;
+    return Reflect.get(activePalette, property, receiver);
+  },
+}) as typeof themePalettes.electricAzure.dark;
 
 export function setActiveThemeName(name: ThemeName) {
   activeThemeName = name in themePalettes ? name : "electricAzure";

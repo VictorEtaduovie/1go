@@ -37,14 +37,14 @@ export default function ChatWallpaper({
     <View
       pointerEvents="none"
       accessible={false}
-      style={[StyleSheet.absoluteFillObject, { backgroundColor: colors.background }]}
+      style={[StyleSheet.absoluteFill, { backgroundColor: colors.background }]}
     >
       <Image
         source={require('../../assets/chat-wallpapers/doodle-primary-mask.png')}
         resizeMode="cover"
         accessible={false}
         style={[
-          StyleSheet.absoluteFillObject,
+          StyleSheet.absoluteFill,
           { tintColor: colors.primary, opacity: primaryOpacity },
         ]}
       />
@@ -54,7 +54,7 @@ export default function ChatWallpaper({
         resizeMode="cover"
         accessible={false}
         style={[
-          StyleSheet.absoluteFillObject,
+          StyleSheet.absoluteFill,
           { tintColor: colors.accent, opacity: accentOpacity },
         ]}
       />

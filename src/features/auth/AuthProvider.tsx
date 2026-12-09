@@ -11,6 +11,12 @@ import { Appearance } from "react-native";
 import type { Session } from "@supabase/supabase-js";
 
 import { supabase } from "@/lib/supabase";
+import { getOfflineNetworkState } from "@/lib/offline/network";
+import {
+  forgetActiveAccount,
+  getCachedAuthBootstrap,
+  saveCachedAuthBootstrap,
+} from "@/lib/offline/account-storage";
 import {
   getThemeColors,
   setActiveThemeName,
@@ -82,6 +88,12 @@ function normalizeThemeMode(value: unknown): ColorMode {
   return value === "dark" ? "dark" : "light";
 }
 
+function isNetworkUnavailable(error: unknown): boolean {
+  const value = error as { name?: string; message?: string; cause?: unknown } | null;
+  const description = `${value?.name ?? ""} ${value?.message ?? ""} ${String(value?.cause ?? "")}`;
+  return /network request failed|failed to fetch|fetch failed|networkerror|offline|internet connection|timed?\s*out|connection refused|unable to resolve host|network is unreachable|econnreset|econnrefused|eai_again|authretryablefetcherror/i.test(description);
+}
+
 function createAppSession(
   supabaseSession: Session,
   onboardingStep: OnboardingStep,
@@ -114,13 +126,43 @@ export function AuthProvider({ children }: PropsWithChildren) {
 
   const loadApplicationSession = useCallback(
     async (supabaseSession: Session): Promise<AuthSession> => {
+      const userId = supabaseSession.user.id;
+      const cachedBootstrap = await getCachedAuthBootstrap(userId);
+
+      // A restored Supabase session plus a previously saved bootstrap is enough
+      // to enter the app shell while offline. Do not block cold launch on a
+      // profile/settings fetch that cannot succeed without connectivity.
+      const networkState = await getOfflineNetworkState();
+      if (!networkState.isOnline && cachedBootstrap) {
+        const cachedThemeName = normalizeThemeName(cachedBootstrap.themeName);
+        const cachedThemeMode = normalizeThemeMode(cachedBootstrap.themeMode);
+        applyTheme(cachedThemeName, cachedThemeMode);
+        return createAppSession(
+          supabaseSession,
+          normalizeOnboardingStep(cachedBootstrap.onboardingStep),
+          cachedThemeName,
+          cachedThemeMode,
+        );
+      }
+
       const { data: profile, error: profileError } = await supabase
         .from("profiles")
         .select("onboarding_step")
-        .eq("id", supabaseSession.user.id)
+        .eq("id", userId)
         .maybeSingle();
 
       if (profileError) {
+        if (cachedBootstrap && isNetworkUnavailable(profileError)) {
+          const cachedThemeName = normalizeThemeName(cachedBootstrap.themeName);
+          const cachedThemeMode = normalizeThemeMode(cachedBootstrap.themeMode);
+          applyTheme(cachedThemeName, cachedThemeMode);
+          return createAppSession(
+            supabaseSession,
+            normalizeOnboardingStep(cachedBootstrap.onboardingStep),
+            cachedThemeName,
+            cachedThemeMode,
+          );
+        }
         console.error("[1Go Auth] Failed to load profile:", profileError);
         throw profileError;
       }
@@ -133,34 +175,54 @@ export function AuthProvider({ children }: PropsWithChildren) {
       const { data: savedTheme, error: themeError } = await (supabase as any)
         .from("user_settings")
         .select("theme_name, theme_mode")
-        .eq("user_id", supabaseSession.user.id)
+        .eq("user_id", userId)
         .maybeSingle();
 
       if (!themeError && savedTheme) {
         themeName = normalizeThemeName(savedTheme.theme_name);
         themeMode = normalizeThemeMode(savedTheme.theme_mode);
+      } else if (themeError && isNetworkUnavailable(themeError) && cachedBootstrap) {
+        themeName = normalizeThemeName(cachedBootstrap.themeName);
+        themeMode = normalizeThemeMode(cachedBootstrap.themeMode);
       } else if (themeError) {
         const { data: legacyTheme, error: legacyError } = await (
           supabase as any
         )
           .from("user_settings")
           .select("theme_mode")
-          .eq("user_id", supabaseSession.user.id)
+          .eq("user_id", userId)
           .maybeSingle();
         if (!legacyError && legacyTheme) {
           themeMode = normalizeThemeMode(legacyTheme.theme_mode);
+        } else if (legacyError && isNetworkUnavailable(legacyError) && cachedBootstrap) {
+          themeName = normalizeThemeName(cachedBootstrap.themeName);
+          themeMode = normalizeThemeMode(cachedBootstrap.themeMode);
         } else if (themeError.code !== "42P01") {
           console.warn(
             "[1Go Auth] Saved theme unavailable; using default:",
             themeError.message,
           );
         }
+      } else if (cachedBootstrap) {
+        // Missing settings row: retain a previously selected local appearance.
+        themeName = normalizeThemeName(cachedBootstrap.themeName);
+        themeMode = normalizeThemeMode(cachedBootstrap.themeMode);
       }
 
+      const onboardingStep = normalizeOnboardingStep(profile?.onboarding_step);
       applyTheme(themeName, themeMode);
+      try {
+        await saveCachedAuthBootstrap(userId, {
+          onboardingStep,
+          themeName,
+          themeMode,
+        });
+      } catch (cacheError) {
+        console.warn("[1Go Auth] Could not save offline account bootstrap:", cacheError);
+      }
       return createAppSession(
         supabaseSession,
-        normalizeOnboardingStep(profile?.onboarding_step),
+        onboardingStep,
         themeName,
         themeMode,
       );
@@ -302,6 +364,15 @@ export function AuthProvider({ children }: PropsWithChildren) {
 
       if (error) throw error;
       applyTheme(safeThemeName, safeThemeMode);
+      try {
+        await saveCachedAuthBootstrap(session.userId, {
+          onboardingStep: session.onboardingStep,
+          themeName: safeThemeName,
+          themeMode: safeThemeMode,
+        });
+      } catch (cacheError) {
+        console.warn("[1Go Auth] Could not update offline account bootstrap:", cacheError);
+      }
       setSessionState((current) =>
         current
           ? { ...current, themeName: safeThemeName, themeMode: safeThemeMode }
@@ -350,6 +421,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
     const { error } = await supabase.auth.signOut({ scope: "local" });
     if (error) throw error;
     setSessionState(null);
+    await forgetActiveAccount();
     applyTheme(DEFAULT_THEME_NAME, DEFAULT_THEME_MODE);
   }, [applyTheme]);
 

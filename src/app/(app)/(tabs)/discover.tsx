@@ -1,8 +1,10 @@
 import { Ionicons } from "@expo/vector-icons";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
+import Constants from "expo-constants";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
   Alert,
   Image,
   ImageStyle,
@@ -22,6 +24,22 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
 import { useAuth } from "@/features/auth/AuthProvider";
+import {
+  getOfflineNetworkState,
+  subscribeToOfflineNetwork,
+} from "@/lib/offline/network";
+import {
+  cacheRecord,
+  getCachedRecord,
+  getFeedPosition,
+  saveFeedPosition,
+  getOfflinePreference,
+  setOfflinePreference,
+} from "@/lib/offline/cache-manager";
+import {
+  getStoredMedia,
+  persistMediaForOffline,
+} from "@/lib/offline/media-storage";
 
 const ROOM_BUCKET = "room-media";
 const PROFILE_BUCKET = "profile-media";
@@ -98,6 +116,40 @@ type SearchResults = {
   organizations: Organization[];
   topics: Topic[];
 };
+
+type CachedDiscoverSearchResults = {
+  results: SearchResults;
+  roomParticipantCounts: Array<[string, number]>;
+};
+
+type CachedDiscoverSnapshot = {
+  rooms: DiscoverRoom[];
+  people: Person[];
+  organizations: Organization[];
+  topics: Topic[];
+  joinedRoomIds: string[];
+  joinedRoomsCheckFailed: boolean;
+  roomParticipantCounts: Array<[string, number]>;
+  roomCategoryAffinity: Array<[string, number]>;
+  followedPeople: string[];
+  followedOrganizations: string[];
+  cachedAt: number;
+};
+
+function isExpoGoRuntime() {
+  return Constants.appOwnership === "expo";
+}
+
+function isDiscoveryCategory(value: unknown): value is DiscoveryCategory {
+  return categoryItems.some((item) => item.id === value);
+}
+
+function discoveryImageKey(
+  kind: "room" | "person" | "organization",
+  id: string,
+) {
+  return `discover-${kind}:${id}`;
+}
 
 type HashtagPost = {
   post_id: string;
@@ -391,7 +443,8 @@ function SectionEmpty({
 export default function DiscoverScreen() {
   const colorScheme = useColorScheme();
   const { height, width } = useWindowDimensions();
-  useAuth();
+  const { session } = useAuth();
+  const currentUserId = session?.userId ?? null;
   const routeParams = useLocalSearchParams<{ hashtag?: string | string[] }>();
   const rawHashtag = Array.isArray(routeParams.hashtag)
     ? routeParams.hashtag[0]
@@ -458,6 +511,10 @@ export default function DiscoverScreen() {
   const hashtagRequestRef = useRef(0);
   const recentlyShownRoomIdsRef = useRef<string[]>([]);
   const recentlyShownPeopleIdsRef = useRef<string[]>([]);
+  const cachedSnapshotRef = useRef<CachedDiscoverSnapshot | null>(null);
+  const discoveryScrollOffsetRef = useRef(0);
+  const scrollSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cacheHydratedRef = useRef(false);
 
   const isSmallScreen = height < 700;
   const isVerySmallScreen = height < 640;
@@ -626,6 +683,31 @@ export default function DiscoverScreen() {
     setHashtagLoading(true);
     setHashtagError("");
     try {
+      const network = await getOfflineNetworkState();
+      if (!network.isOnline) {
+        if (currentUserId && !isExpoGoRuntime()) {
+          const cached = await getCachedRecord<HashtagPost[]>(
+            currentUserId,
+            "discover_hashtag",
+            normalized,
+          );
+          if (requestId !== hashtagRequestRef.current) return;
+          setHashtagPosts(
+            (cached?.data ?? []).map((post) => ({
+              ...post,
+              resolvedAvatarUrl: null,
+            })),
+          );
+          setHashtagError(
+            cached ? "" : "This hashtag has not been loaded on this device yet.",
+          );
+        } else {
+          setHashtagPosts([]);
+          setHashtagError("Connect to the internet to load hashtag posts.");
+        }
+        return;
+      }
+
       const { data, error } = await (supabase as any).rpc(
         "get_discover_hashtag_posts",
         { p_hashtag: normalized, p_limit: 50 },
@@ -644,11 +726,25 @@ export default function DiscoverScreen() {
           ),
         })),
       );
-      if (requestId === hashtagRequestRef.current) setHashtagPosts(prepared);
+      if (requestId === hashtagRequestRef.current) {
+        setHashtagPosts(prepared);
+        if (currentUserId && !isExpoGoRuntime()) {
+          try {
+            await cacheRecord(
+              currentUserId,
+              "discover_hashtag",
+              normalized,
+              rows,
+              { serverUpdatedAt: new Date().toISOString() },
+            );
+          } catch {
+            // Keep Discover usable if encrypted local storage is unavailable.
+          }
+        }
+      }
     } catch (error) {
       if (requestId !== hashtagRequestRef.current) return;
       console.error("[1Go Discover] Hashtag search failed:", error);
-      setHashtagPosts([]);
       setHashtagError(
         error instanceof Error
           ? error.message
@@ -657,7 +753,7 @@ export default function DiscoverScreen() {
     } finally {
       if (requestId === hashtagRequestRef.current) setHashtagLoading(false);
     }
-  }, []);
+  }, [currentUserId]);
 
   useEffect(() => {
     if (!requestedHashtag) return;
@@ -744,14 +840,14 @@ export default function DiscoverScreen() {
     let joinedIds = new Set<string>();
     let membershipHistoryIds = new Set<string>();
     let membershipCheckFailed = false;
-    let currentUserId: string | null = null;
+    let loadedUserId: string | null = null;
     try {
       const { data: authData, error: authError } =
         await supabase.auth.getUser();
       if (authError) throw authError;
-      currentUserId = authData.user?.id ?? null;
+      loadedUserId = authData.user?.id ?? null;
 
-      if (currentUserId) {
+      if (loadedUserId) {
         const membershipRpc = await (supabase as any).rpc(
           "get_discover_joined_room_ids",
         );
@@ -772,7 +868,7 @@ export default function DiscoverScreen() {
           const membershipResult = await supabase
             .from("room_members")
             .select("room_id, status")
-            .eq("user_id", currentUserId);
+            .eq("user_id", loadedUserId);
 
           if (membershipResult.error) throw membershipResult.error;
           joinedIds = new Set(
@@ -797,12 +893,12 @@ export default function DiscoverScreen() {
     // active memberships. This query is deliberately best-effort: it must not
     // prevent Discover from loading if historical rows are unavailable.
     const nextCategoryAffinity = new Map<string, number>();
-    if (currentUserId) {
+    if (loadedUserId) {
       try {
         const historyResult = await supabase
           .from("room_members")
           .select("room_id, status")
-          .eq("user_id", currentUserId)
+          .eq("user_id", loadedUserId)
           .limit(500);
 
         if (!historyResult.error) {
@@ -856,24 +952,36 @@ export default function DiscoverScreen() {
       }
     }
 
+    if (roomResult.status === "fulfilled") {
+      setRooms(roomsWithCounts);
+      setRoomParticipantCounts(participantCounts);
+      setLiveRoomIds(strictLiveIds);
+    }
+    if (peopleResult.status === "fulfilled") {
+      setPeople(
+        resolvedPeople
+          .filter((person) => person.id)
+          .sort(
+            (a, b) =>
+              (b.shared_interests ?? 0) - (a.shared_interests ?? 0) ||
+              (b.shared_rooms ?? 0) - (a.shared_rooms ?? 0) ||
+              (b.recommendation_score ?? 0) - (a.recommendation_score ?? 0),
+          ),
+      );
+    }
+    if (organizationResult.status === "fulfilled") {
+      setOrganizations(resolvedOrganizations);
+    }
+    if (topicResult.status === "fulfilled") {
+      setTopics(topicRows);
+    }
     setRoomCategoryAffinity(nextCategoryAffinity);
-    setJoinedRoomIds(joinedIds);
-    setJoinedRoomsCheckFailed(membershipCheckFailed);
-    setRooms(roomsWithCounts);
-    setRoomParticipantCounts(participantCounts);
-    setPeople(
-      resolvedPeople
-        .filter((person) => person.id)
-        .sort(
-          (a, b) =>
-            (b.shared_interests ?? 0) - (a.shared_interests ?? 0) ||
-            (b.shared_rooms ?? 0) - (a.shared_rooms ?? 0) ||
-            (b.recommendation_score ?? 0) - (a.recommendation_score ?? 0),
-        ),
-    );
-    setOrganizations(resolvedOrganizations);
-    setTopics(topicRows);
-    setLiveRoomIds(strictLiveIds);
+    if (!membershipCheckFailed) {
+      setJoinedRoomIds(joinedIds);
+      setJoinedRoomsCheckFailed(false);
+    } else {
+      setJoinedRoomsCheckFailed(true);
+    }
 
     const successfulSections = results.filter(
       (result) => result.status === "fulfilled",
@@ -885,10 +993,31 @@ export default function DiscoverScreen() {
     }
 
     return {
-      people: resolvedPeople,
-      organizations: resolvedOrganizations,
+      rooms: roomResult.status === "fulfilled" ? roomsWithCounts : null,
+      people:
+        peopleResult.status === "fulfilled"
+          ? resolvedPeople
+              .filter((person) => person.id)
+              .sort(
+                (a, b) =>
+                  (b.shared_interests ?? 0) - (a.shared_interests ?? 0) ||
+                  (b.shared_rooms ?? 0) - (a.shared_rooms ?? 0) ||
+                  (b.recommendation_score ?? 0) - (a.recommendation_score ?? 0),
+              )
+          : null,
+      organizations:
+        organizationResult.status === "fulfilled" ? resolvedOrganizations : null,
+      topics: topicResult.status === "fulfilled" ? topicRows : null,
+      joinedRoomIds: membershipCheckFailed ? null : Array.from(joinedIds),
+      joinedRoomsCheckFailed: membershipCheckFailed,
+      roomParticipantCounts:
+        roomResult.status === "fulfilled"
+          ? Array.from(participantCounts.entries())
+          : null,
+      roomCategoryAffinity: Array.from(nextCategoryAffinity.entries()),
     };
   }, [
+    currentUserId,
     resolveOrganizationImages,
     resolvePeopleImages,
     resolveRoomImages,
@@ -902,9 +1031,14 @@ export default function DiscoverScreen() {
       if (authError) throw authError;
       const userId = authData.user?.id;
       if (!userId) {
-        setFollowedPeople(new Set());
-        setFollowedOrganizations(new Set());
-        return;
+        const emptyPeople = new Set<string>();
+        const emptyOrganizations = new Set<string>();
+        setFollowedPeople(emptyPeople);
+        setFollowedOrganizations(emptyOrganizations);
+        return {
+          followedPeople: emptyPeople,
+          followedOrganizations: emptyOrganizations,
+        };
       }
 
       // These queries must be scoped to the current user. Without follower_id,
@@ -926,54 +1060,320 @@ export default function DiscoverScreen() {
           : Promise.resolve({ data: [], error: null }),
       ]);
 
-      if (!peopleResult.error) {
-        setFollowedPeople(
-          new Set(
+      const nextFollowedPeople = peopleResult.error
+        ? null
+        : new Set(
             (peopleResult.data || [])
-              .map((row: any) => row.followed_user_id)
+              .map((row: any) => String(row.followed_user_id ?? ""))
               .filter(Boolean),
-          ),
-        );
-      }
-
-      if (!organizationsResult.error) {
-        setFollowedOrganizations(
-          new Set(
+          );
+      const nextFollowedOrganizations = organizationsResult.error
+        ? null
+        : new Set(
             (organizationsResult.data || [])
-              .map((row: any) => row.followed_organization_id)
+              .map((row: any) => String(row.followed_organization_id ?? ""))
               .filter(Boolean),
-          ),
-        );
-      }
+          );
+
+      if (nextFollowedPeople) setFollowedPeople(nextFollowedPeople);
+      if (nextFollowedOrganizations)
+        setFollowedOrganizations(nextFollowedOrganizations);
+
+      return {
+        followedPeople: nextFollowedPeople,
+        followedOrganizations: nextFollowedOrganizations,
+      };
     },
     [],
   );
 
-  const loadEverything = useCallback(
-    async (showFullLoader = true) => {
-      if (showFullLoader) setLoading(true);
-      try {
-        const discoveryData = await loadDiscovery();
-        await loadInitialFollowState(
-          discoveryData.people.map((person) => person.id),
-          discoveryData.organizations.map((organization) => organization.id),
+  const restoreCachedDiscovery = useCallback(async () => {
+    if (!currentUserId || isExpoGoRuntime()) return false;
+
+    try {
+      const cached = await getCachedRecord<CachedDiscoverSnapshot>(
+        currentUserId,
+        "discover_home",
+        "main",
+      );
+      if (!cached?.data) return false;
+
+      const snapshot = cached.data;
+      const hydrateImages = async <T extends { id: string }>(
+        items: T[],
+        kind: "room" | "person" | "organization",
+      ): Promise<Array<T & { resolvedImageUrl?: string | null }>> =>
+        Promise.all(
+          (items ?? []).map(async (item) => {
+            try {
+              const stored = await getStoredMedia(
+                currentUserId,
+                discoveryImageKey(kind, item.id),
+              );
+              return { ...item, resolvedImageUrl: stored?.localUri ?? null };
+            } catch {
+              return { ...item, resolvedImageUrl: null };
+            }
+          }),
         );
-      } catch (error: any) {
-        console.error("[1Go Discover] Load failed:", error);
-        setErrorMessage(error?.message || "Discover could not be loaded.");
-      } finally {
-        if (showFullLoader) setLoading(false);
+
+      const [cachedRooms, cachedPeople, cachedOrganizations] =
+        await Promise.all([
+          hydrateImages(snapshot.rooms ?? [], "room"),
+          hydrateImages(snapshot.people ?? [], "person"),
+          hydrateImages(snapshot.organizations ?? [], "organization"),
+        ]);
+
+      const hydratedSnapshot: CachedDiscoverSnapshot = {
+        ...snapshot,
+        rooms: cachedRooms as DiscoverRoom[],
+        people: cachedPeople as Person[],
+        organizations: cachedOrganizations as Organization[],
+      };
+      cachedSnapshotRef.current = hydratedSnapshot;
+
+      setRooms(hydratedSnapshot.rooms);
+      setPeople(hydratedSnapshot.people);
+      setOrganizations(hydratedSnapshot.organizations);
+      setTopics(hydratedSnapshot.topics ?? []);
+      setJoinedRoomIds(new Set(hydratedSnapshot.joinedRoomIds ?? []));
+      setJoinedRoomsCheckFailed(
+        hydratedSnapshot.joinedRoomsCheckFailed === true,
+      );
+      setRoomParticipantCounts(
+        new Map(hydratedSnapshot.roomParticipantCounts ?? []),
+      );
+      setRoomCategoryAffinity(
+        new Map(hydratedSnapshot.roomCategoryAffinity ?? []),
+      );
+      setFollowedPeople(new Set(hydratedSnapshot.followedPeople ?? []));
+      setFollowedOrganizations(
+        new Set(hydratedSnapshot.followedOrganizations ?? []),
+      );
+
+      // Live state is time-sensitive and is intentionally not restored offline.
+      setLiveRoomIds(new Set());
+
+      const savedCategory = await getOfflinePreference<unknown>(
+        currentUserId,
+        "discover.activeCategory",
+        "all",
+      );
+      if (isDiscoveryCategory(savedCategory)) {
+        setActiveCategory(savedCategory);
+      }
+
+      const savedPosition = await getFeedPosition(
+        currentUserId,
+        "discover:main",
+      );
+      if (savedPosition) {
+        discoveryScrollOffsetRef.current = savedPosition.offsetY;
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            scrollRef.current?.scrollTo({
+              y: Math.max(0, savedPosition.offsetY),
+              animated: false,
+            });
+          });
+        });
+      }
+
+      cacheHydratedRef.current = true;
+      setErrorMessage("");
+      setLoading(false);
+      return true;
+    } catch {
+      // Keep the existing online path available when local storage is absent.
+      return false;
+    }
+  }, [currentUserId]);
+
+  const persistDiscoverySnapshot = useCallback(
+    async (snapshot: CachedDiscoverSnapshot) => {
+      if (!currentUserId || isExpoGoRuntime()) return;
+      try {
+        const persistPreviewImages = async <T extends {
+          id: string;
+          resolvedImageUrl?: string | null;
+        }>(
+          items: T[],
+          kind: "room" | "person" | "organization",
+          cacheLimit: number,
+        ): Promise<T[]> =>
+          Promise.all(
+            (items ?? []).map(async (item, index) => {
+              if (index >= cacheLimit || !item.resolvedImageUrl) {
+                return { ...item, resolvedImageUrl: null };
+              }
+              try {
+                const stored = await persistMediaForOffline(currentUserId, {
+                  mediaKey: discoveryImageKey(kind, item.id),
+                  uri: item.resolvedImageUrl,
+                  mimeType: "image/jpeg",
+                  pinned: false,
+                });
+                return { ...item, resolvedImageUrl: stored.localUri };
+              } catch {
+                return { ...item, resolvedImageUrl: null };
+              }
+            }),
+          );
+
+        // Store thumbnails for the initial recommendation cards only, limiting
+        // background data use while keeping the most immediately visible content.
+        const [cachedRooms, cachedPeople, cachedOrganizations] =
+          await Promise.all([
+            persistPreviewImages(snapshot.rooms, "room", 8),
+            persistPreviewImages(snapshot.people, "person", 10),
+            persistPreviewImages(snapshot.organizations, "organization", 10),
+          ]);
+
+        const persistedSnapshot: CachedDiscoverSnapshot = {
+          ...snapshot,
+          rooms: cachedRooms as DiscoverRoom[],
+          people: cachedPeople as Person[],
+          organizations: cachedOrganizations as Organization[],
+          cachedAt: Date.now(),
+        };
+        await cacheRecord(
+          currentUserId,
+          "discover_home",
+          "main",
+          persistedSnapshot,
+          { serverUpdatedAt: new Date().toISOString() },
+        );
+        cachedSnapshotRef.current = persistedSnapshot;
+        cacheHydratedRef.current = true;
+      } catch {
+        // Do not block Discover if encrypted local storage is unavailable.
       }
     },
-    [loadDiscovery, loadInitialFollowState],
+    [currentUserId],
   );
+
+  const loadEverything = useCallback(
+    async (showFullLoader = true) => {
+      let restoredFromCache = false;
+      if (currentUserId && !isExpoGoRuntime()) {
+        restoredFromCache = await restoreCachedDiscovery();
+      }
+
+      if (showFullLoader && !restoredFromCache) setLoading(true);
+
+      const network = await getOfflineNetworkState();
+      if (!network.isOnline) {
+        setLiveRoomIds(new Set());
+        setErrorMessage(
+          restoredFromCache
+            ? ""
+            : "Connect to the internet to load Discovery. Previously loaded Discovery content will appear here after it has been cached on this device.",
+        );
+        setLoading(false);
+        return;
+      }
+
+      try {
+        setErrorMessage("");
+        const discoveryData = await loadDiscovery();
+        const previous = cachedSnapshotRef.current;
+        const followState = await loadInitialFollowState(
+          (discoveryData.people ?? previous?.people ?? []).map(
+            (person) => person.id,
+          ),
+          (discoveryData.organizations ?? previous?.organizations ?? []).map(
+            (organization) => organization.id,
+          ),
+        );
+
+        const snapshot: CachedDiscoverSnapshot = {
+          rooms: discoveryData.rooms ?? previous?.rooms ?? [],
+          people: discoveryData.people ?? previous?.people ?? [],
+          organizations:
+            discoveryData.organizations ?? previous?.organizations ?? [],
+          topics: discoveryData.topics ?? previous?.topics ?? [],
+          joinedRoomIds:
+            discoveryData.joinedRoomIds ?? previous?.joinedRoomIds ?? [],
+          joinedRoomsCheckFailed: discoveryData.joinedRoomsCheckFailed === true,
+          roomParticipantCounts:
+            discoveryData.roomParticipantCounts ??
+            previous?.roomParticipantCounts ??
+            [],
+          roomCategoryAffinity:
+            discoveryData.roomCategoryAffinity ??
+            previous?.roomCategoryAffinity ??
+            [],
+          followedPeople: Array.from(
+            followState.followedPeople ??
+              new Set(previous?.followedPeople ?? []),
+          ),
+          followedOrganizations: Array.from(
+            followState.followedOrganizations ??
+              new Set(previous?.followedOrganizations ?? []),
+          ),
+          cachedAt: Date.now(),
+        };
+        await persistDiscoverySnapshot(snapshot);
+      } catch (error: any) {
+        console.error("[1Go Discover] Load failed:", error);
+        if (!restoredFromCache) {
+          setErrorMessage(error?.message || "Discover could not be loaded.");
+        } else {
+          setErrorMessage("");
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [
+      currentUserId,
+      loadDiscovery,
+      loadInitialFollowState,
+      persistDiscoverySnapshot,
+      restoreCachedDiscovery,
+    ],
+  );
+
+  useEffect(() => {
+    if (!currentUserId || isExpoGoRuntime() || !cacheHydratedRef.current) return;
+    void setOfflinePreference(
+      currentUserId,
+      "discover.activeCategory",
+      activeCategory,
+    ).catch(() => undefined);
+  }, [activeCategory, currentUserId]);
 
   useFocusEffect(
     useCallback(() => {
       setCategoryScrollOffset(0);
       categoryScrollRef.current?.scrollTo({ x: 0, animated: false });
       void loadEverything(true);
-    }, [loadEverything]),
+
+      const unsubscribeNetwork = subscribeToOfflineNetwork((state) => {
+        if (state.isOnline) void loadEverything(false);
+      });
+      const appStateSubscription = AppState.addEventListener(
+        "change",
+        (state) => {
+          if (state === "active") void loadEverything(false);
+        },
+      );
+
+      return () => {
+        unsubscribeNetwork();
+        appStateSubscription.remove();
+        if (scrollSaveTimerRef.current) {
+          clearTimeout(scrollSaveTimerRef.current);
+          scrollSaveTimerRef.current = null;
+        }
+        if (currentUserId && !isExpoGoRuntime()) {
+          void saveFeedPosition(currentUserId, "discover:main", {
+            itemId: null,
+            offsetY: discoveryScrollOffsetRef.current,
+          }).catch(() => undefined);
+        }
+      };
+    }, [currentUserId, loadEverything]),
   );
 
   const handleRefresh = useCallback(async () => {
@@ -1099,10 +1499,44 @@ export default function DiscoverScreen() {
       setSearchLoading(true);
 
       try {
-        const pattern = `%${query}%`;
+        const network = await getOfflineNetworkState();
+        const cacheKey = query.toLowerCase().replace(/\s+/g, " ").slice(0, 120);
+        if (!network.isOnline) {
+          if (currentUserId && !isExpoGoRuntime()) {
+            const cached = await getCachedRecord<CachedDiscoverSearchResults>(
+              currentUserId,
+              "discover_search",
+              cacheKey,
+            );
+            if (requestId !== searchRequestRef.current) return;
+            if (cached?.data?.results) {
+              setSearchResults(cached.data.results);
+              setRoomParticipantCounts((current) =>
+                new Map([
+                  ...current.entries(),
+                  ...(cached.data.roomParticipantCounts ?? []),
+                ]),
+              );
+            } else {
+              setSearchResults({
+                rooms: [],
+                people: [],
+                organizations: [],
+                topics: [],
+              });
+            }
+          } else {
+            setSearchResults({
+              rooms: [],
+              people: [],
+              organizations: [],
+              topics: [],
+            });
+          }
+          return;
+        }
 
-        const currentUserId =
-          (await supabase.auth.getUser()).data.user?.id || null;
+        const pattern = `%${query}%`;
 
         const [
           roomNameResult,
@@ -1279,12 +1713,44 @@ export default function DiscoverScreen() {
           (current) => new Map([...current, ...searchParticipantCounts]),
         );
 
-        setSearchResults({
+        const nextSearchResults: SearchResults = {
           rooms: searchRoomsWithCounts,
           people: resolvedPeople,
           organizations: resolvedOrganizations,
           topics: topicRows,
-        });
+        };
+        setSearchResults(nextSearchResults);
+        if (currentUserId && !isExpoGoRuntime()) {
+          try {
+            const serializableResults: SearchResults = {
+              rooms: searchRoomsWithCounts.map((room) => ({
+                ...room,
+                resolvedImageUrl: null,
+              })),
+              people: resolvedPeople.map((person) => ({
+                ...person,
+                resolvedImageUrl: null,
+              })),
+              organizations: resolvedOrganizations.map((organization) => ({
+                ...organization,
+                resolvedImageUrl: null,
+              })),
+              topics: topicRows,
+            };
+            await cacheRecord(
+              currentUserId,
+              "discover_search",
+              query.toLowerCase().replace(/\s+/g, " ").slice(0, 120),
+              {
+                results: serializableResults,
+                roomParticipantCounts: Array.from(searchParticipantCounts.entries()),
+              } satisfies CachedDiscoverSearchResults,
+              { serverUpdatedAt: new Date().toISOString() },
+            );
+          } catch {
+            // Search remains usable if encrypted local storage is unavailable.
+          }
+        }
       } catch (error: any) {
         if (requestId !== searchRequestRef.current) return;
         console.error("[1Go Discover] Search failed:", error);
@@ -1298,7 +1764,12 @@ export default function DiscoverScreen() {
         if (requestId === searchRequestRef.current) setSearchLoading(false);
       }
     },
-    [resolveOrganizationImages, resolvePeopleImages, resolveRoomImages],
+    [
+      currentUserId,
+      resolveOrganizationImages,
+      resolvePeopleImages,
+      resolveRoomImages,
+    ],
   );
 
   useEffect(() => {
@@ -1499,6 +1970,21 @@ export default function DiscoverScreen() {
     }
   }, [peopleToMeet, activeCategory]);
 
+  const handleDiscoverScroll = useCallback(
+    (offsetY: number) => {
+      discoveryScrollOffsetRef.current = Math.max(0, offsetY);
+      if (!currentUserId || isExpoGoRuntime()) return;
+      if (scrollSaveTimerRef.current) clearTimeout(scrollSaveTimerRef.current);
+      scrollSaveTimerRef.current = setTimeout(() => {
+        void saveFeedPosition(currentUserId, "discover:main", {
+          itemId: null,
+          offsetY: discoveryScrollOffsetRef.current,
+        }).catch(() => undefined);
+      }, 350);
+    },
+    [currentUserId],
+  );
+
   const handleRoomPress = useCallback((roomId: string) => {
     router.push({
       pathname: "/(app)/room-chat/[id]",
@@ -1574,6 +2060,10 @@ export default function DiscoverScreen() {
         ]}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
+        onScroll={(event) =>
+          handleDiscoverScroll(event.nativeEvent.contentOffset.y)
+        }
+        scrollEventThrottle={250}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}

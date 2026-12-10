@@ -32,6 +32,7 @@ import {
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
+import Constants from "expo-constants";
 import * as Clipboard from "expo-clipboard";
 import * as ExpoLinking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
@@ -58,6 +59,21 @@ import {
 import { themes, type ThemeColors } from "@/theme/colors";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
+import {
+  cacheRecord,
+  getCachedRecord,
+  getFeedPosition,
+  removeCachedRecord,
+  saveFeedPosition,
+} from "@/lib/offline/cache-manager";
+import {
+  getStoredMedia,
+  persistMediaForOffline,
+} from "@/lib/offline/media-storage";
+import {
+  getOfflineNetworkState,
+  subscribeToOfflineNetwork,
+} from "@/lib/offline/network";
 
 type ProfileRecord = Record<string, any>;
 
@@ -255,6 +271,221 @@ const SIGNED_URL_SECONDS = 60 * 60;
 const MAX_COMMENT_IMAGES = 4;
 const MAX_COMMENT_ATTACHMENTS = 8;
 const FALLBACK_AVATAR = require("@/assets/images/icon.png");
+
+const OTHER_PROFILE_OFFLINE_NAMESPACE = "other_profile_view";
+const OTHER_PROFILE_OFFLINE_MAX_POST_IMAGES = 12;
+const OTHER_PROFILE_OFFLINE_MAX_ROOM_IMAGES = 8;
+const OTHER_PROFILE_OFFLINE_MAX_ORGANIZATION_LOGOS = 8;
+
+type OtherProfileOfflineSnapshot = {
+  profileId: string;
+  profile: ProfileRecord;
+  avatarUrl: string | null;
+  coverUrl: string | null;
+  followers: number;
+  following: number;
+  postCount: number;
+  isFollowing: boolean;
+  posts: PostItem[];
+  rooms: RoomItem[];
+  organizations: OrganizationItem[];
+  interests: string[];
+};
+
+function isExpoGoRuntime(): boolean {
+  return Constants.appOwnership === "expo";
+}
+
+function otherProfileCacheRecordId(targetParam: string): string {
+  return targetParam.trim().replace(/^@+/, "").toLowerCase();
+}
+
+function otherProfileMediaKey(kind: string, id: string): string {
+  return `other-profile:${kind}:${id}`;
+}
+
+function isOfflineImageMedia(item: PostMediaItem): boolean {
+  const value = String(item.mediaType ?? "").toLowerCase();
+  return (
+    value.includes("image") ||
+    value.includes("photo") ||
+    /\\.(jpe?g|png|webp|gif)(?:[?#]|$)/i.test(item.url)
+  );
+}
+
+async function persistOtherProfileImage(
+  userId: string,
+  mediaKey: string,
+  uri: string | null | undefined,
+): Promise<string | null> {
+  if (!uri) return null;
+  try {
+    const stored = await persistMediaForOffline(userId, {
+      mediaKey,
+      uri,
+      mimeType: "image/jpeg",
+      pinned: false,
+    });
+    return stored.localUri;
+  } catch (error) {
+    console.warn("[1Go Offline] Other-profile image cache skipped:", error);
+    return null;
+  }
+}
+
+/**
+ * Stores a privacy-checked public profile snapshot. Images are cached in a
+ * bounded amount; videos/audio are only referenced when they were already
+ * saved by the For You offline-media service. Remote signed URLs are removed
+ * from the durable snapshot because they can expire.
+ */
+async function buildOtherProfileOfflineSnapshot(
+  userId: string,
+  source: OtherProfileOfflineSnapshot,
+): Promise<OtherProfileOfflineSnapshot> {
+  const [avatarUrl, coverUrl] = await Promise.all([
+    persistOtherProfileImage(
+      userId,
+      otherProfileMediaKey("avatar", source.profileId),
+      source.avatarUrl,
+    ),
+    persistOtherProfileImage(
+      userId,
+      otherProfileMediaKey("cover", source.profileId),
+      source.coverUrl,
+    ),
+  ]);
+
+  let cachedPostImages = 0;
+
+  const cachePostMediaItems = async (
+    ownerPostId: string,
+    items: PostMediaItem[],
+  ): Promise<PostMediaItem[]> =>
+    Promise.all(
+      (items ?? []).map(async (item) => {
+        const sharedFeedKey = `for-you-post:${ownerPostId}:media:${item.id}`;
+        try {
+          const alreadyStored = await getStoredMedia(userId, sharedFeedKey);
+          if (alreadyStored) return { ...item, url: alreadyStored.localUri };
+
+          if (
+            isOfflineImageMedia(item) &&
+            item.url &&
+            cachedPostImages < OTHER_PROFILE_OFFLINE_MAX_POST_IMAGES
+          ) {
+            cachedPostImages += 1;
+            const stored = await persistMediaForOffline(userId, {
+              mediaKey: sharedFeedKey,
+              uri: item.url,
+              mimeType: item.mediaType,
+              pinned: false,
+            });
+            return { ...item, url: stored.localUri };
+          }
+        } catch (error) {
+          console.warn(
+            "[1Go Offline] Other-profile post media cache skipped:",
+            error,
+          );
+        }
+        return { ...item, url: "" };
+      }),
+    );
+
+  const posts = await Promise.all(
+    source.posts.map(async (post) => {
+      const sourceItems = post.mediaItems?.length
+        ? post.mediaItems
+        : post.mediaUrl
+          ? [
+              {
+                id: post.id,
+                url: post.mediaUrl,
+                path: post.mediaPath,
+                mediaType: post.mediaType,
+                sortOrder: 0,
+              },
+            ]
+          : [];
+      const mediaItems = await cachePostMediaItems(post.id, sourceItems);
+      const firstMedia = mediaItems[0] ?? null;
+
+      let originalPost = post.originalPost;
+      if (originalPost) {
+        const originalAvatar = await persistOtherProfileImage(
+          userId,
+          otherProfileMediaKey("original-avatar", originalPost.authorId),
+          originalPost.avatarUrl,
+        );
+        const originalMediaItems = await cachePostMediaItems(
+          originalPost.id,
+          originalPost.mediaItems ?? [],
+        );
+        originalPost = {
+          ...originalPost,
+          avatarUrl: originalAvatar,
+          mediaItems: originalMediaItems,
+        };
+      }
+
+      return {
+        ...post,
+        authorAvatarUrl: avatarUrl,
+        mediaItems,
+        mediaUrl: firstMedia?.url || null,
+        originalPost,
+        room: post.room
+          ? {
+              ...post.room,
+              imageUrl: await persistOtherProfileImage(
+                userId,
+                otherProfileMediaKey("post-room", post.room.id),
+                post.room.imageUrl,
+              ),
+            }
+          : post.room,
+      };
+    }),
+  );
+
+  const rooms = await Promise.all(
+    source.rooms.map(async (room, index) => ({
+      ...room,
+      imageUrl:
+        index < OTHER_PROFILE_OFFLINE_MAX_ROOM_IMAGES
+          ? await persistOtherProfileImage(
+              userId,
+              otherProfileMediaKey("room", room.id),
+              room.imageUrl,
+            )
+          : null,
+    })),
+  );
+
+  const organizations = await Promise.all(
+    source.organizations.map(async (organization, index) => ({
+      ...organization,
+      logoUrl:
+        index < OTHER_PROFILE_OFFLINE_MAX_ORGANIZATION_LOGOS
+          ? await persistOtherProfileImage(
+              userId,
+              otherProfileMediaKey("organization", organization.id),
+              organization.logoUrl,
+            )
+          : null,
+    })),
+  );
+
+  return {
+    ...source,
+    avatarUrl,
+    coverUrl,
+    posts,
+    rooms,
+    organizations,
+  };
+}
 
 const SHARED_POST_MESSAGE_PREFIX = "\u20631GO_SHARED_POST:";
 
@@ -2411,6 +2642,7 @@ export default function OtherUserProfileScreen() {
   const [shareSubmitting, setShareSubmitting] = useState(false);
   const [blockedByMe, setBlockedByMe] = useState(false);
   const [blockedAccess, setBlockedAccess] = useState(false);
+  const [offlineUnavailable, setOfflineUnavailable] = useState(false);
   const blockedUserIdsRef = useRef<Set<string>>(new Set());
 
   const [likesModalPostId, setLikesModalPostId] = useState<string | null>(null);
@@ -2437,6 +2669,12 @@ export default function OtherUserProfileScreen() {
   const postLayoutsRef = useRef(
     new Map<string, { y: number; height: number }>(),
   );
+  const profileScrollRef = useRef<ScrollView | null>(null);
+  const profilePositionSaveTimerRef = useRef<ReturnType<
+    typeof setTimeout
+  > | null>(null);
+  const pendingProfileRestoreOffsetRef = useRef<number | null>(null);
+  const restoredProfilePositionsRef = useRef(new Set<string>());
   const postListTopRef = useRef(0);
   const viewTimersRef = useRef(
     new Map<string, ReturnType<typeof setTimeout>>(),
@@ -2833,10 +3071,61 @@ export default function OtherUserProfileScreen() {
         return;
       }
 
-      if (showRefresh) setRefreshing(true);
-      else setLoading(true);
+      const cacheRecordId = otherProfileCacheRecordId(targetParam);
+      let hasCachedProfile = false;
+      setOfflineUnavailable(false);
 
       try {
+        // Restore this previously viewed profile before making any network
+        // request. The cache is scoped to the currently signed-in viewer.
+        if (!isExpoGoRuntime()) {
+          try {
+            const cached = await getCachedRecord<OtherProfileOfflineSnapshot>(
+              currentUserId,
+              OTHER_PROFILE_OFFLINE_NAMESPACE,
+              cacheRecordId,
+            );
+            if (cached?.data?.profileId && cached.data.profile?.id) {
+              const snapshot = cached.data;
+              hasCachedProfile = true;
+              setProfile(snapshot.profile);
+              setProfileId(snapshot.profileId);
+              setAvatarUrl(snapshot.avatarUrl);
+              setCoverUrl(snapshot.coverUrl);
+              setFollowers(snapshot.followers);
+              setFollowing(snapshot.following);
+              setPostCount(snapshot.postCount);
+              setIsFollowing(snapshot.isFollowing);
+              setPosts(snapshot.posts ?? []);
+              setRooms(snapshot.rooms ?? []);
+              setOrganizations(snapshot.organizations ?? []);
+              setInterests(snapshot.interests ?? []);
+              setBlockedAccess(false);
+              setLoading(false);
+            }
+          } catch (cacheError) {
+            console.warn(
+              "[1Go Offline] Other-profile cache read skipped:",
+              cacheError,
+            );
+          }
+        }
+
+        const networkState = await getOfflineNetworkState();
+        if (!networkState.isOnline) {
+          if (!hasCachedProfile) {
+            setOfflineUnavailable(true);
+            setProfile(null);
+            setProfileId(null);
+          }
+          setLoading(false);
+          setRefreshing(false);
+          return;
+        }
+
+        if (showRefresh) setRefreshing(true);
+        else if (!hasCachedProfile) setLoading(true);
+
         // Resolve only the profile ID first. Do not fetch the full profile until
         // the reciprocal block check has confirmed that this profile is visible.
         let profileLookupResult = await supabase
@@ -2860,6 +3149,13 @@ export default function OtherUserProfileScreen() {
           setProfile(null);
           setProfileId(null);
           setBlockedAccess(false);
+          if (!isExpoGoRuntime()) {
+            await removeCachedRecord(
+              currentUserId,
+              OTHER_PROFILE_OFFLINE_NAMESPACE,
+              cacheRecordId,
+            ).catch(() => undefined);
+          }
           return;
         }
 
@@ -2915,6 +3211,13 @@ export default function OtherUserProfileScreen() {
           setPosts([]);
           setRooms([]);
           setOrganizations([]);
+          if (!isExpoGoRuntime()) {
+            await removeCachedRecord(
+              currentUserId,
+              OTHER_PROFILE_OFFLINE_NAMESPACE,
+              cacheRecordId,
+            ).catch(() => undefined);
+          }
           return;
         }
         setBlockedAccess(false);
@@ -3649,6 +3952,7 @@ export default function OtherUserProfileScreen() {
         );
         setOrganizations(organizationsList);
 
+        let roomItemsForOfflineCache: RoomItem[] = [];
         const targetRoomIds = (roomMembershipResult.data ?? [])
           .map((item: any) => item.room_id)
           .filter(
@@ -3728,18 +4032,62 @@ export default function OtherUserProfileScreen() {
             }),
           );
 
+          roomItemsForOfflineCache = roomItems;
           setRooms(roomItems);
         } else {
+          roomItemsForOfflineCache = [];
           setRooms([]);
+        }
+
+        // Persist only after the reciprocal block check has passed and the
+        // public profile content has been fully assembled.
+        if (!isExpoGoRuntime()) {
+          try {
+            const onlineSnapshot: OtherProfileOfflineSnapshot = {
+              profileId: targetId,
+              profile: targetProfileRecord,
+              avatarUrl: resolvedAvatar,
+              coverUrl: resolvedCover,
+              followers: followerCountResult.count ?? 0,
+              following: followingCountResult.count ?? 0,
+              postCount: postsResult.count ?? postsResult.data?.length ?? 0,
+              isFollowing: Boolean(followStateResult.data),
+              posts: postItems,
+              rooms: roomItemsForOfflineCache,
+              organizations: organizationsList,
+              interests: [...new Set(interestValues)],
+            };
+            const offlineSnapshot = await buildOtherProfileOfflineSnapshot(
+              currentUserId,
+              onlineSnapshot,
+            );
+            await cacheRecord(
+              currentUserId,
+              OTHER_PROFILE_OFFLINE_NAMESPACE,
+              cacheRecordId,
+              offlineSnapshot,
+              {
+                serverUpdatedAt:
+                  firstString(targetProfileRecord, ["updated_at"]) || null,
+              },
+            );
+          } catch (cacheError) {
+            console.warn(
+              "[1Go Offline] Other-profile cache write skipped:",
+              cacheError,
+            );
+          }
         }
       } catch (error) {
         console.error("[1Go Other Profile] Failed to load:", error);
-        showInAppDialog(
-          "Unable to load profile",
-          error instanceof Error
-            ? error.message
-            : "We couldn't load this profile right now.",
-        );
+        if (!hasCachedProfile) {
+          showInAppDialog(
+            "Unable to load profile",
+            error instanceof Error
+              ? error.message
+              : "We couldn't load this profile right now.",
+          );
+        }
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -3748,9 +4096,84 @@ export default function OtherUserProfileScreen() {
     [currentUserId, targetParam, showInAppDialog],
   );
 
+  useFocusEffect(
+    useCallback(() => {
+      void loadProfile(false);
+      return undefined;
+    }, [loadProfile]),
+  );
+
   useEffect(() => {
-    void loadProfile();
-  }, [loadProfile]);
+    if (!currentUserId || isExpoGoRuntime()) return undefined;
+    let wasOnline = false;
+    const unsubscribe = subscribeToOfflineNetwork((state) => {
+      if (state.isOnline && !wasOnline) {
+        wasOnline = true;
+        void loadProfile(false);
+      } else if (!state.isOnline) {
+        wasOnline = false;
+      }
+    });
+    return unsubscribe;
+  }, [currentUserId, loadProfile]);
+
+  // Restore the last position for this visitor/profile/tab after cached
+  // profile content has been rendered.
+  useEffect(() => {
+    if (!currentUserId || isExpoGoRuntime() || !profileId || !profile) return;
+    let cancelled = false;
+    const screenKey = `other-profile:${profileId}:${activeTab}`;
+    if (restoredProfilePositionsRef.current.has(screenKey)) return undefined;
+    restoredProfilePositionsRef.current.add(screenKey);
+    void getFeedPosition(currentUserId, screenKey)
+      .then((savedPosition) => {
+        if (cancelled || !savedPosition) return;
+        pendingProfileRestoreOffsetRef.current = Math.max(
+          0,
+          savedPosition.offsetY,
+        );
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (cancelled) return;
+            const offset = pendingProfileRestoreOffsetRef.current;
+            if (offset === null) return;
+            profileScrollRef.current?.scrollTo({ y: offset, animated: false });
+            scrollOffsetRef.current = offset;
+            pendingProfileRestoreOffsetRef.current = null;
+          });
+        });
+      })
+      .catch((error) => {
+        console.warn(
+          "[1Go Offline] Other-profile position restore skipped:",
+          error,
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, currentUserId, profile, profileId]);
+
+  useEffect(() => {
+    return () => {
+      if (profilePositionSaveTimerRef.current) {
+        clearTimeout(profilePositionSaveTimerRef.current);
+        profilePositionSaveTimerRef.current = null;
+      }
+      if (currentUserId && profileId && !isExpoGoRuntime()) {
+        void saveFeedPosition(
+          currentUserId,
+          `other-profile:${profileId}:${activeTab}`,
+          { itemId: null, offsetY: Math.max(0, scrollOffsetRef.current) },
+        ).catch((error) => {
+          console.warn(
+            "[1Go Offline] Other-profile position save skipped:",
+            error,
+          );
+        });
+      }
+    };
+  }, [activeTab, currentUserId, profileId]);
 
   const openAvatarViewer = useCallback(
     (uri: string | null | undefined, name: string) => {
@@ -5472,6 +5895,48 @@ ${sourceUri}`,
     );
   }
 
+  if (offlineUnavailable && !profile) {
+    return (
+      <SafeAreaView
+        style={[styles.safeArea, { backgroundColor: colors.background }]}
+        edges={["top", "bottom"]}
+      >
+        <View style={styles.loadingScreen}>
+          <Ionicons
+            name="cloud-offline-outline"
+            size={48}
+            color={colors.textSecondary}
+          />
+          <Text style={[styles.loadingTitle, { color: colors.textPrimary }]}>
+            Profile unavailable offline
+          </Text>
+          <Text
+            style={[
+              styles.emptyDescription,
+              {
+                color: colors.textSecondary,
+                textAlign: "center",
+                marginTop: 8,
+              },
+            ]}
+          >
+            Open this profile while connected to the internet once to make it
+            available here later.
+          </Text>
+          <Pressable
+            onPress={handleBack}
+            style={[
+              styles.primaryButton,
+              { backgroundColor: colors.primary, marginTop: 18 },
+            ]}
+          >
+            <Text style={styles.primaryButtonText}>Back</Text>
+          </Pressable>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
   if (blockedAccess) {
     return (
       <SafeAreaView
@@ -5545,6 +6010,7 @@ ${sourceUri}`,
       edges={["top", "bottom"]}
     >
       <ScrollView
+        ref={profileScrollRef}
         showsVerticalScrollIndicator={false}
         onLayout={(event) => {
           scrollViewportHeightRef.current = event.nativeEvent.layout.height;
@@ -5552,6 +6018,25 @@ ${sourceUri}`,
         }}
         onScroll={(event) => {
           scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+          if (currentUserId && profileId && !isExpoGoRuntime()) {
+            if (profilePositionSaveTimerRef.current) {
+              clearTimeout(profilePositionSaveTimerRef.current);
+            }
+            const offsetY = Math.max(0, event.nativeEvent.contentOffset.y);
+            const screenKey = `other-profile:${profileId}:${activeTab}`;
+            profilePositionSaveTimerRef.current = setTimeout(() => {
+              void saveFeedPosition(currentUserId, screenKey, {
+                itemId: null,
+                offsetY,
+              }).catch((error) => {
+                console.warn(
+                  "[1Go Offline] Other-profile position save skipped:",
+                  error,
+                );
+              });
+              profilePositionSaveTimerRef.current = null;
+            }, 450);
+          }
           checkVisiblePosts();
         }}
         scrollEventThrottle={150}

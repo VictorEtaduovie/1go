@@ -7,6 +7,7 @@ import React, {
 } from "react";
 import {
   ActivityIndicator,
+  AppState,
   Animated,
   Alert,
   BackHandler,
@@ -40,6 +41,7 @@ import * as WebBrowser from "expo-web-browser";
 import { Ionicons } from "@expo/vector-icons";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
+import Constants from "expo-constants";
 import * as ImagePicker from "expo-image-picker";
 import * as ImageManipulator from "expo-image-manipulator";
 import { File, Paths } from "expo-file-system";
@@ -56,6 +58,22 @@ import {
 import { useAuth } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
+import {
+  getOfflineNetworkState,
+  subscribeToOfflineNetwork,
+} from "@/lib/offline/network";
+import {
+  getCachedRecord,
+  saveFeedPosition,
+  getFeedPosition,
+  cacheRecord,
+  getOfflinePreference,
+  setOfflinePreference,
+} from "@/lib/offline/cache-manager";
+import {
+  getStoredMedia,
+  persistMediaForOffline,
+} from "@/lib/offline/media-storage";
 
 // Enable smooth expand/collapse layout transitions on Android.
 if (Platform.OS === "android") {
@@ -69,6 +87,12 @@ const SIGNED_URL_SECONDS = 60 * 60;
 const MAX_FEED_POSTS = 60;
 const MAX_FEED_CANDIDATES = 180;
 
+// Expo Go does not include SQLCipher. A custom 1Go development/preview build
+// has appOwnership === null and can use the encrypted offline database.
+function isExpoGoRuntime(): boolean {
+  return Constants.appOwnership === "expo";
+}
+
 // A room is shown in Live Now only when its messages meet the same
 // activity thresholds used by the Messages screen.
 const LIVE_WINDOW_MS = 5 * 60 * 1000;
@@ -79,6 +103,75 @@ const LIVE_MIN_MESSAGES_1M = 2;
 
 type FeedTab = "forYou" | "following";
 type FeedPostFilter = "all" | "videos";
+type CachedFeedSnapshot = {
+  posts: Post[];
+  avatarUrl: string | null;
+  cachedAt: number;
+};
+
+function feedMediaCacheKey(postId: string, mediaId: string): string {
+  return `for-you-post:${postId}:media:${mediaId}`;
+}
+
+async function hydrateFeedPostFromLocalMedia(
+  userId: string,
+  post: Post,
+): Promise<Post> {
+  const hydrateItems = async (ownerPostId: string, items: PostMediaItem[]) => {
+    const resolved = await Promise.all(
+      items.map(async (item) => {
+        try {
+          const stored = await getStoredMedia(
+            userId,
+            feedMediaCacheKey(ownerPostId, item.id),
+          );
+          return stored
+            ? { ...item, url: stored.localUri, offlineUnavailable: false }
+            : { ...item, url: "", offlineUnavailable: true };
+        } catch {
+          // Retain the attachment metadata even if its local-cache lookup fails.
+          // The UI can show the offline placeholder without losing the post/media
+          // ordering or incorrectly changing the Videos filter.
+          return { ...item, url: "", offlineUnavailable: true };
+        }
+      }),
+    );
+    return resolved;
+  };
+
+  const sourceMediaItems = post.mediaItems?.length
+    ? post.mediaItems
+    : post.mediaUrl
+      ? [
+          {
+            id: post.id,
+            url: post.mediaUrl,
+            path: post.mediaPath,
+            mediaType: post.mediaType,
+            sortOrder: 0,
+          },
+        ]
+      : [];
+  const mediaItems = await hydrateItems(post.id, sourceMediaItems);
+  const originalPost = post.originalPost
+    ? {
+        ...post.originalPost,
+        mediaItems: await hydrateItems(
+          post.originalPost.id,
+          post.originalPost.mediaItems ?? [],
+        ),
+      }
+    : post.originalPost;
+  const primary = mediaItems[0] ?? null;
+  return {
+    ...post,
+    mediaItems,
+    mediaUrl: primary?.url ?? null,
+    mediaPath: primary?.path ?? null,
+    mediaType: primary?.mediaType ?? null,
+    originalPost,
+  };
+}
 
 type Room = {
   id: string;
@@ -98,6 +191,7 @@ type PostMediaItem = {
   mediaType: string | null;
   sortOrder: number;
   durationMs?: number | null;
+  offlineUnavailable?: boolean;
 };
 
 type EmbeddedOriginalPost = {
@@ -2228,11 +2322,9 @@ function VideoThumbnailTile({ uri }: { uri: string }) {
 
 function ViewerVideo({
   uri,
-  allowDownload = false,
   autoPlay = false,
 }: {
   uri: string;
-  allowDownload?: boolean;
   autoPlay?: boolean;
 }) {
   const player = useVideoPlayer(uri);
@@ -2303,16 +2395,48 @@ function ViewerVideo({
           <ActivityIndicator size="small" color="#FFFFFF" />
         </View>
       ) : null}
-      {allowDownload && isPlaying ? (
-        <View
-          pointerEvents="none"
-          accessible
-          accessibilityLabel="Video downloads are allowed"
-          style={styles.mediaDownloadButton}
-        >
-          <Ionicons name="download-outline" size={16} color="#FFFFFF" />
-        </View>
-      ) : null}
+    </View>
+  );
+}
+
+function OfflineMediaPlaceholder({
+  colors,
+  style,
+}: {
+  colors: ThemeColors;
+  style?: any;
+}) {
+  return (
+    <View
+      style={[
+        {
+          flex: 1,
+          minHeight: 140,
+          width: "100%",
+          alignItems: "center",
+          justifyContent: "center",
+          paddingHorizontal: 16,
+          backgroundColor: colors.disabledBackground,
+        },
+        style,
+      ]}
+    >
+      <Ionicons
+        name="cloud-offline-outline"
+        size={25}
+        color={colors.textSecondary}
+      />
+      <Text
+        style={{
+          color: colors.textSecondary,
+          fontSize: 12,
+          fontWeight: "600",
+          textAlign: "center",
+          marginTop: 7,
+        }}
+      >
+        Not saved for offline viewing
+      </Text>
     </View>
   );
 }
@@ -2334,20 +2458,24 @@ function AdaptivePostMediaTile({
 }) {
   const isVideo = Boolean(item.mediaType?.toLowerCase().includes("video"));
   const isAudio = Boolean(item.mediaType?.toLowerCase().includes("audio"));
+  const offlineUnavailable = Boolean(item.offlineUnavailable || !item.url);
   const isMultiMedia = total > 1;
   const [aspectRatio, setAspectRatio] = useState(
     isMultiMedia ? 1 : isAudio ? 2.35 : isVideo ? 16 / 9 : 4 / 5,
   );
   return (
     <Pressable
+      disabled={offlineUnavailable}
       onPress={() => onPress(index)}
       accessibilityRole="button"
       accessibilityLabel={
-        isAudio
-          ? `Play voice note ${index + 1}`
-          : isVideo
-            ? `Play video ${index + 1}`
-            : `Preview photo ${index + 1}`
+        offlineUnavailable
+          ? `Media ${index + 1} is not saved for offline viewing`
+          : isAudio
+            ? `Play voice note ${index + 1}`
+            : isVideo
+              ? `Play video ${index + 1}`
+              : `Preview photo ${index + 1}`
       }
       style={{
         width: isMultiMedia ? "49.7%" : "100%",
@@ -2361,7 +2489,9 @@ function AdaptivePostMediaTile({
         borderWidth: isAudio ? StyleSheet.hairlineWidth : 0,
       }}
     >
-      {isVideo ? (
+      {offlineUnavailable ? (
+        <OfflineMediaPlaceholder colors={colors} />
+      ) : isVideo ? (
         <VideoThumbnailTile uri={item.url} />
       ) : isAudio ? (
         <View
@@ -2466,6 +2596,7 @@ function PostMediaViewer({
   colors,
   onClose,
   onShareMedia,
+  onDownloadMedia,
 }: {
   visible: boolean;
   post: Post | null;
@@ -2473,6 +2604,7 @@ function PostMediaViewer({
   autoPlay?: boolean;
   colors: ThemeColors;
   onClose: () => void;
+  onDownloadMedia: (post: Post, media: PostMediaItem) => void;
   onShareMedia: (
     uri: string,
     kind: "photo" | "video",
@@ -2522,24 +2654,42 @@ function PostMediaViewer({
           <Text style={styles.mediaViewerCounter}>
             {activeIndex + 1} / {media.length}
           </Text>
-          {isVideo ? (
-            <Pressable
-              onPress={() => setMenuVisible(true)}
-              hitSlop={10}
-              style={styles.viewerHeaderButton}
-              accessibilityLabel="Video options"
-            >
-              <Ionicons name="ellipsis-vertical" size={24} color="#FFFFFF" />
-            </Pressable>
+          {!activeMedia?.url || activeMedia.offlineUnavailable ? (
+            <View style={styles.viewerHeaderButton} />
+          ) : isVideo ? (
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              {post.allowVideoDownloads !== false ? (
+                <Pressable
+                  onPress={() =>
+                    activeMedia && onDownloadMedia(post, activeMedia)
+                  }
+                  hitSlop={10}
+                  style={styles.viewerHeaderButton}
+                  accessibilityLabel="Save video for offline viewing"
+                >
+                  <Ionicons name="download-outline" size={22} color="#FFFFFF" />
+                </Pressable>
+              ) : null}
+              <Pressable
+                onPress={() => setMenuVisible(true)}
+                hitSlop={10}
+                style={styles.viewerHeaderButton}
+                accessibilityLabel="Video options"
+              >
+                <Ionicons name="ellipsis-vertical" size={24} color="#FFFFFF" />
+              </Pressable>
+            </View>
           ) : isAudio ? (
             <View style={styles.viewerHeaderButton} />
           ) : (
             <View style={{ flexDirection: "row", alignItems: "center" }}>
               <Pressable
-                onPress={() => {}}
+                onPress={() => {
+                  if (post && activeMedia) onDownloadMedia(post, activeMedia);
+                }}
                 hitSlop={10}
                 style={styles.viewerHeaderButton}
-                accessibilityLabel="Download image (not available yet)"
+                accessibilityLabel="Save image for offline viewing"
               >
                 <Ionicons name="download-outline" size={22} color="#FFFFFF" />
               </Pressable>
@@ -2578,11 +2728,15 @@ function PostMediaViewer({
                 justifyContent: "center",
               }}
             >
-              {item.mediaType?.toLowerCase().includes("video") ? (
+              {item.offlineUnavailable || !item.url ? (
+                <OfflineMediaPlaceholder
+                  colors={colors}
+                  style={{ width, height: height - 150 }}
+                />
+              ) : item.mediaType?.toLowerCase().includes("video") ? (
                 index === activeIndex ? (
                   <ViewerVideo
                     uri={item.url}
-                    allowDownload={post.allowVideoDownloads !== false}
                     autoPlay={autoPlay && index === initialIndex}
                   />
                 ) : (
@@ -3319,9 +3473,18 @@ function PostCard({
           ) : null}
           {post.originalPost.mediaItems.length ? (
             post.originalPost.mediaItems.length === 1 &&
-            post.originalPost.mediaItems[0].mediaType
-              ?.toLowerCase()
-              .includes("audio") ? (
+            (post.originalPost.mediaItems[0].offlineUnavailable ||
+              !post.originalPost.mediaItems[0].url) ? (
+              <View style={{ paddingHorizontal: 10, paddingBottom: 10 }}>
+                <OfflineMediaPlaceholder
+                  colors={colors}
+                  style={{ height: 150 }}
+                />
+              </View>
+            ) : post.originalPost.mediaItems.length === 1 &&
+              post.originalPost.mediaItems[0].mediaType
+                ?.toLowerCase()
+                .includes("audio") ? (
               <View style={{ paddingHorizontal: 10, paddingBottom: 10 }}>
                 <AudioClipPlayer
                   uri={post.originalPost.mediaItems[0].url}
@@ -3387,7 +3550,14 @@ function PostCard({
         </Pressable>
       ) : null}
       {mediaItems.length ? (
-        firstIsAudio && mediaItems.length === 1 ? (
+        mediaItems.length === 1 &&
+        (mediaItems[0].offlineUnavailable || !mediaItems[0].url) ? (
+          <View
+            style={{ paddingHorizontal: horizontalPadding, paddingTop: 10 }}
+          >
+            <OfflineMediaPlaceholder colors={colors} style={{ height: 180 }} />
+          </View>
+        ) : firstIsAudio && mediaItems.length === 1 ? (
           <View
             style={{ paddingHorizontal: horizontalPadding, paddingTop: 10 }}
           >
@@ -5331,7 +5501,11 @@ export default function ForYouScreen() {
 
   const [activeFeed, setActiveFeed] = useState<FeedTab>("forYou");
   const [feedPostFilter, setFeedPostFilter] = useState<FeedPostFilter>("all");
+  const [feedPreferencesUserId, setFeedPreferencesUserId] = useState<
+    string | null
+  >(null);
   const [posts, setPosts] = useState<Post[]>([]);
+  const [feedRestoreVersion, setFeedRestoreVersion] = useState(0);
   const [liveRooms, setLiveRooms] = useState<Room[]>([]);
   const liveRoomCandidatesRef = useRef<Room[]>([]);
   const [currentAvatarUrl, setCurrentAvatarUrl] = useState<string | null>(null);
@@ -5404,6 +5578,12 @@ export default function ForYouScreen() {
   const scrollViewportHeightRef = useRef(0);
   const feedScrollRef = useRef<ScrollView | null>(null);
   const lastFeedScrollYRef = useRef(0);
+  const feedPositionSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const restoredFeedPositionKeysRef = useRef<Set<string>>(new Set());
+  const pendingFeedPositionRestoreRef = useRef<string | null>(null);
+  const feedScreenFocusedRef = useRef(false);
   const feedFilterHiddenRef = useRef(false);
   const feedFilterBarHeight = useRef(new Animated.Value(44)).current;
   const [routePostLayoutVersion, setRoutePostLayoutVersion] = useState(0);
@@ -5429,6 +5609,164 @@ export default function ForYouScreen() {
       feedPostFilter === "videos" ? posts.filter(postHasOnlyVideoMedia) : posts,
     [feedPostFilter, posts],
   );
+
+  const saveCurrentFeedPosition = useCallback(
+    (userId: string, screenKey: string, absoluteOffsetY: number) => {
+      const anchor = [...viewLayoutsRef.current.entries()]
+        .filter(([, layout]) => layout.y + layout.height > absoluteOffsetY + 1)
+        .sort((a, b) => a[1].y - b[1].y)[0];
+      if (anchor) {
+        const [itemId, layout] = anchor;
+        return saveFeedPosition(userId, screenKey, {
+          itemId,
+          offsetY: Math.max(0, absoluteOffsetY - layout.y),
+          pageCursor: null,
+        });
+      }
+      return saveFeedPosition(userId, screenKey, {
+        itemId: null,
+        offsetY: Math.max(0, absoluteOffsetY),
+        pageCursor: null,
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!currentUserId) {
+      setActiveFeed("forYou");
+      setFeedPostFilter("all");
+      setFeedPreferencesUserId(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const restoreFeedPreferences = async () => {
+      let savedFeed: FeedTab = "forYou";
+      let savedFilter: FeedPostFilter = "all";
+      if (!isExpoGoRuntime()) {
+        try {
+          const [feedPreference, filterPreference] = await Promise.all([
+            getOfflinePreference<FeedTab>(
+              currentUserId,
+              "for_you_active_tab",
+              "forYou",
+            ),
+            getOfflinePreference<FeedPostFilter>(
+              currentUserId,
+              "for_you_post_filter",
+              "all",
+            ),
+          ]);
+          if (feedPreference === "forYou" || feedPreference === "following") {
+            savedFeed = feedPreference;
+          }
+          if (filterPreference === "all" || filterPreference === "videos") {
+            savedFilter = filterPreference;
+          }
+        } catch {
+          // Feed remains usable with default preferences if local storage is unavailable.
+        }
+      }
+      if (cancelled) return;
+      setActiveFeed(savedFeed);
+      setFeedPostFilter(savedFilter);
+      setFeedPreferencesUserId(currentUserId);
+    };
+
+    void restoreFeedPreferences();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUserId]);
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      feedPreferencesUserId !== currentUserId ||
+      isExpoGoRuntime()
+    )
+      return;
+    void Promise.all([
+      setOfflinePreference(currentUserId, "for_you_active_tab", activeFeed),
+      setOfflinePreference(
+        currentUserId,
+        "for_you_post_filter",
+        feedPostFilter,
+      ),
+    ]).catch(() => undefined);
+  }, [activeFeed, currentUserId, feedPostFilter, feedPreferencesUserId]);
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      feedPreferencesUserId !== currentUserId ||
+      isExpoGoRuntime() ||
+      !posts.length
+    )
+      return;
+
+    const screenKey = `for-you:${activeFeed}:${feedPostFilter}`;
+    if (requestedPostId) {
+      restoredFeedPositionKeysRef.current.add(screenKey);
+      pendingFeedPositionRestoreRef.current = null;
+      return; // Notification/deep-link post positioning takes priority.
+    }
+    if (restoredFeedPositionKeysRef.current.has(screenKey)) return;
+    if (
+      pendingFeedPositionRestoreRef.current &&
+      pendingFeedPositionRestoreRef.current !== screenKey
+    )
+      return;
+
+    let cancelled = false;
+    void getFeedPosition(currentUserId, screenKey)
+      .then((position) => {
+        if (cancelled) return;
+        if (position && Number.isFinite(position.offsetY)) {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              if (cancelled) return;
+              const anchorLayout = position.itemId
+                ? viewLayoutsRef.current.get(position.itemId)
+                : undefined;
+              // Prefer the saved post ID + its relative offset. If the post is
+              // no longer in this feed snapshot, fall back to the absolute
+              // offset recorded at the time of navigation.
+              const offsetY = Math.max(
+                0,
+                anchorLayout
+                  ? anchorLayout.y + position.offsetY
+                  : position.offsetY,
+              );
+              scrollOffsetRef.current = offsetY;
+              lastFeedScrollYRef.current = offsetY;
+              feedScrollRef.current?.scrollTo({ y: offsetY, animated: false });
+              checkVisiblePosts();
+            });
+          });
+        }
+        restoredFeedPositionKeysRef.current.add(screenKey);
+        pendingFeedPositionRestoreRef.current = null;
+      })
+      .catch(() => {
+        restoredFeedPositionKeysRef.current.add(screenKey);
+        pendingFeedPositionRestoreRef.current = null;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeFeed,
+    currentUserId,
+    feedPostFilter,
+    feedPreferencesUserId,
+    feedRestoreVersion,
+    posts.length,
+    requestedPostId,
+  ]);
 
   useEffect(() => {
     const showEvent =
@@ -5628,8 +5966,19 @@ export default function ForYouScreen() {
     return () => {
       viewTimersRef.current.forEach((timer) => clearTimeout(timer));
       viewTimersRef.current.clear();
+      if (feedPositionSaveTimerRef.current) {
+        clearTimeout(feedPositionSaveTimerRef.current);
+        feedPositionSaveTimerRef.current = null;
+      }
+      if (currentUserId && !isExpoGoRuntime()) {
+        void saveCurrentFeedPosition(
+          currentUserId,
+          `for-you:${activeFeed}:${feedPostFilter}`,
+          scrollOffsetRef.current,
+        ).catch(() => undefined);
+      }
     };
-  }, []);
+  }, [activeFeed, currentUserId, feedPostFilter, saveCurrentFeedPosition]);
 
   const recordPostLayout = useCallback(
     (postId: string, y: number, height: number) => {
@@ -5679,15 +6028,49 @@ export default function ForYouScreen() {
       }
 
       lastFeedScrollYRef.current = y;
+
+      // Persist the feed position locally so a cold offline launch returns to
+      // the same place. Debounce writes to avoid a SQLite write on every frame.
+      if (!isExpoGoRuntime() && currentUserId) {
+        if (feedPositionSaveTimerRef.current) {
+          clearTimeout(feedPositionSaveTimerRef.current);
+        }
+        const screenKey = `for-you:${activeFeed}:${feedPostFilter}`;
+        feedPositionSaveTimerRef.current = setTimeout(() => {
+          void saveCurrentFeedPosition(currentUserId, screenKey, y).catch(
+            () => undefined,
+          );
+        }, 450);
+      }
+
       // Preserve For You's existing post-view/autoplay visibility tracking.
       checkVisiblePosts();
     },
-    [checkVisiblePosts, feedFilterBarHeight],
+    [
+      activeFeed,
+      checkVisiblePosts,
+      currentUserId,
+      feedFilterBarHeight,
+      feedPostFilter,
+      saveCurrentFeedPosition,
+    ],
   );
 
   const selectFeedPostFilter = useCallback(
     (nextFilter: FeedPostFilter) => {
       if (nextFilter === feedPostFilter) return;
+      if (feedPositionSaveTimerRef.current) {
+        clearTimeout(feedPositionSaveTimerRef.current);
+        feedPositionSaveTimerRef.current = null;
+      }
+
+      if (currentUserId && !isExpoGoRuntime()) {
+        void saveCurrentFeedPosition(
+          currentUserId,
+          `for-you:${activeFeed}:${feedPostFilter}`,
+          scrollOffsetRef.current,
+        ).catch(() => undefined);
+      }
 
       const nextVisiblePostIds = new Set(
         (nextFilter === "videos"
@@ -5707,9 +6090,44 @@ export default function ForYouScreen() {
       setActiveVisiblePostId((current) =>
         current && nextVisiblePostIds.has(current) ? current : null,
       );
+      pendingFeedPositionRestoreRef.current = `for-you:${activeFeed}:${nextFilter}`;
+      restoredFeedPositionKeysRef.current.delete(
+        `for-you:${activeFeed}:${nextFilter}`,
+      );
+      scrollOffsetRef.current = 0;
+      lastFeedScrollYRef.current = 0;
+      feedScrollRef.current?.scrollTo({ y: 0, animated: false });
       setFeedPostFilter(nextFilter);
     },
-    [feedPostFilter, posts],
+    [activeFeed, currentUserId, feedPostFilter, posts, saveCurrentFeedPosition],
+  );
+
+  const selectFeedTab = useCallback(
+    (nextFeed: FeedTab) => {
+      if (nextFeed === activeFeed) return;
+      if (feedPositionSaveTimerRef.current) {
+        clearTimeout(feedPositionSaveTimerRef.current);
+        feedPositionSaveTimerRef.current = null;
+      }
+      if (currentUserId && !isExpoGoRuntime()) {
+        void saveCurrentFeedPosition(
+          currentUserId,
+          `for-you:${activeFeed}:${feedPostFilter}`,
+          scrollOffsetRef.current,
+        ).catch(() => undefined);
+      }
+      viewLayoutsRef.current.clear();
+      setActiveVisiblePostId(null);
+      pendingFeedPositionRestoreRef.current = `for-you:${nextFeed}:${feedPostFilter}`;
+      restoredFeedPositionKeysRef.current.delete(
+        `for-you:${nextFeed}:${feedPostFilter}`,
+      );
+      scrollOffsetRef.current = 0;
+      lastFeedScrollYRef.current = 0;
+      feedScrollRef.current?.scrollTo({ y: 0, animated: false });
+      setActiveFeed(nextFeed);
+    },
+    [activeFeed, currentUserId, feedPostFilter, saveCurrentFeedPosition],
   );
 
   const onFeedViewportLayout = useCallback(
@@ -5781,6 +6199,58 @@ export default function ForYouScreen() {
   const openLikes = useCallback((post: Post) => {
     setReactionTarget({ kind: "post", id: post.id });
   }, []);
+
+  const saveFeedMediaForOffline = useCallback(
+    async (targetPost: Post, mediaItem: PostMediaItem) => {
+      if (!currentUserId || !mediaItem.url) return;
+      if (isExpoGoRuntime()) {
+        Alert.alert(
+          "Offline media requires the 1Go build",
+          "Install the SQLCipher-enabled 1Go development build to save feed media for offline viewing.",
+        );
+        return;
+      }
+      try {
+        const stored = await persistMediaForOffline(currentUserId, {
+          mediaKey: feedMediaCacheKey(targetPost.id, mediaItem.id),
+          uri: mediaItem.url,
+          mimeType: mediaItem.mediaType,
+          pinned: true,
+        });
+        const replaceMedia = (post: Post): Post => {
+          if (post.id !== targetPost.id) return post;
+          const mediaItems = (post.mediaItems ?? []).map((item) =>
+            item.id === mediaItem.id ? { ...item, url: stored.localUri } : item,
+          );
+          const firstMedia = mediaItems[0] ?? null;
+          return {
+            ...post,
+            mediaItems,
+            mediaUrl: firstMedia?.url ?? post.mediaUrl,
+          };
+        };
+        setPosts((current) => current.map(replaceMedia));
+        setMediaViewerPostOverride((current) =>
+          current && current.id === targetPost.id
+            ? replaceMedia(current)
+            : current,
+        );
+        Alert.alert(
+          "Saved for offline viewing",
+          "This media is now stored on this device.",
+        );
+      } catch (error) {
+        console.warn("[1Go Offline] Feed media could not be saved:", error);
+        Alert.alert(
+          "Couldn't save media",
+          error instanceof Error
+            ? error.message
+            : "Please try again while online.",
+        );
+      }
+    },
+    [currentUserId],
+  );
 
   const openMediaViewer = useCallback(
     (post: Post, index: number, autoPlay = false) => {
@@ -5983,6 +6453,51 @@ ${shareUri}`,
       setLoading(false);
       return;
     }
+    if (feedPreferencesUserId !== currentUserId) return;
+    let restoredFromDisk = false;
+    if (!isExpoGoRuntime()) {
+      try {
+        const cachedResult = await getCachedRecord<CachedFeedSnapshot>(
+          currentUserId,
+          "for_you_feed",
+          activeFeed,
+        );
+        if (cachedResult?.data?.posts?.length) {
+          const hydratedPosts = await Promise.all(
+            cachedResult.data.posts.map((post) =>
+              hydrateFeedPostFromLocalMedia(currentUserId, post),
+            ),
+          );
+          setPosts(hydratedPosts);
+          setFeedRestoreVersion((value) => value + 1);
+          setCurrentAvatarUrl(cachedResult.data.avatarUrl ?? null);
+          // Live status is time-sensitive. Never show stale cached rooms as LIVE
+          // while offline; the online refresh will recalculate eligibility.
+          setLiveRooms([]);
+          setLoading(false);
+          restoredFromDisk = true;
+          pendingFeedPositionRestoreRef.current = `for-you:${activeFeed}:${feedPostFilter}`;
+        }
+      } catch {
+        // Keep the existing online feed path usable if the optional local cache
+        // is unavailable (including while Expo Go is being used for UI tests).
+      }
+    }
+
+    const networkState = await getOfflineNetworkState();
+    if (!networkState.isOnline) {
+      setLiveRooms([]);
+      liveRoomCandidatesRef.current = [];
+      if (!restoredFromDisk) {
+        setPosts([]);
+        setErrorText("You're offline. Connect to load your For You feed.");
+      } else {
+        setErrorText(null);
+      }
+      setLoading(false);
+      return;
+    }
+
     try {
       setErrorText(null);
       const [
@@ -6692,12 +7207,29 @@ ${shareUri}`,
         : rankedPosts;
       const finalPosts = orderedPosts.slice(0, MAX_FEED_POSTS);
       setPosts(finalPosts);
+      setFeedRestoreVersion((value) => value + 1);
       forYouCache.set(`${currentUserId}:${activeFeed}`, {
         posts: finalPosts,
         avatarUrl: avatar,
         liveRooms,
         cachedAt: Date.now(),
       });
+      if (!isExpoGoRuntime()) {
+        const snapshot: CachedFeedSnapshot = {
+          posts: finalPosts,
+          avatarUrl: avatar,
+          cachedAt: Date.now(),
+        };
+        void cacheRecord(currentUserId, "for_you_feed", activeFeed, snapshot, {
+          serverUpdatedAt: new Date().toISOString(),
+          syncState: "synced",
+        }).catch((cacheError) => {
+          console.warn(
+            "[1Go Offline] For You feed snapshot could not be saved:",
+            cacheError,
+          );
+        });
+      }
     } catch (error) {
       console.error("[1Go For You] Feed load failed:", error);
       setErrorText(
@@ -6705,16 +7237,71 @@ ${shareUri}`,
           ? error.message
           : "We couldn't load your feed right now.",
       );
-      setPosts([]);
+      if (!restoredFromDisk) setPosts([]);
     }
-  }, [activeFeed, currentUserId, requestedPostId]);
+  }, [
+    activeFeed,
+    currentUserId,
+    requestedPostId,
+    feedPostFilter,
+    feedPreferencesUserId,
+  ]);
 
   useFocusEffect(
     useCallback(() => {
+      feedScreenFocusedRef.current = true;
+      const screenKey = `for-you:${activeFeed}:${feedPostFilter}`;
+      restoredFeedPositionKeysRef.current.delete(screenKey);
+      pendingFeedPositionRestoreRef.current = screenKey;
       void loadFeed();
-      return undefined;
-    }, [loadFeed]),
+      return () => {
+        feedScreenFocusedRef.current = false;
+        if (feedPositionSaveTimerRef.current) {
+          clearTimeout(feedPositionSaveTimerRef.current);
+          feedPositionSaveTimerRef.current = null;
+        }
+        if (currentUserId && !isExpoGoRuntime()) {
+          void saveCurrentFeedPosition(
+            currentUserId,
+            screenKey,
+            scrollOffsetRef.current,
+          ).catch(() => undefined);
+        }
+      };
+    }, [
+      activeFeed,
+      currentUserId,
+      feedPostFilter,
+      loadFeed,
+      saveCurrentFeedPosition,
+    ]),
   );
+
+  // Reconcile the feed after connectivity returns or the app becomes active.
+  // Cached posts remain rendered while the normal online refresh runs.
+  useEffect(() => {
+    const unsubscribeNetwork = subscribeToOfflineNetwork((state) => {
+      if (state.isOnline && feedScreenFocusedRef.current) {
+        void Promise.all([loadFeed(), loadLiveRooms()]);
+      }
+    });
+    const appStateSubscription = AppState.addEventListener(
+      "change",
+      (state) => {
+        if (state === "active" && feedScreenFocusedRef.current) {
+          void getOfflineNetworkState().then((network) => {
+            if (network.isOnline) {
+              void Promise.all([loadFeed(), loadLiveRooms()]);
+            }
+          });
+        }
+      },
+    );
+    return () => {
+      unsubscribeNetwork();
+      appStateSubscription.remove();
+    };
+  }, [loadFeed, loadLiveRooms]);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -6731,6 +7318,12 @@ ${shareUri}`,
 
   useEffect(() => {
     let cancelled = false;
+    if (!currentUserId || feedPreferencesUserId !== currentUserId) {
+      if (!currentUserId) setLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
     const cacheKey = `${currentUserId}:${activeFeed}`;
     const cached = currentUserId ? forYouCache.get(cacheKey) : undefined;
     const run = async () => {
@@ -6750,7 +7343,7 @@ ${shareUri}`,
     return () => {
       cancelled = true;
     };
-  }, [loadFeed, loadLiveRooms]);
+  }, [feedPreferencesUserId, currentUserId, loadFeed, loadLiveRooms]);
 
   const togglePostLike = useCallback(
     async (post: Post, selectedType: ReactionType = "like") => {
@@ -7899,7 +8492,7 @@ ${shareUri}`,
           <Pressable
             accessibilityRole="tab"
             accessibilityState={{ selected: activeFeed === "forYou" }}
-            onPress={() => setActiveFeed("forYou")}
+            onPress={() => selectFeedTab("forYou")}
             style={styles.feedTab}
           >
             <Text
@@ -7927,7 +8520,7 @@ ${shareUri}`,
           <Pressable
             accessibilityRole="tab"
             accessibilityState={{ selected: activeFeed === "following" }}
-            onPress={() => setActiveFeed("following")}
+            onPress={() => selectFeedTab("following")}
             style={styles.feedTab}
           >
             <Text
@@ -8534,6 +9127,9 @@ ${shareUri}`,
         }}
         onShareMedia={(uri, kind, storagePath) =>
           void shareMedia(uri, kind, storagePath)
+        }
+        onDownloadMedia={(post, mediaItem) =>
+          void saveFeedMediaForOffline(post, mediaItem)
         }
       />
 

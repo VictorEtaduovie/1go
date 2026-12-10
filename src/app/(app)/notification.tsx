@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -16,9 +16,24 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { router, useFocusEffect } from "expo-router";
+import Constants from "expo-constants";
 import { themes, type ThemeColors } from "@/theme/colors";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
+import {
+  cacheRecord,
+  getCachedRecord,
+  getFeedPosition,
+  saveFeedPosition,
+} from "@/lib/offline/cache-manager";
+import {
+  getStoredMedia,
+  persistMediaForOffline,
+} from "@/lib/offline/media-storage";
+import {
+  getOfflineNetworkState,
+  subscribeToOfflineNetwork,
+} from "@/lib/offline/network";
 
 type NotificationTab = "All" | "Mentions" | "Tags" | "Follows" | "Rooms";
 type FollowState = "following" | "requested";
@@ -68,6 +83,24 @@ type NotificationItem = {
   createdAt: string;
   isRoomActivity: boolean;
 };
+
+type CachedNotificationsSnapshot = {
+  records: NotificationRecord[];
+  profiles: Record<string, ProfileRecord>;
+  avatarUrls: Record<string, string | null>;
+  followStates: Record<string, FollowState>;
+  activeTab?: NotificationTab;
+  savedAt: number;
+};
+
+const NOTIFICATIONS_OFFLINE_NAMESPACE = "notifications";
+const NOTIFICATIONS_OFFLINE_RECORD_ID = "list";
+const NOTIFICATIONS_OFFLINE_POSITION_KEY = "notifications:list";
+const NOTIFICATION_AVATAR_CACHE_LIMIT = 30;
+
+function isExpoGoRuntime(): boolean {
+  return Constants.appOwnership === "expo";
+}
 
 const PROFILE_BUCKET = "profile-media";
 const POLL_INTERVAL_MS = 45_000;
@@ -316,6 +349,9 @@ export default function NotificationsScreen() {
       : themes.electricAzure.light;
   const isDark = colorScheme === "dark";
   const [activeTab, setActiveTab] = useState<NotificationTab>("All");
+  const activeTabRef = useRef<NotificationTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const lastLoadedUserRef = useRef<string | null>(currentUserId);
   const [records, setRecords] = useState<NotificationRecord[]>([]);
   const [profiles, setProfiles] = useState<Record<string, ProfileRecord>>({});
   const [avatarUrls, setAvatarUrls] = useState<Record<string, string | null>>(
@@ -324,25 +360,195 @@ export default function NotificationsScreen() {
   const [followStates, setFollowStates] = useState<Record<string, FollowState>>(
     {},
   );
+  const [isOnline, setIsOnline] = useState(true);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busyFollowId, setBusyFollowId] = useState<string | null>(null);
   const [markingAllRead, setMarkingAllRead] = useState(false);
+  const scrollRef = useRef<ScrollView | null>(null);
+  const scrollOffsetRef = useRef(0);
+  const offlineAvatarUrlsRef = useRef<Record<string, string | null>>({});
+  const restoredScrollUserRef = useRef<string | null>(null);
   const horizontalPadding = Math.max(18, Math.min(28, width * 0.06));
+
+  const persistNotificationSnapshot = useCallback(
+    async (
+      nextRecords: NotificationRecord[],
+      nextFollowStates: Record<string, FollowState> = followStates,
+    ) => {
+      if (!currentUserId || isExpoGoRuntime()) return;
+      try {
+        await cacheRecord(
+          currentUserId,
+          NOTIFICATIONS_OFFLINE_NAMESPACE,
+          NOTIFICATIONS_OFFLINE_RECORD_ID,
+          {
+            records: nextRecords,
+            profiles,
+            avatarUrls: offlineAvatarUrlsRef.current,
+            followStates: nextFollowStates,
+            activeTab: activeTabRef.current,
+            savedAt: Date.now(),
+          } satisfies CachedNotificationsSnapshot,
+        );
+      } catch (error) {
+        console.warn(
+          "[1Go Offline] Notifications snapshot could not be saved:",
+          error,
+        );
+      }
+    },
+    [currentUserId, followStates, profiles],
+  );
+
+  const changeNotificationTab = useCallback(
+    (tab: NotificationTab) => {
+      activeTabRef.current = tab;
+      setActiveTab(tab);
+      void persistNotificationSnapshot(records, followStates);
+      if (currentUserId && !isExpoGoRuntime()) {
+        void saveFeedPosition(
+          currentUserId,
+          NOTIFICATIONS_OFFLINE_POSITION_KEY,
+          {
+            itemId: tab,
+            offsetY: scrollOffsetRef.current,
+            pageCursor: tab,
+          },
+        ).catch((error) => {
+          console.warn(
+            "[1Go Offline] Notifications tab state could not be saved:",
+            error,
+          );
+        });
+      }
+    },
+    [currentUserId, followStates, persistNotificationSnapshot, records],
+  );
+
+  const handleScroll = useCallback((event: any) => {
+    scrollOffsetRef.current = Math.max(
+      0,
+      Number(event?.nativeEvent?.contentOffset?.y) || 0,
+    );
+  }, []);
+
+  const persistScrollPosition = useCallback(() => {
+    if (!currentUserId || isExpoGoRuntime()) return;
+    void saveFeedPosition(currentUserId, NOTIFICATIONS_OFFLINE_POSITION_KEY, {
+      itemId: activeTab,
+      offsetY: scrollOffsetRef.current,
+      pageCursor: activeTab,
+    }).catch((error) => {
+      console.warn(
+        "[1Go Offline] Notifications scroll position could not be saved:",
+        error,
+      );
+    });
+  }, [activeTab, currentUserId]);
 
   const loadNotifications = useCallback(
     async (silent = false) => {
       if (!currentUserId) {
+        lastLoadedUserRef.current = null;
         setRecords([]);
         setProfiles({});
         setAvatarUrls({});
+        offlineAvatarUrlsRef.current = {};
+        setFollowStates({});
         setLoading(false);
         setRefreshing(false);
         return;
       }
 
+      if (lastLoadedUserRef.current !== currentUserId) {
+        lastLoadedUserRef.current = currentUserId;
+        setRecords([]);
+        setProfiles({});
+        setAvatarUrls({});
+        offlineAvatarUrlsRef.current = {};
+        setFollowStates({});
+        scrollOffsetRef.current = 0;
+        restoredScrollUserRef.current = null;
+      }
+
       if (!silent) setLoading(true);
+      let restoredCachedSnapshot = false;
       try {
+        const networkState = await getOfflineNetworkState();
+        setIsOnline(networkState.isOnline);
+
+        // Hydrate the previous notification list first so a cold launch can
+        // display it immediately, even before the server request completes.
+        if (!silent && !isExpoGoRuntime()) {
+          try {
+            const cachedRecord =
+              await getCachedRecord<CachedNotificationsSnapshot>(
+                currentUserId,
+                NOTIFICATIONS_OFFLINE_NAMESPACE,
+                NOTIFICATIONS_OFFLINE_RECORD_ID,
+              );
+            const cachedSnapshot = cachedRecord?.data ?? null;
+            if (cachedSnapshot && Array.isArray(cachedSnapshot.records)) {
+              restoredCachedSnapshot = true;
+              setRecords(cachedSnapshot.records);
+              setProfiles(cachedSnapshot.profiles ?? {});
+              setAvatarUrls(cachedSnapshot.avatarUrls ?? {});
+              offlineAvatarUrlsRef.current = cachedSnapshot.avatarUrls ?? {};
+              setFollowStates(cachedSnapshot.followStates ?? {});
+              if (
+                cachedSnapshot.activeTab &&
+                ["All", "Mentions", "Tags", "Follows", "Rooms"].includes(
+                  cachedSnapshot.activeTab,
+                )
+              ) {
+                activeTabRef.current = cachedSnapshot.activeTab;
+                setActiveTab(cachedSnapshot.activeTab);
+              }
+              setLoading(false);
+            }
+
+            const savedPosition = await getFeedPosition(
+              currentUserId,
+              NOTIFICATIONS_OFFLINE_POSITION_KEY,
+            );
+            if (
+              savedPosition &&
+              restoredScrollUserRef.current !== currentUserId
+            ) {
+              scrollOffsetRef.current = Math.max(0, savedPosition.offsetY || 0);
+              if (
+                savedPosition.pageCursor &&
+                ["All", "Mentions", "Tags", "Follows", "Rooms"].includes(
+                  savedPosition.pageCursor,
+                )
+              ) {
+                activeTabRef.current =
+                  savedPosition.pageCursor as NotificationTab;
+                setActiveTab(savedPosition.pageCursor as NotificationTab);
+              }
+              restoredScrollUserRef.current = currentUserId;
+              requestAnimationFrame(() => {
+                scrollRef.current?.scrollTo({
+                  y: scrollOffsetRef.current,
+                  animated: false,
+                });
+              });
+            }
+          } catch (cacheError) {
+            console.warn(
+              "[1Go Offline] Notifications cache could not be restored:",
+              cacheError,
+            );
+          }
+        }
+
+        if (!networkState.isOnline) {
+          setLoading(false);
+          setRefreshing(false);
+          return;
+        }
+
         const extendedSelect =
           "id, user_id, type, title, body, reference_id, actor_id, entity_type, post_id, comment_id, room_id, room_message_id, read_at, created_at";
         let legacyRows: NotificationRecord[] = [];
@@ -461,6 +667,10 @@ export default function NotificationsScreen() {
           ),
         );
 
+        let profileMap: Record<string, ProfileRecord> = {};
+        let resolvedAvatarUrls: Record<string, string | null> = {};
+        let nextFollowStates: Record<string, FollowState> = {};
+
         if (actorIds.length) {
           const { data: profileRows, error: profileError } = await (
             supabase as any
@@ -470,7 +680,6 @@ export default function NotificationsScreen() {
             .in("id", actorIds);
           if (profileError) throw profileError;
 
-          const profileMap: Record<string, ProfileRecord> = {};
           (profileRows ?? []).forEach((profile: ProfileRecord) => {
             profileMap[String(profile.id)] = profile;
           });
@@ -485,7 +694,8 @@ export default function NotificationsScreen() {
                 ] as const,
             ),
           );
-          setAvatarUrls(Object.fromEntries(avatarEntries));
+          resolvedAvatarUrls = Object.fromEntries(avatarEntries);
+          setAvatarUrls(resolvedAvatarUrls);
 
           const { data: follows, error: followsError } = await supabase
             .from("user_follows")
@@ -494,7 +704,6 @@ export default function NotificationsScreen() {
             .in("followed_user_id", actorIds);
           if (followsError) throw followsError;
 
-          const nextFollowStates: Record<string, FollowState> = {};
           (follows ?? []).forEach((follow: { followed_user_id: string }) => {
             nextFollowStates[follow.followed_user_id] = "following";
           });
@@ -504,12 +713,77 @@ export default function NotificationsScreen() {
           setAvatarUrls({});
           setFollowStates({});
         }
+
+        // Store a bounded set of notification avatars as persistent local files.
+        // The snapshot must not depend on expiring Supabase signed URLs.
+        const cachedAvatarUrls: Record<string, string | null> = {};
+        if (!isExpoGoRuntime()) {
+          const avatarEntries = Object.entries(resolvedAvatarUrls).slice(
+            0,
+            NOTIFICATION_AVATAR_CACHE_LIMIT,
+          );
+          await Promise.all(
+            avatarEntries.map(async ([actorId, remoteUrl]) => {
+              if (!remoteUrl) {
+                cachedAvatarUrls[actorId] = null;
+                return;
+              }
+              const mediaKey = `notifications:avatar:${actorId}`;
+              try {
+                const existing = await getStoredMedia(currentUserId, mediaKey);
+                const stored =
+                  existing ||
+                  (await persistMediaForOffline(currentUserId, {
+                    mediaKey,
+                    uri: remoteUrl,
+                    mimeType: "image/jpeg",
+                    pinned: false,
+                  }));
+                cachedAvatarUrls[actorId] = stored.localUri;
+              } catch (mediaError) {
+                console.warn(
+                  "[1Go Offline] Notification avatar could not be cached:",
+                  mediaError,
+                );
+                cachedAvatarUrls[actorId] = null;
+              }
+            }),
+          );
+        }
+        offlineAvatarUrlsRef.current = cachedAvatarUrls;
+
+        if (!isExpoGoRuntime()) {
+          const snapshot: CachedNotificationsSnapshot = {
+            records: mergedRows,
+            profiles: profileMap,
+            avatarUrls: cachedAvatarUrls,
+            followStates: nextFollowStates,
+            activeTab: activeTabRef.current,
+            savedAt: Date.now(),
+          };
+          try {
+            await cacheRecord(
+              currentUserId,
+              NOTIFICATIONS_OFFLINE_NAMESPACE,
+              NOTIFICATIONS_OFFLINE_RECORD_ID,
+              snapshot,
+              mergedRows[0]?.created_at
+                ? { serverUpdatedAt: mergedRows[0].created_at }
+                : undefined,
+            );
+          } catch (cacheError) {
+            console.warn(
+              "[1Go Offline] Notifications snapshot could not be saved:",
+              cacheError,
+            );
+          }
+        }
       } catch (error) {
         console.error(
           "[1Go Notifications] Failed to load notifications:",
           error,
         );
-        if (!silent) {
+        if (!silent && !restoredCachedSnapshot) {
           Alert.alert(
             "Unable to load notifications",
             error instanceof Error
@@ -566,6 +840,11 @@ export default function NotificationsScreen() {
             })
         : null;
 
+      const unsubscribeNetwork = subscribeToOfflineNetwork((state) => {
+        setIsOnline(state.isOnline);
+        if (focused && state.isOnline) void loadNotifications(true);
+      });
+
       const interval = setInterval(() => {
         if (focused && AppState.currentState === "active") {
           void loadNotifications(true);
@@ -575,6 +854,7 @@ export default function NotificationsScreen() {
       return () => {
         focused = false;
         clearInterval(interval);
+        unsubscribeNetwork();
         if (channel) void supabase.removeChannel(channel);
       };
     }, [currentUserId, loadNotifications]),
@@ -620,13 +900,13 @@ export default function NotificationsScreen() {
   const markAsRead = useCallback(
     async (notificationId: string) => {
       const existing = records.find((row) => row.id === notificationId);
-      if (!existing || existing.read_at || !currentUserId) return;
+      if (!existing || existing.read_at || !currentUserId || !isOnline) return;
       const readAt = new Date().toISOString();
-      setRecords((current) =>
-        current.map((row) =>
-          row.id === notificationId ? { ...row, read_at: readAt } : row,
-        ),
+      const optimisticRecords = records.map((row) =>
+        row.id === notificationId ? { ...row, read_at: readAt } : row,
       );
+      setRecords(optimisticRecords);
+      void persistNotificationSnapshot(optimisticRecords);
 
       const isPostActivity =
         existing.sourceTable === "post_activity_notifications";
@@ -650,11 +930,11 @@ export default function NotificationsScreen() {
           Boolean(updateResult.error) ||
           (isPostActivity && updateResult.data !== true);
         if (updateFailed) {
-          setRecords((current) =>
-            current.map((row) =>
-              row.id === notificationId ? { ...row, read_at: null } : row,
-            ),
+          const rolledBackRecords = records.map((row) =>
+            row.id === notificationId ? { ...row, read_at: null } : row,
           );
+          setRecords(rolledBackRecords);
+          void persistNotificationSnapshot(rolledBackRecords);
           console.warn(
             "[1Go Notifications] Could not mark notification as read:",
             updateResult.error ||
@@ -668,17 +948,26 @@ export default function NotificationsScreen() {
         await loadNotifications(true);
       }
     },
-    [currentUserId, loadNotifications, records],
+    [
+      currentUserId,
+      isOnline,
+      loadNotifications,
+      persistNotificationSnapshot,
+      records,
+    ],
   );
 
   const markAllAsRead = useCallback(async () => {
-    if (!currentUserId || unreadCount === 0 || markingAllRead) return;
+    if (!currentUserId || !isOnline || unreadCount === 0 || markingAllRead)
+      return;
     setMarkingAllRead(true);
     const readAt = new Date().toISOString();
     const previous = records;
-    setRecords((current) =>
-      current.map((row) => (row.read_at ? row : { ...row, read_at: readAt })),
+    const optimisticRecords = records.map((row) =>
+      row.read_at ? row : { ...row, read_at: readAt },
     );
+    setRecords(optimisticRecords);
+    void persistNotificationSnapshot(optimisticRecords);
 
     try {
       const [legacyResult, activityResult] = await Promise.all([
@@ -695,16 +984,16 @@ export default function NotificationsScreen() {
       if (legacyError || activityError) {
         // Keep the local read state aligned with whichever backing table did
         // succeed rather than rolling back rows that were already marked read.
-        setRecords(
-          previous.map((row) => {
-            if (row.read_at) return row;
-            const failed =
-              row.sourceTable === "post_activity_notifications"
-                ? activityError
-                : legacyError;
-            return failed ? row : { ...row, read_at: readAt };
-          }),
-        );
+        const partiallyUpdatedRecords = previous.map((row) => {
+          if (row.read_at) return row;
+          const failed =
+            row.sourceTable === "post_activity_notifications"
+              ? activityError
+              : legacyError;
+          return failed ? row : { ...row, read_at: readAt };
+        });
+        setRecords(partiallyUpdatedRecords);
+        void persistNotificationSnapshot(partiallyUpdatedRecords);
         Alert.alert(
           "Some notifications could not be updated",
           [legacyError?.message, activityError?.message]
@@ -722,11 +1011,19 @@ export default function NotificationsScreen() {
     } finally {
       setMarkingAllRead(false);
     }
-  }, [currentUserId, loadNotifications, markingAllRead, records, unreadCount]);
+  }, [
+    currentUserId,
+    isOnline,
+    loadNotifications,
+    markingAllRead,
+    persistNotificationSnapshot,
+    records,
+    unreadCount,
+  ]);
 
   const handleFollowBack = useCallback(
     async (item: NotificationItem) => {
-      if (!item.actorId || !currentUserId || busyFollowId) return;
+      if (!item.actorId || !currentUserId || !isOnline || busyFollowId) return;
       setBusyFollowId(item.id);
       try {
         const { data, error } = await (supabase as any).rpc(
@@ -737,11 +1034,15 @@ export default function NotificationsScreen() {
         );
         if (error) throw error;
         const status = String(data ?? "following");
-        setFollowStates((current) => ({
-          ...current,
+        const nextFollowStates = {
+          ...followStates,
           [item.actorId as string]:
-            status === "requested" ? "requested" : "following",
-        }));
+            status === "requested"
+              ? ("requested" as const)
+              : ("following" as const),
+        };
+        setFollowStates(nextFollowStates);
+        void persistNotificationSnapshot(records, nextFollowStates);
       } catch (error) {
         Alert.alert(
           "Unable to follow",
@@ -751,7 +1052,14 @@ export default function NotificationsScreen() {
         setBusyFollowId(null);
       }
     },
-    [busyFollowId, currentUserId],
+    [
+      busyFollowId,
+      currentUserId,
+      followStates,
+      isOnline,
+      persistNotificationSnapshot,
+      records,
+    ],
   );
 
   const openNotification = useCallback(
@@ -864,8 +1172,13 @@ export default function NotificationsScreen() {
     >
       <View style={styles.flex}>
         <ScrollView
+          ref={scrollRef}
           style={styles.flex}
           showsVerticalScrollIndicator={false}
+          scrollEventThrottle={100}
+          onScroll={handleScroll}
+          onScrollEndDrag={persistScrollPosition}
+          onMomentumScrollEnd={persistScrollPosition}
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
@@ -909,7 +1222,7 @@ export default function NotificationsScreen() {
                 accessibilityRole="button"
                 accessibilityLabel="Mark all notifications as read"
                 activeOpacity={0.75}
-                disabled={markingAllRead}
+                disabled={markingAllRead || !isOnline}
                 onPress={() => void markAllAsRead()}
                 style={styles.markAllButton}
               >
@@ -947,7 +1260,7 @@ export default function NotificationsScreen() {
                 <TouchableOpacity
                   key={tab}
                   activeOpacity={0.8}
-                  onPress={() => setActiveTab(tab)}
+                  onPress={() => changeNotificationTab(tab)}
                   style={styles.tab}
                 >
                   <View
@@ -1001,6 +1314,7 @@ export default function NotificationsScreen() {
                       : undefined
                   }
                   followBusy={busyFollowId === notification.id}
+                  actionsDisabled={!isOnline}
                   onPress={() => void openNotification(notification)}
                   onFollowPress={() => void handleFollowBack(notification)}
                 />
@@ -1046,6 +1360,7 @@ function NotificationRow({
   isDark,
   followState,
   followBusy,
+  actionsDisabled,
   onPress,
   onFollowPress,
 }: {
@@ -1054,6 +1369,7 @@ function NotificationRow({
   isDark: boolean;
   followState?: FollowState;
   followBusy: boolean;
+  actionsDisabled: boolean;
   onPress: () => void;
   onFollowPress: () => void;
 }) {
@@ -1162,6 +1478,7 @@ function NotificationRow({
         <TouchableOpacity
           activeOpacity={0.85}
           disabled={
+            actionsDisabled ||
             followBusy ||
             followState === "following" ||
             followState === "requested"

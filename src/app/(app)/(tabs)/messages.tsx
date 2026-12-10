@@ -33,6 +33,19 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
+import Constants from "expo-constants";
+
+import {
+  cacheRecord,
+  getCachedRecord,
+  getFeedPosition,
+  saveFeedPosition,
+} from "@/lib/offline/cache-manager";
+import { persistMediaForOffline } from "@/lib/offline/media-storage";
+import {
+  getOfflineNetworkState,
+  subscribeToOfflineNetwork,
+} from "@/lib/offline/network";
 
 import { themes, type ThemeColors } from "@/theme/colors";
 import { useAuth } from "@/features/auth/AuthProvider";
@@ -219,6 +232,124 @@ type ShareRoomPayload = {
   imageUrl: string | null;
   people: number;
 };
+
+type MessagesCenterOfflineSnapshot = {
+  rooms: RoomConversation[];
+  privateMessages: PrivateConversation[];
+  suggestedRooms: SuggestedRoom[];
+  preferences: Record<SelectionKey, ConversationPreference>;
+  cachedAt: number;
+};
+
+const MESSAGES_OFFLINE_NAMESPACE = "messages_center";
+const MESSAGES_OFFLINE_RECORD_ID = "main";
+const MESSAGES_OFFLINE_MAX_ROOM_IMAGES = 12;
+const MESSAGES_OFFLINE_MAX_PRIVATE_AVATARS = 12;
+const MESSAGES_OFFLINE_MAX_SUGGESTED_IMAGES = 8;
+
+// Expo Go does not include the SQLCipher-enabled database used by 1Go offline
+// storage. Keep the normal online Messages path unchanged in that runtime.
+function isExpoGoRuntime(): boolean {
+  return Constants.appOwnership === "expo";
+}
+
+function messagesImageCacheKey(kind: string, id: string, uri: string): string {
+  // Signed URL query strings rotate. Use the stable object path so the same
+  // thumbnail is reused across refreshes, but a changed storage path gets a
+  // new local asset.
+  const stableUri = uri.split("?")[0].split("#")[0];
+  let hash = 0;
+  for (let index = 0; index < stableUri.length; index += 1) {
+    hash = (hash * 31 + stableUri.charCodeAt(index)) | 0;
+  }
+  return `messages:${kind}:${id}:${Math.abs(hash)}`;
+}
+
+async function persistMessagesImage(
+  userId: string,
+  kind: string,
+  id: string,
+  uri: string | null,
+): Promise<string | null> {
+  if (!uri) return null;
+  if (uri.startsWith("file://")) return uri;
+
+  try {
+    const stored = await persistMediaForOffline(userId, {
+      mediaKey: messagesImageCacheKey(kind, id, uri),
+      uri,
+      mimeType: "image/jpeg",
+      pinned: false,
+    });
+    return stored.localUri;
+  } catch (error) {
+    console.warn(
+      "[1Go Offline] Messages thumbnail could not be cached:",
+      error,
+    );
+    return null;
+  }
+}
+
+/**
+ * Store a durable Messages list snapshot. Live/presenting states are
+ * deliberately cleared because they cannot be trusted after a disconnect.
+ * A bounded set of thumbnails is copied to app-private persistent storage;
+ * uncached remote URLs are removed from the offline snapshot.
+ */
+async function buildMessagesCenterOfflineSnapshot(
+  userId: string,
+  source: Omit<MessagesCenterOfflineSnapshot, "cachedAt">,
+): Promise<MessagesCenterOfflineSnapshot> {
+  const rooms = await Promise.all(
+    source.rooms.map(async (room, index) => ({
+      ...room,
+      imageUrl:
+        index < MESSAGES_OFFLINE_MAX_ROOM_IMAGES
+          ? await persistMessagesImage(userId, "room", room.id, room.imageUrl)
+          : null,
+      isLive: false,
+      isPresenting: false,
+      status: (room.status === "Upcoming"
+        ? "Upcoming"
+        : "Active") as RoomConversation["status"],
+    })),
+  );
+
+  const privateMessages = await Promise.all(
+    source.privateMessages.map(async (conversation, index) => ({
+      ...conversation,
+      profilePhotoUrl:
+        index < MESSAGES_OFFLINE_MAX_PRIVATE_AVATARS
+          ? await persistMessagesImage(
+              userId,
+              "private",
+              conversation.id,
+              conversation.profilePhotoUrl,
+            )
+          : null,
+    })),
+  );
+
+  const suggestedRooms = await Promise.all(
+    source.suggestedRooms.map(async (room, index) => ({
+      ...room,
+      imageUrl:
+        index < MESSAGES_OFFLINE_MAX_SUGGESTED_IMAGES
+          ? await persistMessagesImage(userId, "room", room.id, room.imageUrl)
+          : null,
+      status: "Active" as const,
+    })),
+  );
+
+  return {
+    rooms,
+    privateMessages,
+    suggestedRooms,
+    preferences: source.preferences,
+    cachedAt: Date.now(),
+  };
+}
 
 function decodeShareRoomPayload(
   value: string | undefined,
@@ -1003,7 +1134,7 @@ function truncatePreview(value: string, maxLength = 52): string {
 
 async function loadConversationPreferences(
   userId: string,
-): Promise<Record<SelectionKey, ConversationPreference>> {
+): Promise<Record<SelectionKey, ConversationPreference> | null> {
   const output: Record<SelectionKey, ConversationPreference> = {};
 
   try {
@@ -1019,7 +1150,7 @@ async function loadConversationPreferences(
         "[1Go Messages] Conversation preferences unavailable:",
         error,
       );
-      return output;
+      return null;
     }
 
     for (const row of data ?? []) {
@@ -1040,6 +1171,7 @@ async function loadConversationPreferences(
       "[1Go Messages] Failed to load conversation preferences:",
       error,
     );
+    return null;
   }
 
   return output;
@@ -1186,6 +1318,11 @@ export default function MessagesScreen() {
   const realtimeChannelRef = useRef<any>(null);
   const suppressNextPressRef = useRef(false);
   const lastScrollYRef = useRef(0);
+  const lastSavedScrollYRef = useRef(0);
+  const scrollRef = useRef<ScrollView | null>(null);
+  const messagesCacheHydratedForUserRef = useRef<string | null>(null);
+  const lastPersistedMessagesSnapshotRef = useRef<string>("");
+  const messagesSnapshotWriteVersionRef = useRef(0);
   const lastBackPressAtRef = useRef(0);
   const filterHiddenRef = useRef(false);
   const filterBarHeight = useRef(new Animated.Value(44)).current;
@@ -2218,261 +2355,273 @@ export default function MessagesScreen() {
      LOAD PRIVATE MESSAGES
   ========================================================== */
 
-  const loadPrivateMessages = useCallback(async (userId: string) => {
-    try {
-      const { data: membershipRows, error: membershipError } = await supabase
-        .from("private_chat_members")
-        .select("*")
-        .eq("user_id", userId);
+  const loadPrivateMessages = useCallback(
+    async (userId: string): Promise<PrivateConversation[] | null> => {
+      try {
+        const { data: membershipRows, error: membershipError } = await supabase
+          .from("private_chat_members")
+          .select("*")
+          .eq("user_id", userId);
 
-      if (membershipError) {
-        throw membershipError;
-      }
-
-      const memberships = (membershipRows ?? []).filter(isRecord);
-
-      // A bad/duplicated membership response must never render the same
-      // conversation more than once in Messages. The chat ID is the stable
-      // identity of a private conversation.
-      const chatIds = Array.from(
-        new Set(
-          memberships
-            .map((row) =>
-              getString(row, ["chat_id", "private_chat_id", "conversation_id"]),
-            )
-            .filter((value): value is string => Boolean(value)),
-        ),
-      );
-
-      if (chatIds.length === 0) {
-        setPrivateMessages([]);
-        return [];
-      }
-
-      const [chatRowsResult, participantRowsResult, messageRowsResult] =
-        await Promise.all([
-          supabase.from("private_chats").select("*").in("id", chatIds),
-          supabase
-            .from("private_chat_members")
-            .select(
-              "user_id, chat_id, profiles(id, display_name, username, profile_photo_url, bio, city)",
-            )
-            .in("chat_id", chatIds)
-            .neq("user_id", userId),
-          supabase
-            .from("private_messages")
-            .select("*")
-            .in("chat_id", chatIds)
-            .order("created_at", { ascending: false })
-            .limit(Math.min(Math.max(chatIds.length * 20, 200), 1000)),
-        ]);
-
-      const participantRecords = (participantRowsResult.data ?? []).filter(
-        isRecord,
-      );
-
-      const otherUserIds = participantRecords
-        .map((row) => getString(row, ["user_id"]))
-        .filter((value): value is string => Boolean(value));
-
-      const profileMap = new Map<string, DynamicRecord>();
-
-      // First use the actual FK relationship from private_chat_members -> profiles.
-      for (const row of participantRecords) {
-        const profileValue = isRecord(row.profiles) ? row.profiles : null;
-        const profileId = profileValue ? getString(profileValue, ["id"]) : null;
-
-        if (profileId && profileValue) {
-          profileMap.set(profileId, profileValue);
+        if (membershipError) {
+          throw membershipError;
         }
-      }
 
-      // Fallback: explicitly load the same profile ids when the nested relation
-      // is unavailable in the generated Supabase types/runtime response.
-      const missingProfileIds = otherUserIds.filter(
-        (id) => !profileMap.has(id),
-      );
+        const memberships = (membershipRows ?? []).filter(isRecord);
 
-      if (missingProfileIds.length > 0) {
-        const { data: profiles, error: profileError } = await supabase
-          .from("profiles")
-          .select(
-            "id, display_name, username, profile_photo_url, bio, city, status",
-          )
-          .in("id", Array.from(new Set(missingProfileIds)));
+        // A bad/duplicated membership response must never render the same
+        // conversation more than once in Messages. The chat ID is the stable
+        // identity of a private conversation.
+        const chatIds = Array.from(
+          new Set(
+            memberships
+              .map((row) =>
+                getString(row, [
+                  "chat_id",
+                  "private_chat_id",
+                  "conversation_id",
+                ]),
+              )
+              .filter((value): value is string => Boolean(value)),
+          ),
+        );
 
-        if (profileError) {
+        if (chatIds.length === 0) {
+          setPrivateMessages([]);
+          return [];
+        }
+
+        const [chatRowsResult, participantRowsResult, messageRowsResult] =
+          await Promise.all([
+            supabase.from("private_chats").select("*").in("id", chatIds),
+            supabase
+              .from("private_chat_members")
+              .select(
+                "user_id, chat_id, profiles(id, display_name, username, profile_photo_url, bio, city)",
+              )
+              .in("chat_id", chatIds)
+              .neq("user_id", userId),
+            supabase
+              .from("private_messages")
+              .select("*")
+              .in("chat_id", chatIds)
+              .order("created_at", { ascending: false })
+              .limit(Math.min(Math.max(chatIds.length * 20, 200), 1000)),
+          ]);
+
+        const participantRecords = (participantRowsResult.data ?? []).filter(
+          isRecord,
+        );
+
+        const otherUserIds = participantRecords
+          .map((row) => getString(row, ["user_id"]))
+          .filter((value): value is string => Boolean(value));
+
+        const profileMap = new Map<string, DynamicRecord>();
+
+        // First use the actual FK relationship from private_chat_members -> profiles.
+        for (const row of participantRecords) {
+          const profileValue = isRecord(row.profiles) ? row.profiles : null;
+          const profileId = profileValue
+            ? getString(profileValue, ["id"])
+            : null;
+
+          if (profileId && profileValue) {
+            profileMap.set(profileId, profileValue);
+          }
+        }
+
+        // Fallback: explicitly load the same profile ids when the nested relation
+        // is unavailable in the generated Supabase types/runtime response.
+        const missingProfileIds = otherUserIds.filter(
+          (id) => !profileMap.has(id),
+        );
+
+        if (missingProfileIds.length > 0) {
+          const { data: profiles, error: profileError } = await supabase
+            .from("profiles")
+            .select(
+              "id, display_name, username, profile_photo_url, bio, city, status",
+            )
+            .in("id", Array.from(new Set(missingProfileIds)));
+
+          if (profileError) {
+            console.warn(
+              "[1Go Messages] Could not load private-chat profiles:",
+              profileError,
+            );
+          }
+
+          for (const raw of profiles ?? []) {
+            if (!isRecord(raw)) {
+              continue;
+            }
+
+            const id = getString(raw, ["id"]);
+
+            if (id) {
+              profileMap.set(id, raw);
+            }
+          }
+        }
+
+        const resolvedProfileImageMap = new Map<string, string>();
+        await Promise.all(
+          Array.from(profileMap.entries()).map(async ([profileId, profile]) => {
+            const value = getString(profile, [
+              "profile_photo_url",
+              "avatar_url",
+              "photo_url",
+              "profile_image_url",
+            ]);
+            const resolved = await resolveStorageImage(value, "profile-media");
+            if (resolved) {
+              resolvedProfileImageMap.set(profileId, resolved);
+            }
+          }),
+        );
+
+        if (messageRowsResult.error) {
           console.warn(
-            "[1Go Messages] Could not load private-chat profiles:",
-            profileError,
+            "[1Go Messages] Private message preview unavailable:",
+            messageRowsResult.error,
           );
         }
 
-        for (const raw of profiles ?? []) {
+        const latestByChat = new Map<string, DynamicRecord>();
+        const messagesByChat = new Map<string, DynamicRecord[]>();
+
+        for (const raw of messageRowsResult.data ?? []) {
           if (!isRecord(raw)) {
             continue;
           }
 
-          const id = getString(raw, ["id"]);
-
-          if (id) {
-            profileMap.set(id, raw);
-          }
-        }
-      }
-
-      const resolvedProfileImageMap = new Map<string, string>();
-      await Promise.all(
-        Array.from(profileMap.entries()).map(async ([profileId, profile]) => {
-          const value = getString(profile, [
-            "profile_photo_url",
-            "avatar_url",
-            "photo_url",
-            "profile_image_url",
+          const chatId = getString(raw, [
+            "chat_id",
+            "private_chat_id",
+            "conversation_id",
           ]);
-          const resolved = await resolveStorageImage(value, "profile-media");
-          if (resolved) {
-            resolvedProfileImageMap.set(profileId, resolved);
+
+          if (!chatId) {
+            continue;
           }
-        }),
-      );
 
-      if (messageRowsResult.error) {
-        console.warn(
-          "[1Go Messages] Private message preview unavailable:",
-          messageRowsResult.error,
-        );
-      }
+          if (!latestByChat.has(chatId)) {
+            latestByChat.set(chatId, raw);
+          }
 
-      const latestByChat = new Map<string, DynamicRecord>();
-      const messagesByChat = new Map<string, DynamicRecord[]>();
-
-      for (const raw of messageRowsResult.data ?? []) {
-        if (!isRecord(raw)) {
-          continue;
+          const existing = messagesByChat.get(chatId) ?? [];
+          existing.push(raw);
+          messagesByChat.set(chatId, existing);
         }
 
-        const chatId = getString(raw, [
-          "chat_id",
-          "private_chat_id",
-          "conversation_id",
-        ]);
+        const normalized = chatIds.map((chatId): PrivateConversation => {
+          const member = participantRecords.find(
+            (row) =>
+              getString(row, [
+                "chat_id",
+                "private_chat_id",
+                "conversation_id",
+              ]) === chatId,
+          );
 
-        if (!chatId) {
-          continue;
-        }
+          const otherUserId = member ? getString(member, ["user_id"]) : null;
+          const profile = otherUserId ? profileMap.get(otherUserId) : undefined;
+          const latest = latestByChat.get(chatId);
+          const chatRecord = (chatRowsResult.data ?? []).find(
+            (raw) => isRecord(raw) && raw.id === chatId,
+          );
 
-        if (!latestByChat.has(chatId)) {
-          latestByChat.set(chatId, raw);
-        }
+          const messages = messagesByChat.get(chatId) ?? [];
+          const unread = messages.filter((message) => {
+            const senderId = getString(message, ["sender_id"]);
+            return senderId !== userId && !getString(message, ["read_at"]);
+          }).length;
 
-        const existing = messagesByChat.get(chatId) ?? [];
-        existing.push(raw);
-        messagesByChat.set(chatId, existing);
-      }
+          const lastActivity = getDateValue(latest ?? chatRecord ?? {}, [
+            "created_at",
+            "updated_at",
+            "last_message_at",
+          ]);
 
-      const normalized = chatIds.map((chatId): PrivateConversation => {
-        const member = participantRecords.find(
-          (row) =>
-            getString(row, [
-              "chat_id",
-              "private_chat_id",
-              "conversation_id",
-            ]) === chatId,
-        );
+          const latestSenderId = latest
+            ? getString(latest, ["sender_id"])
+            : null;
 
-        const otherUserId = member ? getString(member, ["user_id"]) : null;
-        const profile = otherUserId ? profileMap.get(otherUserId) : undefined;
-        const latest = latestByChat.get(chatId);
-        const chatRecord = (chatRowsResult.data ?? []).find(
-          (raw) => isRecord(raw) && raw.id === chatId,
-        );
+          const resolvedName =
+            getString(profile ?? {}, [
+              "display_name",
+              "full_name",
+              "name",
+              "username",
+            ]) ??
+            getString(chatRecord ?? {}, ["name"]) ??
+            "1Go User";
 
-        const messages = messagesByChat.get(chatId) ?? [];
-        const unread = messages.filter((message) => {
-          const senderId = getString(message, ["sender_id"]);
-          return senderId !== userId && !getString(message, ["read_at"]);
-        }).length;
+          const senderLabel = latestSenderId === userId ? "You" : null;
 
-        const lastActivity = getDateValue(latest ?? chatRecord ?? {}, [
-          "created_at",
-          "updated_at",
-          "last_message_at",
-        ]);
+          const privateSearchText = [
+            resolvedName,
+            getString(profile ?? {}, ["username"]),
+            ...messages.map((message) => getMessagePreview(message)),
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
 
-        const latestSenderId = latest ? getString(latest, ["sender_id"]) : null;
-
-        const resolvedName =
-          getString(profile ?? {}, [
-            "display_name",
-            "full_name",
-            "name",
-            "username",
-          ]) ??
-          getString(chatRecord ?? {}, ["name"]) ??
-          "1Go User";
-
-        const senderLabel = latestSenderId === userId ? "You" : null;
-
-        const privateSearchText = [
-          resolvedName,
-          getString(profile ?? {}, ["username"]),
-          ...messages.map((message) => getMessagePreview(message)),
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-
-        return {
-          id: chatId,
-          name: resolvedName,
-          username: getString(profile ?? {}, ["username"]),
-          profilePhotoUrl: otherUserId
-            ? (resolvedProfileImageMap.get(otherUserId) ??
-              getString(profile ?? {}, [
-                "profile_photo_url",
-                "avatar_url",
-                "photo_url",
-              ]))
-            : null,
-          preview: latest
-            ? truncatePreview(getMessagePreview(latest, senderLabel), 58)
-            : "Start the conversation",
-          time: formatConversationTimestamp(lastActivity),
-          unread,
-          lastActivity,
-          lastMessageIsOwn: latestSenderId === userId,
-          lastMessageStatus: getMessageStatus(
-            latest,
-            latestSenderId === userId,
-          ),
-          searchText: privateSearchText,
-        };
-      });
-
-      normalized.sort((a, b) => b.lastActivity - a.lastActivity);
-
-      const pendingDeliveryIds = (messageRowsResult.data ?? [])
-        .filter(isRecord)
-        .filter((row) => getString(row, ["sender_id"]) !== userId)
-        .filter((row) => !getString(row, ["delivered_at"]))
-        .map((row) => getString(row, ["id"]))
-        .filter((value): value is string => Boolean(value));
-
-      if (pendingDeliveryIds.length) {
-        await (supabase as any).rpc("mark_private_messages_delivered", {
-          p_message_ids: Array.from(new Set(pendingDeliveryIds)),
+          return {
+            id: chatId,
+            name: resolvedName,
+            username: getString(profile ?? {}, ["username"]),
+            profilePhotoUrl: otherUserId
+              ? (resolvedProfileImageMap.get(otherUserId) ??
+                getString(profile ?? {}, [
+                  "profile_photo_url",
+                  "avatar_url",
+                  "photo_url",
+                ]))
+              : null,
+            preview: latest
+              ? truncatePreview(getMessagePreview(latest, senderLabel), 58)
+              : "Start the conversation",
+            time: formatConversationTimestamp(lastActivity),
+            unread,
+            lastActivity,
+            lastMessageIsOwn: latestSenderId === userId,
+            lastMessageStatus: getMessageStatus(
+              latest,
+              latestSenderId === userId,
+            ),
+            searchText: privateSearchText,
+          };
         });
-      }
 
-      setPrivateMessages(normalized);
-      return normalized;
-    } catch (error) {
-      console.warn("[1Go Messages] Failed to load private messages:", error);
-      setPrivateMessages([]);
-      return [];
-    }
-  }, []);
+        normalized.sort((a, b) => b.lastActivity - a.lastActivity);
+
+        const pendingDeliveryIds = (messageRowsResult.data ?? [])
+          .filter(isRecord)
+          .filter((row) => getString(row, ["sender_id"]) !== userId)
+          .filter((row) => !getString(row, ["delivered_at"]))
+          .map((row) => getString(row, ["id"]))
+          .filter((value): value is string => Boolean(value));
+
+        if (pendingDeliveryIds.length) {
+          await (supabase as any).rpc("mark_private_messages_delivered", {
+            p_message_ids: Array.from(new Set(pendingDeliveryIds)),
+          });
+        }
+
+        setPrivateMessages(normalized);
+        return normalized;
+      } catch (error) {
+        console.warn("[1Go Messages] Failed to load private messages:", error);
+        // Keep the last successfully loaded list. On a network interruption,
+        // clearing it here would erase the offline-hydrated conversation rows.
+        return null;
+      }
+    },
+    [],
+  );
 
   /* ==========================================================
      LOAD EVERYTHING — PROGRESSIVE / CACHED
@@ -2495,21 +2644,132 @@ export default function MessagesScreen() {
           setIsLoading(true);
         }
 
-        const [rooms, privateConversations, preferences] = await Promise.all([
+        // Restore the persistent conversation snapshot before making any
+        // Supabase request. This is what makes a cold offline launch useful;
+        // the existing Map above only survives while the JS process is alive.
+        if (messagesCacheHydratedForUserRef.current !== userId) {
+          if (isExpoGoRuntime()) {
+            messagesCacheHydratedForUserRef.current = userId;
+          } else {
+            try {
+              const offlineRecord =
+                await getCachedRecord<MessagesCenterOfflineSnapshot>(
+                  userId,
+                  MESSAGES_OFFLINE_NAMESPACE,
+                  MESSAGES_OFFLINE_RECORD_ID,
+                );
+              const offlineSnapshot = offlineRecord?.data ?? null;
+
+              if (offlineSnapshot) {
+                const safeRooms = Array.isArray(offlineSnapshot.rooms)
+                  ? offlineSnapshot.rooms
+                  : [];
+                const safePrivateMessages = Array.isArray(
+                  offlineSnapshot.privateMessages,
+                )
+                  ? offlineSnapshot.privateMessages
+                  : [];
+                const safeSuggestedRooms = Array.isArray(
+                  offlineSnapshot.suggestedRooms,
+                )
+                  ? offlineSnapshot.suggestedRooms
+                  : [];
+                const safePreferences: Record<
+                  SelectionKey,
+                  ConversationPreference
+                > =
+                  offlineSnapshot.preferences &&
+                  typeof offlineSnapshot.preferences === "object"
+                    ? offlineSnapshot.preferences
+                    : {};
+                const cachedSuggestedRooms = safeSuggestedRooms.map((room) => ({
+                  ...room,
+                  status: "Active" as const,
+                }));
+
+                setJoinedRooms(safeRooms);
+                setPrivateMessages(safePrivateMessages);
+                setSuggestedRooms(cachedSuggestedRooms);
+                setConversationPreferences(safePreferences);
+
+                messagesCenterCache.set(userId, {
+                  rooms: safeRooms,
+                  privateMessages: safePrivateMessages,
+                  suggestedRooms: cachedSuggestedRooms,
+                  cachedAt: Number(offlineSnapshot.cachedAt) || 0,
+                });
+
+                const savedPosition = await getFeedPosition(
+                  userId,
+                  "messages_center",
+                );
+                if (savedPosition) {
+                  const restoredY = Math.max(0, savedPosition.offsetY || 0);
+                  lastScrollYRef.current = restoredY;
+                  lastSavedScrollYRef.current = restoredY;
+                  requestAnimationFrame(() => {
+                    requestAnimationFrame(() => {
+                      scrollRef.current?.scrollTo({
+                        y: restoredY,
+                        animated: false,
+                      });
+                    });
+                  });
+                }
+
+                setIsLoading(false);
+              }
+
+              messagesCacheHydratedForUserRef.current = userId;
+            } catch (cacheError) {
+              // Keep the network path usable if local storage has not finished
+              // opening yet or a previous cache record cannot be read.
+              console.warn(
+                "[1Go Offline] Messages snapshot could not be restored:",
+                cacheError,
+              );
+            }
+          }
+        }
+
+        // Do not issue Supabase list queries while offline. The cached rows
+        // above remain visible instead of being replaced by empty results.
+        const networkState = await getOfflineNetworkState().catch(() => ({
+          isOnline: true,
+        }));
+        if (!networkState.isOnline) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+          return;
+        }
+
+        const [rooms, privateResult, preferences] = await Promise.all([
           loadJoinedRooms(userId),
           loadPrivateMessages(userId),
           loadConversationPreferences(userId),
         ]);
 
+        const privateConversations =
+          privateResult ??
+          messagesCenterCache.get(userId)?.privateMessages ??
+          [];
         const joinedRoomIds = new Set(rooms.map((room) => room.id));
 
-        setConversationPreferences(preferences);
+        if (privateResult) {
+          setPrivateMessages(privateResult);
+        }
+
+        if (preferences) {
+          setConversationPreferences(preferences);
+        }
         messagesCenterCache.set(userId, {
           rooms,
           privateMessages: privateConversations,
-          suggestedRooms,
+          suggestedRooms:
+            messagesCenterCache.get(userId)?.suggestedRooms ?? suggestedRooms,
           cachedAt: Date.now(),
         });
+        messagesCacheHydratedForUserRef.current = userId;
 
         setIsLoading(false);
 
@@ -2530,7 +2790,7 @@ export default function MessagesScreen() {
       } catch (error) {
         console.error("[1Go Messages] Failed to load message center:", error);
 
-        if (mode !== "background") {
+        if (mode !== "background" && !messagesCenterCache.has(userId)) {
           Alert.alert(
             "Unable to load messages",
             "We couldn't load your conversations right now. Please try again.",
@@ -2578,7 +2838,6 @@ export default function MessagesScreen() {
       setJoinedRooms(cached.rooms);
       setPrivateMessages(cached.privateMessages);
       setSuggestedRooms(cached.suggestedRooms);
-      void loadConversationPreferences(userId).then(setConversationPreferences);
       setIsLoading(false);
 
       const freshEnough = Date.now() - cached.cachedAt < CENTER_CACHE_TTL;
@@ -2589,6 +2848,90 @@ export default function MessagesScreen() {
 
     void loadData("initial");
   }, [session?.userId, loadData]);
+
+  // Persist the current list after successful loads and realtime changes. The
+  // helper keeps a bounded number of image thumbnails and strips remote image
+  // URLs from the durable record when they were not saved locally.
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      isExpoGoRuntime() ||
+      messagesCacheHydratedForUserRef.current !== currentUserId
+    ) {
+      return;
+    }
+
+    messagesCenterCache.set(currentUserId, {
+      rooms: joinedRooms,
+      privateMessages,
+      suggestedRooms,
+      cachedAt: Date.now(),
+    });
+
+    const signature = JSON.stringify({
+      rooms: joinedRooms.map((room) => ({
+        ...room,
+        isLive: false,
+        isPresenting: false,
+        status: room.status === "Upcoming" ? "Upcoming" : "Active",
+      })),
+      privateMessages,
+      suggestedRooms: suggestedRooms.map((room) => ({
+        ...room,
+        status: "Active",
+      })),
+      preferences: conversationPreferences,
+    });
+    const accountSignature = `${currentUserId}:${signature}`;
+    if (accountSignature === lastPersistedMessagesSnapshotRef.current) {
+      return;
+    }
+    lastPersistedMessagesSnapshotRef.current = accountSignature;
+    const writeVersion = ++messagesSnapshotWriteVersionRef.current;
+
+    void (async () => {
+      const snapshot = await buildMessagesCenterOfflineSnapshot(currentUserId, {
+        rooms: joinedRooms,
+        privateMessages,
+        suggestedRooms,
+        preferences: conversationPreferences,
+      });
+      // An older media download must not overwrite a newer conversation list.
+      if (writeVersion !== messagesSnapshotWriteVersionRef.current) return;
+      await cacheRecord(
+        currentUserId,
+        MESSAGES_OFFLINE_NAMESPACE,
+        MESSAGES_OFFLINE_RECORD_ID,
+        snapshot,
+      );
+    })().catch((error) => {
+      if (writeVersion === messagesSnapshotWriteVersionRef.current) {
+        lastPersistedMessagesSnapshotRef.current = "";
+      }
+      console.warn(
+        "[1Go Offline] Messages snapshot could not be saved:",
+        error,
+      );
+    });
+  }, [
+    currentUserId,
+    joinedRooms,
+    privateMessages,
+    suggestedRooms,
+    conversationPreferences,
+  ]);
+
+  // Reconnect refreshes the authoritative list, filling any events missed
+  // while the app was disconnected. Until then, the last saved list remains.
+  useEffect(() => {
+    if (!currentUserId || isExpoGoRuntime()) return;
+
+    return subscribeToOfflineNetwork((state) => {
+      if (state.isOnline) {
+        void loadData("background");
+      }
+    });
+  }, [currentUserId, loadData]);
 
   /* ==========================================================
      ROUTE / FORWARD MODE
@@ -3448,8 +3791,26 @@ export default function MessagesScreen() {
       }
 
       lastScrollYRef.current = y;
+
+      if (
+        currentUserId &&
+        !isExpoGoRuntime() &&
+        Math.abs(y - lastSavedScrollYRef.current) >= 80
+      ) {
+        lastSavedScrollYRef.current = y;
+        void saveFeedPosition(currentUserId, "messages_center", {
+          itemId: "conversation-list",
+          offsetY: y,
+          pageCursor: null,
+        }).catch((error) => {
+          console.warn(
+            "[1Go Offline] Messages scroll position could not be saved:",
+            error,
+          );
+        });
+      }
     },
-    [filterBarHeight],
+    [filterBarHeight, currentUserId],
   );
 
   /* ==========================================================
@@ -4373,6 +4734,7 @@ export default function MessagesScreen() {
           {/* CONTENT */}
 
           <ScrollView
+            ref={scrollRef}
             style={styles.scrollView}
             contentContainerStyle={[
               styles.listContent,

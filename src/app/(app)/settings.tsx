@@ -16,12 +16,79 @@ import { router } from "expo-router";
 
 import { useAuth } from "../../features/auth/AuthProvider";
 import { THEME_OPTIONS, ThemeColors } from "../../theme/colors";
+import Constants from "expo-constants";
+
 import {
   getOrCreateUserSettings,
   updateUserSettings,
   type UserSettings,
   type UserSettingsPatch,
 } from "../../features/settings/userSettings";
+import {
+  cacheRecord,
+  enqueueOfflineOperation,
+  getCachedRecord,
+  getOfflineNetworkState,
+  getPendingOfflineOperations,
+  registerOfflineSyncHandler,
+  runOfflineSyncCycle,
+  subscribeToOfflineNetwork,
+} from "@/lib/offline";
+
+const SETTINGS_OFFLINE_NAMESPACE = "user_settings";
+const SETTINGS_OFFLINE_RECORD_ID = "current";
+const SETTINGS_SYNC_OPERATION = "user_settings.update";
+
+type QueuedSettingsPatch = {
+  patch: UserSettingsPatch;
+};
+
+function isExpoGoRuntime(): boolean {
+  return Constants.appOwnership === "expo";
+}
+
+async function cacheSettingsSnapshot(
+  userId: string,
+  settings: UserSettings,
+  syncState: "synced" | "pending",
+): Promise<void> {
+  if (isExpoGoRuntime()) return;
+  await cacheRecord(
+    userId,
+    SETTINGS_OFFLINE_NAMESPACE,
+    SETTINGS_OFFLINE_RECORD_ID,
+    settings,
+    {
+      serverUpdatedAt: settings.updated_at ?? null,
+      syncState,
+    },
+  );
+}
+
+async function cacheSettingsSnapshotSafely(
+  userId: string,
+  settings: UserSettings,
+  syncState: "synced" | "pending",
+): Promise<void> {
+  try {
+    await cacheSettingsSnapshot(userId, settings, syncState);
+  } catch (error) {
+    console.warn("[1Go Settings] Could not cache settings locally:", error);
+  }
+}
+
+// Register the settings writer with the shared outbox. Once this screen's
+// module has loaded, queued setting changes can sync through OfflineRuntime.
+registerOfflineSyncHandler(
+  SETTINGS_SYNC_OPERATION,
+  async ({ userId: accountId, operation }) => {
+    const payload = operation.payload as QueuedSettingsPatch;
+    if (!payload?.patch || typeof payload.patch !== "object") {
+      throw new Error("The queued settings update is invalid.");
+    }
+    await updateUserSettings(accountId, payload.patch);
+  },
+);
 
 type SettingRowProps = {
   icon: keyof typeof Ionicons.glyphMap;
@@ -168,14 +235,74 @@ export default function SettingsScreen() {
       setLoading(false);
       return;
     }
+
     setLoading(true);
+    let cachedSettings: UserSettings | null = null;
+
+    // Restore this account's last settings snapshot before contacting Supabase.
+    if (!isExpoGoRuntime()) {
+      try {
+        const cached = await getCachedRecord<UserSettings>(
+          userId,
+          SETTINGS_OFFLINE_NAMESPACE,
+          SETTINGS_OFFLINE_RECORD_ID,
+        );
+        if (cached?.data?.user_id === userId) {
+          cachedSettings = cached.data;
+          setSettings(cached.data);
+          setLoadError(false);
+          setLoading(false);
+        }
+      } catch (error) {
+        console.warn(
+          "[1Go Settings] Local settings restore was unavailable:",
+          error,
+        );
+      }
+    }
+
+    const network = await getOfflineNetworkState();
+    if (!network.isOnline) {
+      setLoadError(!cachedSettings);
+      setLoading(false);
+      return;
+    }
+
     try {
+      // Process pending changes first so a stale server snapshot cannot
+      // overwrite a preference the user changed while offline.
+      await runOfflineSyncCycle(userId);
+      const pending = isExpoGoRuntime()
+        ? []
+        : await getPendingOfflineOperations(userId, 200);
+      const pendingSettings = pending.filter(
+        (item) => item.operation === SETTINGS_SYNC_OPERATION,
+      );
+
+      if (pendingSettings.length > 0) {
+        let displaySettings = cachedSettings;
+        if (!displaySettings) {
+          displaySettings = await getOrCreateUserSettings(userId);
+        }
+        for (const item of pendingSettings) {
+          const payload = item.payload as QueuedSettingsPatch;
+          if (payload?.patch && typeof payload.patch === "object") {
+            displaySettings = { ...displaySettings, ...payload.patch };
+          }
+        }
+        setSettings(displaySettings);
+        setLoadError(false);
+        await cacheSettingsSnapshotSafely(userId, displaySettings, "pending");
+        return;
+      }
+
       const saved = await getOrCreateUserSettings(userId);
       setSettings(saved);
       setLoadError(false);
+      await cacheSettingsSnapshotSafely(userId, saved, "synced");
     } catch (error) {
       console.error("[1Go Settings] Could not load settings:", error);
-      setLoadError(true);
+      setLoadError(!cachedSettings);
     } finally {
       setLoading(false);
     }
@@ -185,17 +312,96 @@ export default function SettingsScreen() {
     void loadSettings();
   }, [loadSettings]);
 
+  // If the device reconnects while Settings is open, flush queued changes and
+  // replace the pending snapshot with the latest server copy when fully synced.
+  useEffect(() => {
+    if (!userId || isExpoGoRuntime()) return;
+
+    let active = true;
+    let syncing = false;
+
+    const refreshAfterReconnect = async () => {
+      if (syncing) return;
+      syncing = true;
+      try {
+        const network = await getOfflineNetworkState();
+        if (!network.isOnline) return;
+
+        await runOfflineSyncCycle(userId);
+        const pending = await getPendingOfflineOperations(userId, 200);
+        const hasPendingSettings = pending.some(
+          (item) => item.operation === SETTINGS_SYNC_OPERATION,
+        );
+        if (hasPendingSettings) return;
+
+        const saved = await getOrCreateUserSettings(userId);
+        if (!active) return;
+        setSettings(saved);
+        setLoadError(false);
+        await cacheSettingsSnapshotSafely(userId, saved, "synced");
+      } catch (error) {
+        console.warn("[1Go Settings] Reconnect sync did not finish:", error);
+      } finally {
+        syncing = false;
+      }
+    };
+
+    const unsubscribe = subscribeToOfflineNetwork((state) => {
+      if (state.isOnline) void refreshAfterReconnect();
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [userId]);
+
   const saveSetting = useCallback(
     async (key: string, patch: UserSettingsPatch) => {
       if (!userId || !settings) return;
       const previous = settings;
-      setSettings({ ...settings, ...patch });
+      const optimistic = { ...settings, ...patch };
+      setSettings(optimistic);
       setSaving(key);
+
+      const queueOfflineChange = async () => {
+        if (isExpoGoRuntime()) {
+          throw new Error(
+            "Offline settings storage is available in the installed 1Go build, not Expo Go.",
+          );
+        }
+        await cacheSettingsSnapshot(userId, optimistic, "pending");
+        await enqueueOfflineOperation(userId, {
+          operation: SETTINGS_SYNC_OPERATION,
+          entityType: "user_settings",
+          entityId: userId,
+          payload: { patch } satisfies QueuedSettingsPatch,
+        });
+      };
+
       try {
+        const network = await getOfflineNetworkState();
+        if (!network.isOnline) {
+          await queueOfflineChange();
+          return;
+        }
+
         const saved = await updateUserSettings(userId, patch);
         setSettings(saved);
+        await cacheSettingsSnapshotSafely(userId, saved, "synced");
       } catch (error) {
+        const networkAfterFailure = await getOfflineNetworkState();
+        if (!networkAfterFailure.isOnline && !isExpoGoRuntime()) {
+          try {
+            await queueOfflineChange();
+            return;
+          } catch (queueError) {
+            error = queueError;
+          }
+        }
+
         setSettings(previous);
+        await cacheSettingsSnapshotSafely(userId, previous, "synced");
         console.error("[1Go Settings] Could not save preference:", error);
         Alert.alert(
           "Could not save setting",

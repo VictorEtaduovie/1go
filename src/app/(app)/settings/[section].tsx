@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Constants from "expo-constants";
 import {
   ActivityIndicator,
   Alert,
@@ -25,6 +26,25 @@ import {
   validatePasswordPair,
 } from "@/features/auth/accountSecurity";
 import { supabase } from "@/lib/supabase";
+import {
+  cacheRecord,
+  getCachedRecord,
+  getOfflinePreference,
+  setOfflinePreference,
+} from "@/lib/offline/cache-manager";
+import {
+  getOfflineNetworkState,
+  subscribeToOfflineNetwork,
+} from "@/lib/offline/network";
+import { enqueueOfflineOperation } from "@/lib/offline/sync-queue";
+import {
+  registerOfflineSyncHandler,
+  runOfflineSyncCycle,
+} from "@/lib/offline/sync-engine";
+import {
+  getStoredMedia,
+  persistMediaForOffline,
+} from "@/lib/offline/media-storage";
 import {
   THEME_OPTIONS,
   getThemeColors,
@@ -62,6 +82,267 @@ type ManagedOrganizationPrivacy = {
 type MentionTagPrivacyMode = "anyone" | "followers" | "nobody";
 type MessagePrivacyMode = "everyone" | "followers" | "following";
 type TimeFormatPreference = "12h" | "24h";
+
+type ContentPrivacySnapshot = {
+  showLikesPublicly: boolean;
+  allowVideoDownloads: boolean;
+  allowMentionsFrom: MentionTagPrivacyMode;
+  allowTagsFrom: MentionTagPrivacyMode;
+  messagePrivacy: MessagePrivacyMode;
+  managedOrganizations: ManagedOrganizationPrivacy[];
+};
+
+type InterestsSnapshot = {
+  interests: Interest[];
+  selectedInterestIds: string[];
+};
+
+const SETTINGS_DETAIL_NAMESPACE = "settings_detail_v1";
+const SETTINGS_DETAIL_KEYS = {
+  settings: "user-settings",
+  contentPrivacy: "content-privacy",
+  messagePrivacy: "message-privacy",
+  blocked: "blocked-accounts",
+  requests: "follow-requests",
+  interests: "content-preferences",
+  reports: "my-reports",
+} as const;
+
+function isExpoGoRuntime(): boolean {
+  return Constants.appOwnership === "expo";
+}
+
+async function readSettingsSnapshot<T>(
+  userId: string,
+  key: string,
+): Promise<T | null> {
+  if (isExpoGoRuntime()) return null;
+  try {
+    const record = await getCachedRecord<T>(
+      userId,
+      SETTINGS_DETAIL_NAMESPACE,
+      key,
+    );
+    return record?.data ?? null;
+  } catch (error) {
+    console.warn(
+      "[1Go Settings] Could not read offline settings snapshot:",
+      error,
+    );
+    return null;
+  }
+}
+
+async function writeSettingsSnapshot<T>(
+  userId: string,
+  key: string,
+  value: T,
+): Promise<void> {
+  if (isExpoGoRuntime()) return;
+  try {
+    await cacheRecord(userId, SETTINGS_DETAIL_NAMESPACE, key, value);
+  } catch (error) {
+    console.warn(
+      "[1Go Settings] Could not persist offline settings snapshot:",
+      error,
+    );
+  }
+}
+
+let settingsOperationSequence = 0;
+async function queueSettingsOperation(
+  userId: string,
+  operation: string,
+  entityId: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  if (isExpoGoRuntime()) {
+    throw new Error(
+      "Offline changes to Settings require the SQLCipher-enabled 1Go app build. Expo Go cannot store these changes securely.",
+    );
+  }
+  settingsOperationSequence += 1;
+  await enqueueOfflineOperation(userId, {
+    operation,
+    entityType: "setting",
+    entityId,
+    idempotencyId: `${operation}:${entityId}:${Date.now()}:${settingsOperationSequence}`,
+    payload,
+  });
+}
+
+async function assertOfflineSettingsAccount(userId: string): Promise<void> {
+  const { data, error } = await supabase.auth.getSession();
+  if (error) throw error;
+  if (!data.session?.user?.id || data.session.user.id !== userId) {
+    throw new Error(
+      "The active account changed before this setting could synchronize.",
+    );
+  }
+}
+
+const PROFILE_SETTINGS_FIELDS = new Set([
+  "allow_mentions_from",
+  "allow_tags_from",
+  "message_privacy",
+  "message_privacy_migrated",
+  "show_likes_publicly",
+  "allow_video_downloads",
+]);
+
+let settingsSyncHandlersRegistered = false;
+function registerSettingsSyncHandlers(): void {
+  if (settingsSyncHandlersRegistered) return;
+  settingsSyncHandlersRegistered = true;
+
+  registerOfflineSyncHandler(
+    "settings.user-settings.patch",
+    async ({ userId, operation }) => {
+      await assertOfflineSettingsAccount(userId);
+      const payload = operation.payload as { patch?: UserSettingsPatch };
+      if (!payload?.patch || typeof payload.patch !== "object")
+        throw new Error("Invalid queued settings update.");
+      await updateUserSettings(userId, payload.patch);
+    },
+  );
+
+  registerOfflineSyncHandler(
+    "settings.profile.patch",
+    async ({ userId, operation }) => {
+      await assertOfflineSettingsAccount(userId);
+      const payload = operation.payload as { patch?: Record<string, unknown> };
+      const patch = payload?.patch ?? {};
+      const safePatch = Object.fromEntries(
+        Object.entries(patch).filter(([key]) =>
+          PROFILE_SETTINGS_FIELDS.has(key),
+        ),
+      );
+      if (!Object.keys(safePatch).length)
+        throw new Error("The queued profile setting is not supported.");
+      const { error } = await (supabase as any)
+        .from("profiles")
+        .update(safePatch)
+        .eq("id", userId);
+      if (error) throw error;
+      if (typeof safePatch.message_privacy === "string") {
+        try {
+          await updateUserSettings(userId, {
+            message_privacy: safePatch.message_privacy,
+          } as UserSettingsPatch);
+        } catch (error) {
+          console.warn(
+            "[1Go Settings] Message privacy mirror could not be synchronized:",
+            error,
+          );
+        }
+      }
+    },
+  );
+
+  registerOfflineSyncHandler(
+    "settings.organization-video.patch",
+    async ({ userId, operation }) => {
+      await assertOfflineSettingsAccount(userId);
+      const payload = operation.payload as {
+        organizationId?: string;
+        value?: boolean;
+      };
+      if (!payload.organizationId || typeof payload.value !== "boolean")
+        throw new Error("Invalid organization privacy update.");
+      const { error } = await (supabase as any)
+        .from("organizations")
+        .update({ allow_video_downloads: payload.value })
+        .eq("id", payload.organizationId)
+        .eq("owner_id", userId);
+      if (error) throw error;
+    },
+  );
+
+  registerOfflineSyncHandler(
+    "settings.time-format.patch",
+    async ({ userId, operation }) => {
+      await assertOfflineSettingsAccount(userId);
+      const payload = operation.payload as { value?: TimeFormatPreference };
+      if (payload.value !== "12h" && payload.value !== "24h")
+        throw new Error("Invalid time format preference.");
+      const { data, error: userError } = await supabase.auth.getUser();
+      if (userError) throw userError;
+      const { error } = await supabase.auth.updateUser({
+        data: {
+          ...(data.user?.user_metadata ?? {}),
+          time_format: payload.value,
+        },
+      });
+      if (error) throw error;
+    },
+  );
+
+  registerOfflineSyncHandler(
+    "settings.interest.set",
+    async ({ userId, operation }) => {
+      await assertOfflineSettingsAccount(userId);
+      const payload = operation.payload as {
+        interestId?: string;
+        selected?: boolean;
+      };
+      if (!payload.interestId || typeof payload.selected !== "boolean")
+        throw new Error("Invalid interest update.");
+      if (payload.selected) {
+        const existing = await supabase
+          .from("user_interests")
+          .select("interest_id")
+          .eq("user_id", userId)
+          .eq("interest_id", payload.interestId)
+          .maybeSingle();
+        if (existing.error) throw existing.error;
+        if (!existing.data) {
+          const inserted = await supabase
+            .from("user_interests")
+            .insert({ user_id: userId, interest_id: payload.interestId });
+          if (inserted.error && inserted.error.code !== "23505")
+            throw inserted.error;
+        }
+      } else {
+        const deleted = await supabase
+          .from("user_interests")
+          .delete()
+          .eq("user_id", userId)
+          .eq("interest_id", payload.interestId);
+        if (deleted.error) throw deleted.error;
+      }
+    },
+  );
+}
+
+registerSettingsSyncHandlers();
+
+async function persistSettingsAvatars<
+  T extends { id: string; avatar: string | null },
+>(userId: string, kind: string, items: T[]): Promise<T[]> {
+  if (isExpoGoRuntime()) return items;
+  return Promise.all(
+    items.map(async (item, index) => {
+      if (index >= 30 || !item.avatar || !/^https?:\/\//i.test(item.avatar))
+        return item;
+      try {
+        const existing = await getStoredMedia(
+          userId,
+          `settings:${kind}:${item.id}`,
+        );
+        const stored =
+          existing ??
+          (await persistMediaForOffline(userId, {
+            mediaKey: `settings:${kind}:${item.id}`,
+            uri: item.avatar,
+            mimeType: "image/jpeg",
+          }));
+        return { ...item, avatar: stored.localUri };
+      } catch {
+        return item;
+      }
+    }),
+  );
+}
 
 const mentionTagPrivacyOptions: {
   value: MentionTagPrivacyMode;
@@ -287,6 +568,15 @@ export default function SettingsDetailScreen() {
   const [timeFormat, setTimeFormat] = useState<TimeFormatPreference>("12h");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [isOnline, setIsOnline] = useState(true);
+  const [hasContentPrivacySnapshot, setHasContentPrivacySnapshot] =
+    useState(false);
+  const [hasMessagePrivacySnapshot, setHasMessagePrivacySnapshot] =
+    useState(false);
+  const [hasBlockedSnapshot, setHasBlockedSnapshot] = useState(false);
+  const [hasRequestsSnapshot, setHasRequestsSnapshot] = useState(false);
+  const [hasInterestsSnapshot, setHasInterestsSnapshot] = useState(false);
+  const [hasReportsSnapshot, setHasReportsSnapshot] = useState(false);
   const [blocked, setBlocked] = useState<BlockedAccount[]>([]);
   const [requests, setRequests] = useState<FollowRequest[]>([]);
   const [interests, setInterests] = useState<Interest[]>([]);
@@ -325,28 +615,86 @@ export default function SettingsDetailScreen() {
       setLoading(false);
       return;
     }
+    const cached = await readSettingsSnapshot<UserSettings>(
+      userId,
+      SETTINGS_DETAIL_KEYS.settings,
+    );
+    if (cached) setSettings(cached);
+
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) return;
+
     try {
       const value = await getOrCreateUserSettings(userId);
       setSettings(value);
+      await writeSettingsSnapshot(userId, SETTINGS_DETAIL_KEYS.settings, value);
     } catch (error) {
-      console.error("[1Go Settings] Detail preferences load failed:", error);
-      Alert.alert(
-        "Unable to load settings",
-        error instanceof Error ? error.message : "Please try again.",
+      if (cached) {
+        console.warn(
+          "[1Go Settings] Using cached settings after refresh failed:",
+          error,
+        );
+        return;
+      }
+      console.error(
+        "[1Go Settings] No previously cached detail settings are available:",
+        error,
       );
+      setSettings(null);
     }
   }, [userId]);
 
   const loadTimeFormat = useCallback(async () => {
+    if (!userId) return;
+    if (!isExpoGoRuntime()) {
+      const cached = await getOfflinePreference<TimeFormatPreference>(
+        userId,
+        "settings.timeFormat",
+        "12h",
+      );
+      setTimeFormat(cached === "24h" ? "24h" : "12h");
+    }
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) return;
+
     const { data, error } = await supabase.auth.getUser();
     if (error) throw error;
-    setTimeFormat(
-      data.user?.user_metadata?.time_format === "24h" ? "24h" : "12h",
-    );
-  }, []);
+    const value: TimeFormatPreference =
+      data.user?.user_metadata?.time_format === "24h" ? "24h" : "12h";
+    setTimeFormat(value);
+    if (!isExpoGoRuntime())
+      await setOfflinePreference(userId, "settings.timeFormat", value);
+  }, [userId]);
+
+  const applyContentPrivacySnapshot = useCallback(
+    (snapshot: ContentPrivacySnapshot) => {
+      setShowLikesPublicly(snapshot.showLikesPublicly !== false);
+      setAllowVideoDownloads(snapshot.allowVideoDownloads !== false);
+      setAllowMentionsFrom(snapshot.allowMentionsFrom || "anyone");
+      setAllowTagsFrom(snapshot.allowTagsFrom || "anyone");
+      setMessagePrivacy(snapshot.messagePrivacy || "everyone");
+      setManagedOrganizations(snapshot.managedOrganizations ?? []);
+    },
+    [],
+  );
 
   const loadContentPrivacy = useCallback(async () => {
     if (!userId) return;
+    const cached = await readSettingsSnapshot<ContentPrivacySnapshot>(
+      userId,
+      SETTINGS_DETAIL_KEYS.contentPrivacy,
+    );
+    if (cached) {
+      applyContentPrivacySnapshot(cached);
+      setHasContentPrivacySnapshot(true);
+    }
+
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) return;
+
     const [profileResult, organizationResult] = await Promise.all([
       (supabase as any)
         .from("profiles")
@@ -364,45 +712,82 @@ export default function SettingsDetailScreen() {
 
     if (profileResult.error || organizationResult.error) {
       const error = profileResult.error || organizationResult.error;
-      console.error("[1Go Settings] Content privacy load failed:", error);
-      Alert.alert(
-        "Privacy controls unavailable",
-        "Apply the 1Go For You support, voice/media, mentions/tags, and settings/notification SQL migrations, then reopen these settings.",
-      );
-      return;
+      if (cached) {
+        console.warn(
+          "[1Go Settings] Using cached privacy controls after refresh failed:",
+          error,
+        );
+        return;
+      }
+      throw error;
     }
 
-    // Public like identity and video downloads are ON by default. Persisted
-    // account choices override the default. Organization owners receive the
-    // corresponding download control for each organization they own.
-    setShowLikesPublicly(profileResult.data?.show_likes_publicly !== false);
-    setAllowVideoDownloads(profileResult.data?.allow_video_downloads !== false);
-    setAllowMentionsFrom(
-      profileResult.data?.allow_mentions_from === "followers" ||
-        profileResult.data?.allow_mentions_from === "nobody"
-        ? profileResult.data.allow_mentions_from
-        : "anyone",
+    const profile = profileResult.data ?? {};
+    const snapshot: ContentPrivacySnapshot = {
+      showLikesPublicly: profile.show_likes_publicly !== false,
+      allowVideoDownloads: profile.allow_video_downloads !== false,
+      allowMentionsFrom:
+        profile.allow_mentions_from === "followers" ||
+        profile.allow_mentions_from === "nobody"
+          ? profile.allow_mentions_from
+          : "anyone",
+      allowTagsFrom:
+        profile.allow_tags_from === "followers" ||
+        profile.allow_tags_from === "nobody"
+          ? profile.allow_tags_from
+          : "anyone",
+      messagePrivacy:
+        profile.message_privacy === "followers" ||
+        profile.message_privacy === "following"
+          ? profile.message_privacy
+          : "everyone",
+      managedOrganizations: ((organizationResult.data ?? []) as any[]).map(
+        (organization) => ({
+          id: String(organization.id),
+          name: String(organization.name || "Organization"),
+          allow_video_downloads: organization.allow_video_downloads !== false,
+        }),
+      ),
+    };
+    applyContentPrivacySnapshot(snapshot);
+    setHasContentPrivacySnapshot(true);
+    await writeSettingsSnapshot(
+      userId,
+      SETTINGS_DETAIL_KEYS.contentPrivacy,
+      snapshot,
     );
-    setAllowTagsFrom(
-      profileResult.data?.allow_tags_from === "followers" ||
-        profileResult.data?.allow_tags_from === "nobody"
-        ? profileResult.data.allow_tags_from
-        : "anyone",
-    );
-    setMessagePrivacy(
-      profileResult.data?.message_privacy === "followers" ||
-        profileResult.data?.message_privacy === "following"
-        ? profileResult.data.message_privacy
-        : "everyone",
-    );
-    setManagedOrganizations(
-      ((organizationResult.data ?? []) as any[]).map((organization) => ({
-        id: String(organization.id),
-        name: String(organization.name || "Organization"),
-        allow_video_downloads: organization.allow_video_downloads !== false,
-      })),
-    );
-  }, [userId]);
+  }, [applyContentPrivacySnapshot, userId]);
+
+  const persistContentPrivacyPatch = useCallback(
+    async (patch: Partial<ContentPrivacySnapshot>) => {
+      if (!userId) return;
+      const current = await readSettingsSnapshot<ContentPrivacySnapshot>(
+        userId,
+        SETTINGS_DETAIL_KEYS.contentPrivacy,
+      );
+      const base: ContentPrivacySnapshot = current ?? {
+        showLikesPublicly,
+        allowVideoDownloads,
+        allowMentionsFrom,
+        allowTagsFrom,
+        messagePrivacy,
+        managedOrganizations,
+      };
+      await writeSettingsSnapshot(userId, SETTINGS_DETAIL_KEYS.contentPrivacy, {
+        ...base,
+        ...patch,
+      });
+    },
+    [
+      allowMentionsFrom,
+      allowTagsFrom,
+      allowVideoDownloads,
+      managedOrganizations,
+      messagePrivacy,
+      showLikesPublicly,
+      userId,
+    ],
+  );
 
   const updateProfileInteractionPrivacy = useCallback(
     async (
@@ -416,11 +801,27 @@ export default function SettingsDetailScreen() {
       else setAllowTagsFrom(value);
       setSaving(true);
       try {
-        const { error } = await (supabase as any)
-          .from("profiles")
-          .update({ [field]: value })
-          .eq("id", userId);
-        if (error) throw error;
+        const network = await getOfflineNetworkState();
+        setIsOnline(network.isOnline);
+        if (network.isOnline) {
+          const { error } = await (supabase as any)
+            .from("profiles")
+            .update({ [field]: value })
+            .eq("id", userId);
+          if (error) throw error;
+        } else {
+          await queueSettingsOperation(
+            userId,
+            "settings.profile.patch",
+            field,
+            { patch: { [field]: value } },
+          );
+        }
+        await persistContentPrivacyPatch(
+          field === "allow_mentions_from"
+            ? { allowMentionsFrom: value }
+            : { allowTagsFrom: value },
+        );
       } catch (error) {
         if (field === "allow_mentions_from") setAllowMentionsFrom(previous);
         else setAllowTagsFrom(previous);
@@ -432,11 +833,36 @@ export default function SettingsDetailScreen() {
         setSaving(false);
       }
     },
-    [allowMentionsFrom, allowTagsFrom, userId],
+    [allowMentionsFrom, allowTagsFrom, persistContentPrivacyPatch, userId],
   );
 
   const loadMessagePrivacy = useCallback(async () => {
     if (!userId) return;
+    const cached = await readSettingsSnapshot<{
+      messagePrivacy: MessagePrivacyMode;
+      migrated?: boolean;
+    }>(userId, SETTINGS_DETAIL_KEYS.messagePrivacy);
+    if (cached?.messagePrivacy) {
+      setMessagePrivacy(cached.messagePrivacy);
+      setHasMessagePrivacySnapshot(true);
+    }
+
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) {
+      if (!cached) {
+        const legacy = await readSettingsSnapshot<UserSettings>(
+          userId,
+          SETTINGS_DETAIL_KEYS.settings,
+        );
+        if (legacy?.message_privacy) {
+          setMessagePrivacy(legacy.message_privacy);
+          setHasMessagePrivacySnapshot(true);
+        }
+      }
+      return;
+    }
+
     const [profileResult, legacySettings] = await Promise.all([
       (supabase as any)
         .from("profiles")
@@ -451,7 +877,10 @@ export default function SettingsDetailScreen() {
         return null;
       }),
     ]);
-    if (profileResult.error) throw profileResult.error;
+    if (profileResult.error) {
+      if (cached) return;
+      throw profileResult.error;
+    }
 
     const storedValue = profileResult.data?.message_privacy;
     const isValidStoredValue =
@@ -461,12 +890,6 @@ export default function SettingsDetailScreen() {
     let nextValue: MessagePrivacyMode = isValidStoredValue
       ? storedValue
       : "everyone";
-
-    // Carry forward any pre-existing Messages Privacy choice the previous
-    // settings helper stored before this profile-backed setting was introduced.
-    // Import a previous settings-helper choice only once. Without this marker,
-    // a stale legacy value could overwrite a newer profile-backed choice if a
-    // later best-effort mirror write failed.
     if (profileResult.data?.message_privacy_migrated !== true) {
       const legacyValue = legacySettings?.message_privacy;
       const importedValue: MessagePrivacyMode =
@@ -486,6 +909,11 @@ export default function SettingsDetailScreen() {
       nextValue = importedValue;
     }
     setMessagePrivacy(nextValue);
+    setHasMessagePrivacySnapshot(true);
+    await writeSettingsSnapshot(userId, SETTINGS_DETAIL_KEYS.messagePrivacy, {
+      messagePrivacy: nextValue,
+      migrated: true,
+    });
   }, [userId]);
 
   const updateMessagePrivacy = useCallback(
@@ -495,24 +923,55 @@ export default function SettingsDetailScreen() {
       setMessagePrivacy(value);
       setSaving(true);
       try {
-        const { error } = await (supabase as any)
-          .from("profiles")
-          .update({ message_privacy: value, message_privacy_migrated: true })
-          .eq("id", userId);
-        if (error) throw error;
-        // Keep the previous settings helper's record in sync for other settings
-        // surfaces that may still read its message_privacy property.
-        try {
-          const saved = await updateUserSettings(userId, {
-            message_privacy: value,
-          } as UserSettingsPatch);
-          setSettings(saved);
-        } catch (legacyError) {
-          console.warn(
-            "[1Go Settings] Legacy message privacy mirror could not be updated:",
-            legacyError,
+        const network = await getOfflineNetworkState();
+        setIsOnline(network.isOnline);
+        if (network.isOnline) {
+          const { error } = await (supabase as any)
+            .from("profiles")
+            .update({ message_privacy: value, message_privacy_migrated: true })
+            .eq("id", userId);
+          if (error) throw error;
+          try {
+            const saved = await updateUserSettings(userId, {
+              message_privacy: value,
+            } as UserSettingsPatch);
+            setSettings(saved);
+            await writeSettingsSnapshot(
+              userId,
+              SETTINGS_DETAIL_KEYS.settings,
+              saved,
+            );
+          } catch (legacyError) {
+            console.warn(
+              "[1Go Settings] Legacy message privacy mirror could not be updated:",
+              legacyError,
+            );
+          }
+        } else {
+          await queueSettingsOperation(
+            userId,
+            "settings.profile.patch",
+            "message_privacy",
+            {
+              patch: { message_privacy: value, message_privacy_migrated: true },
+            },
           );
+          if (settings) {
+            const nextSettings = { ...settings, message_privacy: value };
+            setSettings(nextSettings);
+            await writeSettingsSnapshot(
+              userId,
+              SETTINGS_DETAIL_KEYS.settings,
+              nextSettings,
+            );
+          }
         }
+        await writeSettingsSnapshot(
+          userId,
+          SETTINGS_DETAIL_KEYS.messagePrivacy,
+          { messagePrivacy: value, migrated: true },
+        );
+        await persistContentPrivacyPatch({ messagePrivacy: value });
       } catch (error) {
         setMessagePrivacy(previous);
         Alert.alert(
@@ -523,7 +982,7 @@ export default function SettingsDetailScreen() {
         setSaving(false);
       }
     },
-    [messagePrivacy, userId],
+    [messagePrivacy, persistContentPrivacyPatch, settings, userId],
   );
 
   const updateContentPrivacy = useCallback(
@@ -536,17 +995,31 @@ export default function SettingsDetailScreen() {
         field === "show_likes_publicly"
           ? showLikesPublicly
           : allowVideoDownloads;
-
       if (field === "show_likes_publicly") setShowLikesPublicly(value);
       else setAllowVideoDownloads(value);
-
       setSaving(true);
       try {
-        const { error } = await (supabase as any)
-          .from("profiles")
-          .update({ [field]: value })
-          .eq("id", userId);
-        if (error) throw error;
+        const network = await getOfflineNetworkState();
+        setIsOnline(network.isOnline);
+        if (network.isOnline) {
+          const { error } = await (supabase as any)
+            .from("profiles")
+            .update({ [field]: value })
+            .eq("id", userId);
+          if (error) throw error;
+        } else {
+          await queueSettingsOperation(
+            userId,
+            "settings.profile.patch",
+            field,
+            { patch: { [field]: value } },
+          );
+        }
+        await persistContentPrivacyPatch(
+          field === "show_likes_publicly"
+            ? { showLikesPublicly: value }
+            : { allowVideoDownloads: value },
+        );
       } catch (error) {
         if (field === "show_likes_publicly") setShowLikesPublicly(previous);
         else setAllowVideoDownloads(previous);
@@ -558,28 +1031,44 @@ export default function SettingsDetailScreen() {
         setSaving(false);
       }
     },
-    [allowVideoDownloads, showLikesPublicly, userId],
+    [
+      allowVideoDownloads,
+      persistContentPrivacyPatch,
+      showLikesPublicly,
+      userId,
+    ],
   );
 
   const updateOrganizationVideoPrivacy = useCallback(
     async (organizationId: string, value: boolean) => {
       if (!userId) return;
       const previous = managedOrganizations;
-      setManagedOrganizations((current) =>
-        current.map((organization) =>
-          organization.id === organizationId
-            ? { ...organization, allow_video_downloads: value }
-            : organization,
-        ),
+      const next = managedOrganizations.map((organization) =>
+        organization.id === organizationId
+          ? { ...organization, allow_video_downloads: value }
+          : organization,
       );
+      setManagedOrganizations(next);
       setSaving(true);
       try {
-        const { error } = await (supabase as any)
-          .from("organizations")
-          .update({ allow_video_downloads: value })
-          .eq("id", organizationId)
-          .eq("owner_id", userId);
-        if (error) throw error;
+        const network = await getOfflineNetworkState();
+        setIsOnline(network.isOnline);
+        if (network.isOnline) {
+          const { error } = await (supabase as any)
+            .from("organizations")
+            .update({ allow_video_downloads: value })
+            .eq("id", organizationId)
+            .eq("owner_id", userId);
+          if (error) throw error;
+        } else {
+          await queueSettingsOperation(
+            userId,
+            "settings.organization-video.patch",
+            organizationId,
+            { organizationId, value },
+          );
+        }
+        await persistContentPrivacyPatch({ managedOrganizations: next });
       } catch (error) {
         setManagedOrganizations(previous);
         Alert.alert(
@@ -590,23 +1079,39 @@ export default function SettingsDetailScreen() {
         setSaving(false);
       }
     },
-    [managedOrganizations, userId],
+    [managedOrganizations, persistContentPrivacyPatch, userId],
   );
 
   const loadBlocked = useCallback(async () => {
     if (!userId) return;
+    const cached = await readSettingsSnapshot<BlockedAccount[]>(
+      userId,
+      SETTINGS_DETAIL_KEYS.blocked,
+    );
+    if (cached) {
+      setBlocked(cached);
+      setHasBlockedSnapshot(true);
+    }
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) return;
+
     const { data: rows, error } = await supabase
       .from("user_blocks")
       .select("id, blocked_id, created_at")
       .eq("blocker_id", userId)
       .order("created_at", { ascending: false });
-    if (error) throw error;
-
+    if (error) {
+      if (cached) return;
+      throw error;
+    }
     const ids = (rows ?? [])
       .map((row: any) => String(row.blocked_id))
       .filter(Boolean);
     if (!ids.length) {
       setBlocked([]);
+      setHasBlockedSnapshot(true);
+      await writeSettingsSnapshot(userId, SETTINGS_DETAIL_KEYS.blocked, []);
       return;
     }
     const profileResults = await Promise.all(
@@ -619,48 +1124,72 @@ export default function SettingsDetailScreen() {
     const profileError = profileResults.find(
       (result: any) => result.error,
     )?.error;
-    if (profileError) throw profileError;
+    if (profileError) {
+      if (cached) return;
+      throw profileError;
+    }
     const profileMap = new Map(
       profileResults
         .map((result: any) => result.data)
         .filter(Boolean)
         .map((profile: any) => [String(profile.id), profile] as const),
     );
-    setBlocked(
-      ids.map((id) => {
-        const profile: any = profileMap.get(id) || {};
-        return {
-          id,
-          name: String(
-            profile.display_name || profile.username || "1Go member",
-          ),
-          username: profile.username
-            ? `@${String(profile.username).replace(/^@+/, "")}`
-            : "",
-          avatar:
-            typeof profile.profile_photo_url === "string" &&
-            /^https?:\/\//i.test(profile.profile_photo_url)
-              ? profile.profile_photo_url
-              : null,
-        };
-      }),
+    const mapped: BlockedAccount[] = ids.map((id) => {
+      const profile: any = profileMap.get(id) || {};
+      return {
+        id,
+        name: String(profile.display_name || profile.username || "1Go member"),
+        username: profile.username
+          ? `@${String(profile.username).replace(/^@+/, "")}`
+          : "",
+        avatar:
+          typeof profile.profile_photo_url === "string" &&
+          /^https?:\/\//i.test(profile.profile_photo_url)
+            ? profile.profile_photo_url
+            : null,
+      };
+    });
+    const withAvatars = await persistSettingsAvatars(userId, "blocked", mapped);
+    setBlocked(withAvatars);
+    setHasBlockedSnapshot(true);
+    await writeSettingsSnapshot(
+      userId,
+      SETTINGS_DETAIL_KEYS.blocked,
+      withAvatars,
     );
   }, [userId]);
 
   const loadRequests = useCallback(async () => {
     if (!userId) return;
+    const cached = await readSettingsSnapshot<FollowRequest[]>(
+      userId,
+      SETTINGS_DETAIL_KEYS.requests,
+    );
+    if (cached) {
+      setRequests(cached);
+      setHasRequestsSnapshot(true);
+    }
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) return;
+
     const { data: rows, error } = await (supabase as any)
       .from("profile_follow_requests")
       .select("id, requester_id, created_at")
       .eq("target_user_id", userId)
       .eq("status", "pending")
       .order("created_at", { ascending: false });
-    if (error) throw error;
+    if (error) {
+      if (cached) return;
+      throw error;
+    }
     const ids = (rows ?? [])
       .map((row: any) => String(row.requester_id))
       .filter(Boolean);
     if (!ids.length) {
       setRequests([]);
+      setHasRequestsSnapshot(true);
+      await writeSettingsSnapshot(userId, SETTINGS_DETAIL_KEYS.requests, []);
       return;
     }
     const profileResults = await Promise.all(
@@ -673,38 +1202,62 @@ export default function SettingsDetailScreen() {
     const profileError = profileResults.find(
       (result: any) => result.error,
     )?.error;
-    if (profileError) throw profileError;
+    if (profileError) {
+      if (cached) return;
+      throw profileError;
+    }
     const profileMap = new Map(
       profileResults
         .map((result: any) => result.data)
         .filter(Boolean)
         .map((profile: any) => [String(profile.id), profile] as const),
     );
-    setRequests(
-      (rows ?? []).map((row: any) => {
-        const profile: any = profileMap.get(String(row.requester_id)) || {};
-        return {
-          id: String(row.id),
-          requester_id: String(row.requester_id),
-          created_at: String(row.created_at || ""),
-          name: String(
-            profile.display_name || profile.username || "1Go member",
-          ),
-          username: profile.username
-            ? `@${String(profile.username).replace(/^@+/, "")}`
-            : "",
-          avatar:
-            typeof profile.profile_photo_url === "string" &&
-            /^https?:\/\//i.test(profile.profile_photo_url)
-              ? profile.profile_photo_url
-              : null,
-        };
-      }),
+    const mapped: FollowRequest[] = (rows ?? []).map((row: any) => {
+      const profile: any = profileMap.get(String(row.requester_id)) || {};
+      return {
+        id: String(row.id),
+        requester_id: String(row.requester_id),
+        created_at: String(row.created_at || ""),
+        name: String(profile.display_name || profile.username || "1Go member"),
+        username: profile.username
+          ? `@${String(profile.username).replace(/^@+/, "")}`
+          : "",
+        avatar:
+          typeof profile.profile_photo_url === "string" &&
+          /^https?:\/\//i.test(profile.profile_photo_url)
+            ? profile.profile_photo_url
+            : null,
+      };
+    });
+    const withAvatars = await persistSettingsAvatars(
+      userId,
+      "requests",
+      mapped,
+    );
+    setRequests(withAvatars);
+    setHasRequestsSnapshot(true);
+    await writeSettingsSnapshot(
+      userId,
+      SETTINGS_DETAIL_KEYS.requests,
+      withAvatars,
     );
   }, [userId]);
 
   const loadInterests = useCallback(async () => {
     if (!userId) return;
+    const cached = await readSettingsSnapshot<InterestsSnapshot>(
+      userId,
+      SETTINGS_DETAIL_KEYS.interests,
+    );
+    if (cached) {
+      setInterests(cached.interests ?? []);
+      setSelectedInterests(new Set(cached.selectedInterestIds ?? []));
+      setHasInterestsSnapshot(true);
+    }
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) return;
+
     const [catalogResult, selectedResult] = await Promise.all([
       supabase.from("interests").select("*"),
       supabase
@@ -712,37 +1265,62 @@ export default function SettingsDetailScreen() {
         .select("interest_id")
         .eq("user_id", userId),
     ]);
-    if (catalogResult.error) throw catalogResult.error;
-    if (selectedResult.error) throw selectedResult.error;
-    setInterests(
-      (catalogResult.data ?? [])
-        .filter((item: any) => !item.status || String(item.status) === "active")
-        .map((item: any) => ({
-          id: String(item.id),
-          name: String(item.name || item.title || item.label || "Interest"),
-          description: item.description ? String(item.description) : null,
-        }))
-        .sort((a: Interest, b: Interest) => a.name.localeCompare(b.name)),
+    if (catalogResult.error || selectedResult.error) {
+      const error = catalogResult.error || selectedResult.error;
+      if (cached) return;
+      throw error;
+    }
+    const nextInterests = (catalogResult.data ?? [])
+      .filter((item: any) => !item.status || String(item.status) === "active")
+      .map((item: any) => ({
+        id: String(item.id),
+        name: String(item.name || item.title || item.label || "Interest"),
+        description: item.description ? String(item.description) : null,
+      }))
+      .sort((a: Interest, b: Interest) => a.name.localeCompare(b.name));
+    const selectedIds = (selectedResult.data ?? []).map((item: any) =>
+      String(item.interest_id),
     );
-    setSelectedInterests(
-      new Set(
-        (selectedResult.data ?? []).map((item: any) =>
-          String(item.interest_id),
-        ),
-      ),
-    );
+    setInterests(nextInterests);
+    setSelectedInterests(new Set(selectedIds));
+    setHasInterestsSnapshot(true);
+    await writeSettingsSnapshot(userId, SETTINGS_DETAIL_KEYS.interests, {
+      interests: nextInterests,
+      selectedInterestIds: selectedIds,
+    });
   }, [userId]);
 
   const loadReports = useCallback(async () => {
     if (!userId) return;
+    const cached = await readSettingsSnapshot<any[]>(
+      userId,
+      SETTINGS_DETAIL_KEYS.reports,
+    );
+    if (cached) {
+      setReports(cached);
+      setHasReportsSnapshot(true);
+    }
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) return;
+
     const { data, error } = await supabase
       .from("reports")
       .select("*")
       .eq("reporter_id", userId)
       .order("created_at", { ascending: false })
       .limit(50);
-    if (error) throw error;
+    if (error) {
+      if (cached) return;
+      throw error;
+    }
     setReports(data ?? []);
+    setHasReportsSnapshot(true);
+    await writeSettingsSnapshot(
+      userId,
+      SETTINGS_DETAIL_KEYS.reports,
+      data ?? [],
+    );
   }, [userId]);
 
   const handleChangePassword = async () => {
@@ -845,10 +1423,9 @@ export default function SettingsDetailScreen() {
     }
   };
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      setLoading(true);
+  const loadActiveSection = useCallback(
+    async (showSpinner: boolean) => {
+      if (showSpinner) setLoading(true);
       try {
         await loadSettings();
         if (section === "time-format") await loadTimeFormat();
@@ -860,39 +1437,103 @@ export default function SettingsDetailScreen() {
         if (section === "my-reports") await loadReports();
       } catch (error) {
         console.error("[1Go Settings] Section load failed:", error);
-        if (active)
+        const network = await getOfflineNetworkState();
+        setIsOnline(network.isOnline);
+        if (network.isOnline) {
           Alert.alert(
             "Unable to load this section",
             error instanceof Error ? error.message : "Please try again.",
           );
+        }
       } finally {
-        if (active) setLoading(false);
+        if (showSpinner) setLoading(false);
       }
-    })();
+    },
+    [
+      section,
+      loadSettings,
+      loadTimeFormat,
+      loadContentPrivacy,
+      loadMessagePrivacy,
+      loadBlocked,
+      loadRequests,
+      loadInterests,
+      loadReports,
+    ],
+  );
+
+  useEffect(() => {
+    void loadActiveSection(true);
+  }, [loadActiveSection]);
+
+  useEffect(() => {
+    if (!userId || isExpoGoRuntime()) return;
+    let active = true;
+    const refreshAfterSync = () => {
+      void runOfflineSyncCycle(userId)
+        .catch((error) =>
+          console.warn(
+            "[1Go Settings] Pending settings sync did not complete:",
+            error,
+          ),
+        )
+        .finally(() => {
+          if (active) void loadActiveSection(false);
+        });
+    };
+    const unsubscribe = subscribeToOfflineNetwork((network) => {
+      setIsOnline(network.isOnline);
+      if (network.isOnline && active) refreshAfterSync();
+    });
+    // The route may be opened after the root runtime's first startup sync.
+    // Retry now that this module's settings-specific handlers are registered.
+    void runOfflineSyncCycle(userId)
+      .then((result) => {
+        if (active && result.processed > 0) void loadActiveSection(false);
+      })
+      .catch((error) => {
+        console.warn(
+          "[1Go Settings] Initial pending settings sync did not complete:",
+          error,
+        );
+      });
     return () => {
       active = false;
+      unsubscribe();
     };
-  }, [
-    section,
-    loadSettings,
-    loadTimeFormat,
-    loadContentPrivacy,
-    loadMessagePrivacy,
-    loadBlocked,
-    loadRequests,
-    loadInterests,
-    loadReports,
-  ]);
+  }, [loadActiveSection, userId]);
 
   const saveSettings = useCallback(
     async (patch: UserSettingsPatch) => {
       if (!userId || !settings) return;
       const previous = settings;
-      setSettings({ ...settings, ...patch });
+      const nextSettings = { ...settings, ...patch };
+      setSettings(nextSettings);
       setSaving(true);
       try {
-        const saved = await updateUserSettings(userId, patch);
-        setSettings(saved);
+        const network = await getOfflineNetworkState();
+        setIsOnline(network.isOnline);
+        if (network.isOnline) {
+          const saved = await updateUserSettings(userId, patch);
+          setSettings(saved);
+          await writeSettingsSnapshot(
+            userId,
+            SETTINGS_DETAIL_KEYS.settings,
+            saved,
+          );
+        } else {
+          await queueSettingsOperation(
+            userId,
+            "settings.user-settings.patch",
+            "user-settings",
+            { patch },
+          );
+          await writeSettingsSnapshot(
+            userId,
+            SETTINGS_DETAIL_KEYS.settings,
+            nextSettings,
+          );
+        }
       } catch (error) {
         setSettings(previous);
         Alert.alert(
@@ -913,15 +1554,25 @@ export default function SettingsDetailScreen() {
       setTimeFormat(value);
       setSaving(true);
       try {
-        const { data, error: userError } = await supabase.auth.getUser();
-        if (userError) throw userError;
-        const { error } = await supabase.auth.updateUser({
-          data: {
-            ...(data.user?.user_metadata ?? {}),
-            time_format: value,
-          },
-        });
-        if (error) throw error;
+        const network = await getOfflineNetworkState();
+        setIsOnline(network.isOnline);
+        if (network.isOnline) {
+          const { data, error: userError } = await supabase.auth.getUser();
+          if (userError) throw userError;
+          const { error } = await supabase.auth.updateUser({
+            data: { ...(data.user?.user_metadata ?? {}), time_format: value },
+          });
+          if (error) throw error;
+        } else {
+          await queueSettingsOperation(
+            userId,
+            "settings.time-format.patch",
+            "time-format",
+            { value },
+          );
+        }
+        if (!isExpoGoRuntime())
+          await setOfflinePreference(userId, "settings.timeFormat", value);
       } catch (error) {
         setTimeFormat(previous);
         Alert.alert(
@@ -937,6 +1588,15 @@ export default function SettingsDetailScreen() {
 
   const unblock = async (targetId: string) => {
     if (!userId) return;
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) {
+      Alert.alert(
+        "Internet connection required",
+        "Connect to the internet to unblock this account.",
+      );
+      return;
+    }
     setActionBusyId(targetId);
     try {
       const { error } = await supabase
@@ -957,6 +1617,16 @@ export default function SettingsDetailScreen() {
   };
 
   const respondToRequest = async (requestId: string, approve: boolean) => {
+    if (!userId) return;
+    const network = await getOfflineNetworkState();
+    setIsOnline(network.isOnline);
+    if (!network.isOnline) {
+      Alert.alert(
+        "Internet connection required",
+        "Connect to the internet to respond to follow requests.",
+      );
+      return;
+    }
     setActionBusyId(requestId);
     try {
       const { error } = await (supabase as any).rpc(
@@ -987,16 +1657,32 @@ export default function SettingsDetailScreen() {
     setSelectedInterests(next);
     setActionBusyId(interestId);
     try {
-      const result = wasSelected
-        ? await supabase
-            .from("user_interests")
-            .delete()
-            .eq("user_id", userId)
-            .eq("interest_id", interestId)
-        : await supabase
-            .from("user_interests")
-            .insert({ user_id: userId, interest_id: interestId });
-      if (result.error) throw result.error;
+      const network = await getOfflineNetworkState();
+      setIsOnline(network.isOnline);
+      if (network.isOnline) {
+        const result = wasSelected
+          ? await supabase
+              .from("user_interests")
+              .delete()
+              .eq("user_id", userId)
+              .eq("interest_id", interestId)
+          : await supabase
+              .from("user_interests")
+              .insert({ user_id: userId, interest_id: interestId });
+        if (result.error) throw result.error;
+      } else {
+        await queueSettingsOperation(
+          userId,
+          "settings.interest.set",
+          interestId,
+          { interestId, selected: !wasSelected },
+        );
+      }
+      setHasInterestsSnapshot(true);
+      await writeSettingsSnapshot(userId, SETTINGS_DETAIL_KEYS.interests, {
+        interests,
+        selectedInterestIds: Array.from(next),
+      });
     } catch (error) {
       setSelectedInterests(selectedInterests);
       Alert.alert(
@@ -1007,6 +1693,35 @@ export default function SettingsDetailScreen() {
       setActionBusyId(null);
     }
   };
+
+  const changeAppearance = useCallback(
+    async (nextThemeName: typeof themeName, nextThemeMode: ColorMode) => {
+      const network = await getOfflineNetworkState();
+      setIsOnline(network.isOnline);
+      if (!network.isOnline) {
+        Alert.alert(
+          "Internet connection required",
+          "Reconnect before changing your colour theme or appearance mode.",
+        );
+        return;
+      }
+      setSaving(true);
+      try {
+        await setThemePreferences({
+          themeName: nextThemeName,
+          themeMode: nextThemeMode,
+        });
+      } catch (error) {
+        Alert.alert(
+          "Could not save appearance",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setSaving(false);
+      }
+    },
+    [setThemePreferences],
+  );
 
   const subtitle = useMemo(() => {
     if (section === "profile-visibility")
@@ -1071,7 +1786,39 @@ export default function SettingsDetailScreen() {
   );
 
   const renderContent = () => {
-    if (!settings) return null;
+    if (
+      (section === "profile-visibility" || section === "messages-privacy") &&
+      !settings
+    ) {
+      return (
+        <InfoCard colors={colors}>
+          <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+            These preferences have not been cached on this device yet. Connect
+            to the internet once to load them for offline access.
+          </Text>
+        </InfoCard>
+      );
+    }
+    if (section === "profile-visibility" && !hasContentPrivacySnapshot) {
+      return (
+        <InfoCard colors={colors}>
+          <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+            Your content privacy preferences have not been cached on this device
+            yet. Connect to the internet once to load them for offline access.
+          </Text>
+        </InfoCard>
+      );
+    }
+    if (section === "messages-privacy" && !hasMessagePrivacySnapshot) {
+      return (
+        <InfoCard colors={colors}>
+          <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+            Your message privacy preference has not been cached on this device
+            yet. Connect to the internet once to load it for offline access.
+          </Text>
+        </InfoCard>
+      );
+    }
 
     if (section === "appearance") {
       return (
@@ -1099,22 +1846,7 @@ export default function SettingsDetailScreen() {
                 <TouchableOpacity
                   key={option.name}
                   activeOpacity={0.76}
-                  onPress={() => {
-                    setSaving(true);
-                    void setThemePreferences({
-                      themeName: option.name,
-                      themeMode,
-                    })
-                      .catch((error) =>
-                        Alert.alert(
-                          "Could not change colour theme",
-                          error instanceof Error
-                            ? error.message
-                            : "Please try again.",
-                        ),
-                      )
-                      .finally(() => setSaving(false));
-                  }}
+                  onPress={() => void changeAppearance(option.name, themeMode)}
                   style={[
                     styles.themeOption,
                     {
@@ -1204,22 +1936,7 @@ export default function SettingsDetailScreen() {
                 title={option.label}
                 description={option.description}
                 selected={themeMode === option.value}
-                onPress={() => {
-                  setSaving(true);
-                  void setThemePreferences({
-                    themeName,
-                    themeMode: option.value,
-                  })
-                    .catch((error) =>
-                      Alert.alert(
-                        "Could not change appearance",
-                        error instanceof Error
-                          ? error.message
-                          : "Please try again.",
-                      ),
-                    )
-                    .finally(() => setSaving(false));
-                }}
+                onPress={() => void changeAppearance(themeName, option.value)}
                 colors={colors}
               />
             ))}
@@ -1400,6 +2117,15 @@ export default function SettingsDetailScreen() {
     }
 
     if (section === "blocked-accounts") {
+      if (!hasBlockedSnapshot)
+        return (
+          <InfoCard colors={colors}>
+            <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+              Connect to the internet once to load your blocked accounts for
+              offline access.
+            </Text>
+          </InfoCard>
+        );
       return blocked.length ? (
         blocked.map((item) => (
           <View
@@ -1471,6 +2197,15 @@ export default function SettingsDetailScreen() {
     }
 
     if (section === "follow-requests") {
+      if (!hasRequestsSnapshot)
+        return (
+          <InfoCard colors={colors}>
+            <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+              Connect to the internet once to load follow requests for offline
+              access.
+            </Text>
+          </InfoCard>
+        );
       return requests.length ? (
         requests.map((item) => (
           <View
@@ -1573,6 +2308,15 @@ export default function SettingsDetailScreen() {
     }
 
     if (section === "content-preferences") {
+      if (!hasInterestsSnapshot)
+        return (
+          <InfoCard colors={colors}>
+            <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+              Connect to the internet once to load content preferences for
+              offline access.
+            </Text>
+          </InfoCard>
+        );
       return interests.length ? (
         <View style={styles.interestWrap}>
           {interests.map((item) => {
@@ -1617,6 +2361,15 @@ export default function SettingsDetailScreen() {
     }
 
     if (section === "my-reports") {
+      if (!hasReportsSnapshot)
+        return (
+          <InfoCard colors={colors}>
+            <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+              Connect to the internet once to load your reports for offline
+              access.
+            </Text>
+          </InfoCard>
+        );
       return reports.length ? (
         reports.map((report, index) => (
           <InfoCard key={String(report.id || index)} colors={colors}>
@@ -2023,6 +2776,12 @@ export default function SettingsDetailScreen() {
           ) : (
             renderContent()
           )}
+          {!isOnline && !loading ? (
+            <Text style={[styles.savingText, { color: colors.textSecondary }]}>
+              Offline · Showing the last saved settings. Supported changes will
+              sync when you reconnect.
+            </Text>
+          ) : null}
           {saving ? (
             <Text style={[styles.savingText, { color: colors.textSecondary }]}>
               Saving…

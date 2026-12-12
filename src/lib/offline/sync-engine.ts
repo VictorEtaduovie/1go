@@ -4,8 +4,16 @@ import {
   markOfflineOperationAttempt,
   markOfflineOperationComplete,
   markOfflineOperationFailed,
+  markOfflineOperationTerminalFailure,
   type OfflineOperation,
 } from "./sync-queue";
+
+export class OfflineSyncPermanentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OfflineSyncPermanentError";
+  }
+}
 
 export interface OfflineSyncContext {
   userId: string;
@@ -54,7 +62,11 @@ export async function runOfflineSyncCycle(
         await markOfflineOperationComplete(userId, operation.id);
         processed += 1;
       } catch (error) {
-        await markOfflineOperationFailed(userId, operation.id, error, attempts);
+        if (error instanceof OfflineSyncPermanentError) {
+          await markOfflineOperationTerminalFailure(userId, operation.id, error);
+        } else {
+          await markOfflineOperationFailed(userId, operation.id, error, attempts);
+        }
         // Preserve ordering for message-like operations: stop on first failure.
         break;
       }

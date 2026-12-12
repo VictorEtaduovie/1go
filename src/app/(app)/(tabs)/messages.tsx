@@ -141,6 +141,13 @@ type ConversationFilter = "all" | "unread" | "favorite" | "archived";
 type ConversationKind = "room" | "message";
 type MessageStatus = "sent" | "delivered" | "read" | null;
 
+type RoomHighlightItem = {
+  id: string;
+  messageId: string;
+  kind: "reply" | "mention";
+  createdAt: string;
+};
+
 type RoomConversation = {
   id: string;
   name: string;
@@ -157,6 +164,9 @@ type RoomConversation = {
   isLive: boolean;
   isPresenting: boolean;
   hasMention: boolean;
+  hasReply: boolean;
+  highlightCount: number;
+  highlightMessages: RoomHighlightItem[];
   lastMessageIsOwn: boolean;
   lastMessageStatus: MessageStatus;
   searchText: string;
@@ -797,7 +807,9 @@ function getMentionState(
 
   const decoded = decodeMessageBody(getMessageBody(record));
 
-  return decoded.mentions.some((mention) => mention?.userId === currentUserId);
+  return (Array.isArray(decoded.mentions) ? decoded.mentions : []).some(
+    (mention) => mention?.userId === currentUserId,
+  );
 }
 
 function getMessageStatus(
@@ -1246,6 +1258,9 @@ export default function MessagesScreen() {
   const [searchQuery, setSearchQuery] = useState("");
 
   const [joinedRooms, setJoinedRooms] = useState<RoomConversation[]>([]);
+  const loadJoinedRoomsRef = useRef<
+    ((userId: string) => Promise<RoomConversation[]>) | null
+  >(null);
   const [suggestedRooms, setSuggestedRooms] = useState<SuggestedRoom[]>([]);
   const [privateMessages, setPrivateMessages] = useState<PrivateConversation[]>(
     [],
@@ -1424,12 +1439,42 @@ export default function MessagesScreen() {
           table: "notifications",
           filter: `user_id=eq.${currentUserId}`,
         },
-        () => void loadUnreadNotificationCount(),
+        (payload) => {
+          void loadUnreadNotificationCount();
+          const changed = (payload?.new || payload?.old || {}) as Record<
+            string,
+            any
+          >;
+          if (
+            currentUserId &&
+            (changed.room_id || changed.entity_type === "room") &&
+            ["reply", "mention"].includes(String(changed.type || ""))
+          ) {
+            void loadJoinedRoomsRef
+              .current?.(currentUserId)
+              .catch((error) =>
+                console.warn(
+                  "[1Go Messages] Room highlight refresh failed:",
+                  error,
+                ),
+              );
+          }
+        },
       )
       .subscribe();
 
     const fallbackPoll = setInterval(() => {
       void loadUnreadNotificationCount();
+      if (currentUserId) {
+        void loadJoinedRoomsRef
+          .current?.(currentUserId)
+          .catch((error) =>
+            console.warn(
+              "[1Go Messages] Room highlight fallback refresh failed:",
+              error,
+            ),
+          );
+      }
     }, 45000);
 
     return () => {
@@ -1581,18 +1626,33 @@ export default function MessagesScreen() {
         };
       });
 
-      const [roomsResult, messagesResult, roomMetricResults, liveMetrics] =
-        await Promise.all([
-          supabase.from("rooms").select("*").in("id", roomIds),
-          supabase
-            .from("room_messages")
-            .select("*")
-            .in("room_id", roomIds)
-            .order("created_at", { ascending: false })
-            .limit(messageLimit),
-          Promise.all(roomMetricPromises),
-          loadRoomLiveMetrics(roomIds),
-        ]);
+      const [
+        roomsResult,
+        messagesResult,
+        roomMetricResults,
+        liveMetrics,
+        roomHighlightsResult,
+      ] = await Promise.all([
+        supabase.from("rooms").select("*").in("id", roomIds),
+        supabase
+          .from("room_messages")
+          .select("*")
+          .in("room_id", roomIds)
+          .order("created_at", { ascending: false })
+          .limit(messageLimit),
+        Promise.all(roomMetricPromises),
+        loadRoomLiveMetrics(roomIds),
+        (supabase as any)
+          .from("notifications")
+          .select("id,room_id,room_message_id,type,created_at,read_at")
+          .eq("user_id", userId)
+          .in("room_id", roomIds)
+          .in("type", ["reply", "mention"])
+          .is("read_at", null)
+          .not("room_message_id", "is", null)
+          .order("created_at", { ascending: false })
+          .limit(500),
+      ]);
 
       const roomMetrics = new Map(
         roomMetricResults.map((metric) => [metric.id, metric]),
@@ -1630,6 +1690,41 @@ export default function MessagesScreen() {
         const existing = roomMessagesByRoom.get(roomId) ?? [];
         existing.push(raw);
         roomMessagesByRoom.set(roomId, existing);
+      }
+
+      const roomHighlightsByRoom = new Map<string, RoomHighlightItem[]>();
+      if (!roomHighlightsResult.error) {
+        for (const row of roomHighlightsResult.data ?? []) {
+          const roomId = getString(row, ["room_id"]);
+          const messageId = getString(row, ["room_message_id"]);
+          const kind = getString(row, ["type"]);
+          if (!roomId || !messageId || (kind !== "reply" && kind !== "mention"))
+            continue;
+          const items = roomHighlightsByRoom.get(roomId) ?? [];
+          const existingIndex = items.findIndex(
+            (item) => item.messageId === messageId,
+          );
+          const nextItem: RoomHighlightItem = {
+            id: getString(row, ["id"]) ?? `highlight-${kind}-${messageId}`,
+            messageId,
+            kind,
+            createdAt: getString(row, ["created_at"]) ?? "",
+          };
+          if (existingIndex < 0) {
+            items.push(nextItem);
+          } else if (
+            items[existingIndex].kind === "mention" &&
+            kind === "reply"
+          ) {
+            items[existingIndex] = nextItem;
+          }
+          roomHighlightsByRoom.set(roomId, items);
+        }
+      } else {
+        console.warn(
+          "[1Go Messages] Room reply/mention link metadata unavailable:",
+          roomHighlightsResult.error.message,
+        );
       }
 
       const latestSenderIds = Array.from(latestByRoom.values())
@@ -1721,26 +1816,128 @@ export default function MessagesScreen() {
           ]);
           const sessionReadAt = roomReadAtCache.get(roomId) ?? 0;
           const readAt = Math.max(persistedReadAt, sessionReadAt);
-          const unread = readAt
-            ? roomMessages.filter((message) => {
-                const senderId = getString(message, ["sender_id"]);
-                const createdAt = getDateValue(message, ["created_at"]);
-                return senderId !== userId && createdAt > readAt;
-              }).length
-            : roomMessages.filter((message) => {
-                const senderId = getString(message, ["sender_id"]);
-                return senderId !== userId;
-              }).length;
-          const hasUnreadMention = roomMessages.some((message) => {
+
+          // The member's saved history-access mode is the authoritative
+          // snapshot for this join. When it is absent (older installs using
+          // the room-level toggle), fall back to show_history_to_new_members.
+          // A room setting changed later must not retroactively change an
+          // existing member's saved access window.
+          const historyAccessMode = getString(membership ?? {}, [
+            "history_access_mode",
+          ])?.toLowerCase();
+          const joinedAt = getDateValue(membership ?? {}, [
+            "joined_at",
+            "created_at",
+          ]);
+          const roomHistoryVisibility = getString(raw, [
+            "new_member_history_visibility",
+          ])?.toLowerCase();
+          const showHistoryToNewMembers = getBoolean(raw, [
+            "show_history_to_new_members",
+          ]);
+          const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+          let historyAccessStartsAt = 0;
+
+          if (
+            historyAccessMode === "none" ||
+            historyAccessMode === "from_joining" ||
+            historyAccessMode === "since_joining"
+          ) {
+            historyAccessStartsAt = joinedAt;
+          } else if (historyAccessMode === "last_30_days") {
+            historyAccessStartsAt = joinedAt
+              ? Math.max(0, joinedAt - thirtyDaysMs)
+              : 0;
+          } else if (historyAccessMode === "full") {
+            historyAccessStartsAt = 0;
+          } else if (roomHistoryVisibility === "none") {
+            historyAccessStartsAt = joinedAt;
+          } else if (roomHistoryVisibility === "last_30_days") {
+            historyAccessStartsAt = joinedAt
+              ? Math.max(0, joinedAt - thirtyDaysMs)
+              : 0;
+          } else if (roomHistoryVisibility === "full") {
+            historyAccessStartsAt = 0;
+          } else if (showHistoryToNewMembers === false) {
+            historyAccessStartsAt = joinedAt;
+          }
+
+          // For members whose access begins at joining, pre-join messages do
+          // not contribute to unread badges or unread mentions. The existing
+          // last_read_at marker still takes precedence after they read messages.
+          const unreadAfter = Math.max(readAt, historyAccessStartsAt);
+          const isUnreadRoomMessage = (message: DynamicRecord) => {
             const senderId = getString(message, ["sender_id"]);
+            if (senderId === userId) return false;
+            if (!unreadAfter) return true;
             const createdAt = getDateValue(message, ["created_at"]);
-            const isUnread = !readAt || createdAt > readAt;
+            return createdAt > unreadAfter;
+          };
+          const unread = roomMessages.filter(isUnreadRoomMessage).length;
+          const hasUnreadMention = roomMessages.some(
+            (message) =>
+              isUnreadRoomMessage(message) && getMentionState(message, userId),
+          );
+
+          const highlightItems = [
+            ...(roomHighlightsByRoom.get(roomId) ?? []),
+          ].filter((item) => {
+            const createdAt = item.createdAt ? Date.parse(item.createdAt) : 0;
             return (
-              senderId !== userId &&
-              isUnread &&
-              getMentionState(message, userId)
+              !historyAccessStartsAt ||
+              !createdAt ||
+              createdAt > historyAccessStartsAt
             );
           });
+
+          // Fallback for recent messages created before room_message_id was
+          // added to notifications. Use the same encoded reply/mention metadata.
+          const ownMessageIds = new Set(
+            roomMessages
+              .filter((message) => getString(message, ["sender_id"]) === userId)
+              .map((message) => getString(message, ["id"]))
+              .filter((id): id is string => Boolean(id)),
+          );
+          for (const message of roomMessages) {
+            if (!isUnreadRoomMessage(message)) continue;
+            const senderId = getString(message, ["sender_id"]);
+            if (!senderId || senderId === userId) continue;
+            const decoded = decodeMessageBody(getMessageBody(message));
+            const kind =
+              decoded.replyToId && ownMessageIds.has(decoded.replyToId)
+                ? "reply"
+                : (Array.isArray(decoded.mentions)
+                      ? decoded.mentions
+                      : []
+                    ).some((mention) => mention?.userId === userId)
+                  ? "mention"
+                  : null;
+            if (!kind) continue;
+            const messageId = getString(message, ["id"]);
+            if (!messageId) continue;
+            const existingHighlightIndex = highlightItems.findIndex(
+              (item) => item.messageId === messageId,
+            );
+            if (existingHighlightIndex < 0) {
+              highlightItems.push({
+                id: `derived-${kind}-${messageId}`,
+                messageId,
+                kind,
+                createdAt: getString(message, ["created_at"]) ?? "",
+              });
+            } else if (
+              highlightItems[existingHighlightIndex].kind === "mention" &&
+              kind === "reply"
+            ) {
+              highlightItems[existingHighlightIndex] = {
+                id: `derived-${kind}-${messageId}`,
+                messageId,
+                kind,
+                createdAt: getString(message, ["created_at"]) ?? "",
+              };
+            }
+          }
+          highlightItems.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
           const isPresenting = (memberships ?? []).some(
             (membership) =>
@@ -1783,7 +1980,12 @@ export default function MessagesScreen() {
             status: getRoomStatus(raw),
             isLive: liveMetrics.get(roomId) === true,
             isPresenting,
-            hasMention: hasUnreadMention,
+            hasMention:
+              hasUnreadMention ||
+              highlightItems.some((item) => item.kind === "mention"),
+            hasReply: highlightItems.some((item) => item.kind === "reply"),
+            highlightCount: highlightItems.length,
+            highlightMessages: highlightItems.slice(0, 100),
             lastMessageIsOwn: latestSenderId === userId,
             lastMessageStatus: getMessageStatus(
               latest,
@@ -1801,6 +2003,7 @@ export default function MessagesScreen() {
     },
     [],
   );
+  loadJoinedRoomsRef.current = loadJoinedRooms;
 
   /* ==========================================================
      LOAD PERSONALIZED / ROTATING SUGGESTED ROOMS
@@ -3488,6 +3691,32 @@ export default function MessagesScreen() {
 
   const hasSearchResults = combinedConversations.length > 0;
 
+  // The number beside the Messages title represents conversations, not
+  // individual message rows: one unread person or room contributes one.
+  // Archived (and personally deleted) conversations are deliberately excluded.
+  const unreadConversationCount = useMemo(
+    () =>
+      joinedRooms.reduce((count, room) => {
+        const preference = getConversationPreference("room", room.id);
+        return !preference.isDeleted &&
+          !preference.isArchived &&
+          room.unread > 0
+          ? count + 1
+          : count;
+      }, 0) +
+      privateMessages.reduce((count, message) => {
+        const preference = getConversationPreference("message", message.id);
+        return !preference.isDeleted &&
+          !preference.isArchived &&
+          message.unread > 0
+          ? count + 1
+          : count;
+      }, 0),
+    [joinedRooms, privateMessages, getConversationPreference],
+  );
+
+  // Keep this as the aggregate number of unread messages. It is still used by
+  // the Unread filter label and must not be changed to a conversation count.
   const totalUnread =
     joinedRooms.reduce((sum, room) => {
       const p = getConversationPreference("room", room.id);
@@ -3512,7 +3741,10 @@ export default function MessagesScreen() {
           ? {
               ...room,
               unread: 0,
-              hasMention: false,
+              hasMention: (Array.isArray(room.highlightMessages)
+                ? room.highlightMessages
+                : []
+              ).some((item) => item?.kind === "mention"),
             }
           : room,
       ),
@@ -4359,7 +4591,7 @@ export default function MessagesScreen() {
               Messages
             </Text>
 
-            {totalUnread > 0 ? (
+            {unreadConversationCount > 0 ? (
               <View
                 style={[
                   styles.headerUnreadPill,
@@ -4369,7 +4601,9 @@ export default function MessagesScreen() {
                 ]}
               >
                 <Text style={styles.headerUnreadText}>
-                  {totalUnread > 999 ? "999+" : totalUnread}
+                  {unreadConversationCount > 999
+                    ? "999+"
+                    : unreadConversationCount}
                 </Text>
               </View>
             ) : null}
@@ -4983,7 +5217,8 @@ function RoomConversationRow({
 }) {
   const isLive = room.isLive;
   const unread = room.unread > 0;
-  const hasTrailing = forwardMode || selectionMode || unread;
+  const hasTrailing =
+    forwardMode || selectionMode || unread || room.highlightCount > 0;
 
   return (
     <Pressable
@@ -5143,6 +5378,26 @@ function RoomConversationRow({
             </View>
           ) : null}
 
+          {room.hasReply ? (
+            <View
+              style={{
+                width: 20,
+                height: 20,
+                borderRadius: 10,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: colors.primary + "18",
+              }}
+              accessibilityLabel="You have a reply in this room"
+            >
+              <Ionicons
+                name="return-up-back"
+                size={13}
+                color={colors.primary}
+              />
+            </View>
+          ) : null}
+
           {room.isPresenting ? (
             <Text
               numberOfLines={1}
@@ -5182,15 +5437,47 @@ function RoomConversationRow({
               <Ionicons name="checkmark" size={15} color="#FFFFFF" />
             ) : null}
           </View>
-        ) : unread ? (
-          <View
-            style={[styles.unreadBadge, { backgroundColor: colors.primary }]}
-          >
-            <Text style={styles.unreadText}>
-              {room.unread > 999 ? "999+" : room.unread}
-            </Text>
-          </View>
-        ) : null}
+        ) : (
+          <>
+            {unread ? (
+              <View
+                style={[
+                  styles.unreadBadge,
+                  { backgroundColor: colors.primary },
+                ]}
+              >
+                <Text style={styles.unreadText}>
+                  {room.unread > 999 ? "999+" : room.unread}
+                </Text>
+              </View>
+            ) : null}
+            {room.highlightCount > 0 ? (
+              <View
+                style={{
+                  minWidth: 22,
+                  height: 22,
+                  paddingHorizontal: 5,
+                  marginLeft: unread ? 5 : 0,
+                  borderRadius: 11,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: colors.primary + "18",
+                }}
+                accessibilityLabel={`${room.highlightCount} new replies or mentions`}
+              >
+                <Text
+                  style={{
+                    color: colors.primary,
+                    fontSize: 10,
+                    fontWeight: "800",
+                  }}
+                >
+                  {room.highlightCount > 99 ? "99+" : room.highlightCount}
+                </Text>
+              </View>
+            ) : null}
+          </>
+        )}
       </View>
     </Pressable>
   );

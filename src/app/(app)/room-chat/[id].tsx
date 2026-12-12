@@ -264,6 +264,419 @@ type CameraPhoto = {
   height: number;
   mimeType: string;
 };
+
+type RoomImageCropRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+type RoomCropAspect = "original" | "square" | "4:3" | "16:9";
+
+function createRoomCropRect(
+  imageWidth: number,
+  imageHeight: number,
+  aspectRatio: number,
+): RoomImageCropRect {
+  const maxWidth = imageWidth * 0.88;
+  const maxHeight = imageHeight * 0.88;
+  let width = maxWidth;
+  let height = width / aspectRatio;
+  if (height > maxHeight) {
+    height = maxHeight;
+    width = height * aspectRatio;
+  }
+  return {
+    x: (imageWidth - width) / 2,
+    y: (imageHeight - height) / 2,
+    width,
+    height,
+  };
+}
+
+function RoomImageCropEditor({
+  visible,
+  uri,
+  imageWidth,
+  imageHeight,
+  onCancel,
+  onApply,
+}: {
+  visible: boolean;
+  uri: string;
+  imageWidth: number;
+  imageHeight: number;
+  onCancel: () => void;
+  onApply: (photo: CameraPhoto) => void;
+}) {
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const [aspect, setAspect] = useState<RoomCropAspect>("original");
+  const [cropRect, setCropRect] = useState<RoomImageCropRect | null>(null);
+  const cropRectRef = useRef<RoomImageCropRect | null>(null);
+  const [processing, setProcessing] = useState(false);
+  const dragStartRef = useRef<RoomImageCropRect | null>(null);
+
+  const maxCanvasWidth = Math.max(220, Math.min(windowWidth - 36, 520));
+  const maxCanvasHeight = Math.max(220, Math.min(windowHeight - 250, 560));
+  const sourceRatio = Math.max(1, imageWidth) / Math.max(1, imageHeight);
+  const scale = Math.min(maxCanvasWidth / sourceRatio, maxCanvasHeight);
+  const displayWidth = sourceRatio * scale;
+  const displayHeight = scale;
+
+  const updateCropRect = useCallback((next: RoomImageCropRect) => {
+    cropRectRef.current = next;
+    setCropRect(next);
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    setAspect("original");
+    updateCropRect(
+      createRoomCropRect(displayWidth, displayHeight, sourceRatio),
+    );
+  }, [visible, uri, displayWidth, displayHeight, sourceRatio, updateCropRect]);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderGrant: () => {
+          dragStartRef.current = cropRectRef.current;
+        },
+        onPanResponderMove: (_event, gesture) => {
+          const start = dragStartRef.current;
+          if (!start) return;
+          updateCropRect({
+            ...start,
+            x: Math.max(
+              0,
+              Math.min(displayWidth - start.width, start.x + gesture.dx),
+            ),
+            y: Math.max(
+              0,
+              Math.min(displayHeight - start.height, start.y + gesture.dy),
+            ),
+          });
+        },
+        onPanResponderRelease: () => {
+          dragStartRef.current = null;
+        },
+        onPanResponderTerminate: () => {
+          dragStartRef.current = null;
+        },
+      }),
+    [displayWidth, displayHeight, updateCropRect],
+  );
+
+  const chooseAspect = useCallback(
+    (nextAspect: RoomCropAspect) => {
+      setAspect(nextAspect);
+      const ratio =
+        nextAspect === "original"
+          ? sourceRatio
+          : nextAspect === "square"
+            ? 1
+            : nextAspect === "4:3"
+              ? 4 / 3
+              : 16 / 9;
+      updateCropRect(createRoomCropRect(displayWidth, displayHeight, ratio));
+    },
+    [displayWidth, displayHeight, sourceRatio, updateCropRect],
+  );
+
+  const applyCrop = useCallback(async () => {
+    if (!cropRect || processing) return;
+    setProcessing(true);
+    try {
+      const scaleX = imageWidth / displayWidth;
+      const scaleY = imageHeight / displayHeight;
+      const originX = Math.max(
+        0,
+        Math.min(imageWidth - 1, Math.floor(cropRect.x * scaleX)),
+      );
+      const originY = Math.max(
+        0,
+        Math.min(imageHeight - 1, Math.floor(cropRect.y * scaleY)),
+      );
+      const cropWidth = Math.max(
+        1,
+        Math.min(imageWidth - originX, Math.round(cropRect.width * scaleX)),
+      );
+      const cropHeight = Math.max(
+        1,
+        Math.min(imageHeight - originY, Math.round(cropRect.height * scaleY)),
+      );
+      const result = await ImageManipulator.manipulateAsync(
+        uri,
+        [{ crop: { originX, originY, width: cropWidth, height: cropHeight } }],
+        { compress: 0.95, format: ImageManipulator.SaveFormat.JPEG },
+      );
+      onApply({
+        uri: result.uri,
+        width: result.width,
+        height: result.height,
+        mimeType: "image/jpeg",
+      });
+    } catch (error: any) {
+      Alert.alert(
+        "Crop failed",
+        error?.message ||
+          "Unable to crop this image. The original image is unchanged.",
+      );
+    } finally {
+      setProcessing(false);
+    }
+  }, [
+    cropRect,
+    processing,
+    imageWidth,
+    imageHeight,
+    displayWidth,
+    displayHeight,
+    uri,
+    onApply,
+  ]);
+
+  const options: { key: RoomCropAspect; label: string }[] = [
+    { key: "original", label: "Original" },
+    { key: "square", label: "1:1" },
+    { key: "4:3", label: "4:3" },
+    { key: "16:9", label: "16:9" },
+  ];
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle="fullScreen"
+      onRequestClose={onCancel}
+    >
+      <View style={{ flex: 1, backgroundColor: "#080D17", paddingTop: 12 }}>
+        <View
+          style={{
+            height: 54,
+            paddingHorizontal: 18,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <TouchableOpacity
+            disabled={processing}
+            onPress={onCancel}
+            style={{ padding: 8 }}
+          >
+            <Text style={{ color: "#FFFFFF", fontSize: 15, fontWeight: "600" }}>
+              Cancel
+            </Text>
+          </TouchableOpacity>
+          <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "800" }}>
+            Crop photo
+          </Text>
+          <TouchableOpacity
+            disabled={processing || !cropRect}
+            onPress={() => void applyCrop()}
+            style={{ padding: 8, opacity: processing || !cropRect ? 0.5 : 1 }}
+          >
+            {processing ? (
+              <ActivityIndicator color="#FFFFFF" />
+            ) : (
+              <Text
+                style={{ color: "#60A5FA", fontSize: 15, fontWeight: "800" }}
+              >
+                Apply
+              </Text>
+            )}
+          </TouchableOpacity>
+        </View>
+
+        <View
+          style={{
+            flex: 1,
+            alignItems: "center",
+            justifyContent: "center",
+            paddingHorizontal: 12,
+          }}
+        >
+          {cropRect ? (
+            <View
+              style={{
+                width: displayWidth,
+                height: displayHeight,
+                overflow: "hidden",
+              }}
+            >
+              <Image
+                source={{ uri }}
+                style={{ width: displayWidth, height: displayHeight }}
+                resizeMode="stretch"
+              />
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: cropRect.y,
+                  backgroundColor: "rgba(0,0,0,.58)",
+                }}
+              />
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  top: cropRect.y + cropRect.height,
+                  left: 0,
+                  right: 0,
+                  height: Math.max(
+                    0,
+                    displayHeight - cropRect.y - cropRect.height,
+                  ),
+                  backgroundColor: "rgba(0,0,0,.58)",
+                }}
+              />
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  top: cropRect.y,
+                  left: 0,
+                  width: cropRect.x,
+                  height: cropRect.height,
+                  backgroundColor: "rgba(0,0,0,.58)",
+                }}
+              />
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  top: cropRect.y,
+                  left: cropRect.x + cropRect.width,
+                  width: Math.max(
+                    0,
+                    displayWidth - cropRect.x - cropRect.width,
+                  ),
+                  height: cropRect.height,
+                  backgroundColor: "rgba(0,0,0,.58)",
+                }}
+              />
+              <View
+                {...panResponder.panHandlers}
+                style={{
+                  position: "absolute",
+                  left: cropRect.x,
+                  top: cropRect.y,
+                  width: cropRect.width,
+                  height: cropRect.height,
+                  borderWidth: 2,
+                  borderColor: "#FFFFFF",
+                  backgroundColor: "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <View
+                  pointerEvents="none"
+                  style={{
+                    width: "100%",
+                    height: "33.333%",
+                    borderTopWidth: StyleSheet.hairlineWidth,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                    borderColor: "rgba(255,255,255,.65)",
+                  }}
+                />
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    bottom: 0,
+                    left: "33.333%",
+                    width: "33.333%",
+                    borderLeftWidth: StyleSheet.hairlineWidth,
+                    borderRightWidth: StyleSheet.hairlineWidth,
+                    borderColor: "rgba(255,255,255,.65)",
+                  }}
+                />
+                {[
+                  { left: -5, top: -5 },
+                  { right: -5, top: -5 },
+                  { left: -5, bottom: -5 },
+                  { right: -5, bottom: -5 },
+                ].map((position, index) => (
+                  <View
+                    key={index}
+                    pointerEvents="none"
+                    style={[
+                      {
+                        position: "absolute",
+                        width: 10,
+                        height: 10,
+                        borderRadius: 5,
+                        backgroundColor: "#FFFFFF",
+                      },
+                      position,
+                    ]}
+                  />
+                ))}
+              </View>
+            </View>
+          ) : (
+            <ActivityIndicator color="#FFFFFF" />
+          )}
+        </View>
+
+        <View
+          style={{
+            paddingHorizontal: 20,
+            paddingTop: 12,
+            paddingBottom: 24,
+            gap: 12,
+          }}
+        >
+          <Text
+            style={{
+              color: "rgba(255,255,255,.72)",
+              textAlign: "center",
+              fontSize: 12,
+            }}
+          >
+            Drag the frame to choose which part of the photo to keep.
+          </Text>
+          <View
+            style={{ flexDirection: "row", justifyContent: "center", gap: 8 }}
+          >
+            {options.map((option) => (
+              <TouchableOpacity
+                key={option.key}
+                disabled={processing}
+                onPress={() => chooseAspect(option.key)}
+                style={{
+                  paddingHorizontal: 15,
+                  paddingVertical: 9,
+                  borderRadius: 18,
+                  backgroundColor:
+                    aspect === option.key ? "#2563EB" : "#1B2638",
+                  borderWidth: 1,
+                  borderColor: aspect === option.key ? "#60A5FA" : "#344054",
+                }}
+              >
+                <Text
+                  style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}
+                >
+                  {option.label}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
 type MediaGroupInfo = { id: string; index: number; count: number };
 
 type ChatMessage = {
@@ -285,6 +698,9 @@ type ChatMessage = {
   createdAt: string;
 
   isOptimistic?: boolean;
+  /** Local delivery state for outgoing text messages. */
+  deliveryStatus?: "sending" | "queued" | "failed" | "sent";
+  deliveryError?: string | null;
   editedAt?: string | null;
   isAnonymous?: boolean;
   viewOnce?: boolean;
@@ -315,18 +731,48 @@ type ChatMessage = {
   attachmentMetadata?: Record<string, any> | null;
 };
 
+type RoomHighlightNotification = {
+  id: string;
+  messageId: string;
+  kind: "reply" | "mention";
+  createdAt: string;
+  derived?: boolean;
+};
+
 const SHARED_POST_MESSAGE_PREFIX = "\u20631GO_SHARED_POST:";
 const SHARED_ROOM_MESSAGE_PREFIX = "\u20631GO_SHARED_ROOM:";
 
-type SharedRoomSnapshot = { id: string; name: string; description?: string | null; imageUrl?: string | null; people?: number };
+type SharedRoomSnapshot = {
+  id: string;
+  name: string;
+  description?: string | null;
+  imageUrl?: string | null;
+  people?: number;
+};
 
-function parseSharedRoomMessageBody(value: string | null): SharedRoomSnapshot | null {
+function parseSharedRoomMessageBody(
+  value: string | null,
+): SharedRoomSnapshot | null {
   if (!value?.startsWith(SHARED_ROOM_MESSAGE_PREFIX)) return null;
   try {
     const parsed = JSON.parse(value.slice(SHARED_ROOM_MESSAGE_PREFIX.length));
-    if (!parsed || typeof parsed.id !== "string" || typeof parsed.name !== "string") return null;
-    return { id: parsed.id, name: parsed.name, description: typeof parsed.description === "string" ? parsed.description : "", imageUrl: typeof parsed.imageUrl === "string" ? parsed.imageUrl : null, people: Number(parsed.people || 0) || 0 };
-  } catch { return null; }
+    if (
+      !parsed ||
+      typeof parsed.id !== "string" ||
+      typeof parsed.name !== "string"
+    )
+      return null;
+    return {
+      id: parsed.id,
+      name: parsed.name,
+      description:
+        typeof parsed.description === "string" ? parsed.description : "",
+      imageUrl: typeof parsed.imageUrl === "string" ? parsed.imageUrl : null,
+      people: Number(parsed.people || 0) || 0,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function isSharedRoomMessage(value: string | null): boolean {
@@ -1672,7 +2118,12 @@ function SharedPostPreview({
 type RoomTimelineItem =
   | { kind: "unread"; key: string; timestamp: number }
   | { kind: "message"; key: string; timestamp: number; message: ChatMessage }
-  | { kind: "mediaGroup"; key: string; timestamp: number; messages: ChatMessage[] }
+  | {
+      kind: "mediaGroup";
+      key: string;
+      timestamp: number;
+      messages: ChatMessage[];
+    }
   | { kind: "poll"; key: string; timestamp: number; poll: RoomPollData }
   | { kind: "event"; key: string; timestamp: number; event: RoomEventData };
 
@@ -1697,7 +2148,9 @@ type RoomScreenCacheEntry = {
 const roomScreenCache = new Map<string, RoomScreenCacheEntry>();
 function isRoomNetworkFailure(error: unknown): boolean {
   const message = String((error as any)?.message || error || "");
-  return /network request failed|fetch failed|offline|timed? out|connection lost|failed to fetch/i.test(message);
+  return /network request failed|fetch failed|offline|timed? out|connection lost|failed to fetch/i.test(
+    message,
+  );
 }
 
 const ROOM_CHAT_CACHE_PREFIX = "1go:room-chat-cache:v2:";
@@ -1707,12 +2160,19 @@ const ROOM_PREVIEW_CACHE_PREFIX = "1go:room-preview-cache:v1:";
 function formatRoomMediaSize(value: unknown): string {
   const bytes = Number(value);
   if (!Number.isFinite(bytes) || bytes <= 0) return "Size unavailable";
-  const compact = (amount: number) => Number.isInteger(Math.round(amount * 10) / 10)
-    ? String(Math.round(amount * 10) / 10)
-    : (Math.round(amount * 10) / 10).toFixed(1);
+  const compact = (amount: number) =>
+    Number.isInteger(Math.round(amount * 10) / 10)
+      ? String(Math.round(amount * 10) / 10)
+      : (Math.round(amount * 10) / 10).toFixed(1);
   if (bytes >= 1024 * 1024) return `${compact(bytes / (1024 * 1024))} MB`;
   if (bytes >= 1024) return `${compact(bytes / 1024)} KB`;
   return `${Math.max(1, Math.round(bytes))} B`;
+}
+
+function isRoomMediaLocalUri(uri: string | null | undefined): uri is string {
+  return Boolean(
+    uri && (/^file:\/\//i.test(uri) || /^content:\/\//i.test(uri)),
+  );
 }
 
 /** Merge a persisted/optimistic message without creating duplicate chat rows. */
@@ -1768,6 +2228,12 @@ function mergeRoomChatMessage(
         imageHeight: incoming.imageHeight || previous.imageHeight,
         replyTo: incoming.replyTo || previous.replyTo || null,
         isOptimistic: incoming.isOptimistic ? previous.isOptimistic : false,
+        deliveryStatus: incoming.isOptimistic
+          ? incoming.deliveryStatus || previous.deliveryStatus
+          : "sent",
+        deliveryError: incoming.isOptimistic
+          ? (incoming.deliveryError ?? previous.deliveryError ?? null)
+          : null,
       };
 
   return next.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -2224,8 +2690,15 @@ function decodeMessageBody(value: string | null): {
 }
 
 function getRoomMediaGroupId(message: ChatMessage): string | null {
-  if (message.viewOnce || message.deletedAt || message.messageType === "admin_deleted" || message.messageType === "deleted") return null;
-  if (message.messageType !== "image" && message.messageType !== "video") return null;
+  if (
+    message.viewOnce ||
+    message.deletedAt ||
+    message.messageType === "admin_deleted" ||
+    message.messageType === "deleted"
+  )
+    return null;
+  if (message.messageType !== "image" && message.messageType !== "video")
+    return null;
   const value = message.attachmentMetadata?.mediaGroupId;
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -2309,25 +2782,37 @@ async function roomMeetsLiveActivityCriteria(roomId: string): Promise<boolean> {
       .is("deleted_at", null)
       .order("created_at", { ascending: false })
       .limit(500),
-    supabase.from("rooms").select("id,max_participants").eq("id", roomId).maybeSingle(),
+    supabase
+      .from("rooms")
+      .select("id,max_participants")
+      .eq("id", roomId)
+      .maybeSingle(),
     (supabase as any).rpc("get_room_participant_count", { p_room_id: roomId }),
   ]);
 
   if (messageResult.error) {
-    console.warn("[1Go Room Chat] Live activity check failed:", messageResult.error.message);
+    console.warn(
+      "[1Go Room Chat] Live activity check failed:",
+      messageResult.error.message,
+    );
     return false;
   }
   if (roomResult.error || participantResult.error || !roomResult.data) {
     console.warn(
       "[1Go Room Chat] Live capacity could not be verified:",
-      roomResult.error?.message || participantResult.error?.message || "Room unavailable.",
+      roomResult.error?.message ||
+        participantResult.error?.message ||
+        "Room unavailable.",
     );
     return false;
   }
 
   const maxParticipants = Number(roomResult.data.max_participants || 0);
   const participantCount = Number(participantResult.data);
-  if (maxParticipants > 0 && (!Number.isFinite(participantCount) || participantCount >= maxParticipants)) {
+  if (
+    maxParticipants > 0 &&
+    (!Number.isFinite(participantCount) || participantCount >= maxParticipants)
+  ) {
     return false;
   }
 
@@ -2623,32 +3108,102 @@ function RoomDownloadPreview({
       disabled={downloading}
       accessibilityRole="button"
       accessibilityLabel={`${downloading ? "Downloading" : "Download"} ${label}, ${formatRoomMediaSize(sizeBytes)}`}
-      style={{ width: 250, minHeight: 122, borderRadius: 13, overflow: "hidden", borderWidth: StyleSheet.hairlineWidth, borderColor: isOwn ? "rgba(255,255,255,.28)" : colors.border, backgroundColor: isOwn ? colors.primary : colors.disabledBackground, alignItems: "center", justifyContent: "center", padding: 14 }}
+      style={{
+        width: 250,
+        minHeight: 122,
+        borderRadius: 13,
+        overflow: "hidden",
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: isOwn ? "rgba(255,255,255,.28)" : colors.border,
+        backgroundColor: isOwn ? colors.primary : colors.disabledBackground,
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 14,
+      }}
     >
       {previewUri ? (
         <Image
           source={{ uri: previewUri, cache: "force-cache" }}
-          blurRadius={2}
+          blurRadius={3}
           resizeMode="cover"
-          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, width: 250, height: 140, opacity: 0.96 }}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            width: 250,
+            height: 140,
+            opacity: 0.76,
+          }}
         />
       ) : null}
       <View
         pointerEvents="none"
-        style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "#0B1220", opacity: previewUri ? 0.16 : 0.25 }}
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: "#0B1220",
+          opacity: previewUri ? 0.32 : 0.25,
+        }}
       />
-      <View style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(15,23,42,.58)", marginBottom: 7 }}>
-        {downloading ? <ActivityIndicator size="small" color={foreground} /> : <Ionicons name={icon} size={19} color={foreground} />}
+      <View
+        style={{
+          width: 36,
+          height: 36,
+          borderRadius: 18,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: "rgba(15,23,42,.58)",
+          marginBottom: 7,
+        }}
+      >
+        {downloading ? (
+          <ActivityIndicator size="small" color={foreground} />
+        ) : (
+          <Ionicons name={icon} size={19} color={foreground} />
+        )}
       </View>
-      <Text style={{ color: foreground, fontSize: 12, fontWeight: "800", textShadowColor: "rgba(0,0,0,.75)", textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 3 }}>
-        {downloading ? "Downloading…" : label}
+      <Text
+        style={{
+          color: foreground,
+          fontSize: 12,
+          fontWeight: "800",
+          textShadowColor: "rgba(0,0,0,.75)",
+          textShadowOffset: { width: 0, height: 1 },
+          textShadowRadius: 3,
+        }}
+      >
+        {downloading ? "Downloading…" : `Tap to view ${label.toLowerCase()}`}
       </Text>
       <View
         pointerEvents="none"
-        style={{ position: "absolute", top: 8, right: 8, flexDirection: "row", alignItems: "center", gap: 5, borderRadius: 12, paddingHorizontal: 9, paddingVertical: 6, backgroundColor: "rgba(15,23,42,.88)", borderWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,.22)" }}
+        style={{
+          position: "absolute",
+          top: 8,
+          right: 8,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          borderRadius: 12,
+          paddingHorizontal: 9,
+          paddingVertical: 6,
+          backgroundColor: "rgba(15,23,42,.88)",
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: "rgba(255,255,255,.22)",
+        }}
       >
-        {downloading ? <ActivityIndicator size="small" color="#FFFFFF" /> : <Ionicons name="download-outline" size={12} color="#FFFFFF" />}
-        <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "800" }}>{downloading ? "…" : formatRoomMediaSize(sizeBytes)}</Text>
+        {downloading ? (
+          <ActivityIndicator size="small" color="#FFFFFF" />
+        ) : (
+          <Ionicons name="download-outline" size={12} color="#FFFFFF" />
+        )}
+        <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "800" }}>
+          {downloading ? "…" : formatRoomMediaSize(sizeBytes)}
+        </Text>
       </View>
     </Pressable>
   );
@@ -2673,9 +3228,12 @@ function VideoMessageBubble({
   const [isPlaying, setIsPlaying] = useState(Boolean((player as any).playing));
 
   useEffect(() => {
-    const subscription = (player as any).addListener?.("playingChange", (event: any) => {
-      setIsPlaying(Boolean(event?.isPlaying));
-    });
+    const subscription = (player as any).addListener?.(
+      "playingChange",
+      (event: any) => {
+        setIsPlaying(Boolean(event?.isPlaying));
+      },
+    );
     return () => subscription?.remove?.();
   }, [player]);
 
@@ -2708,26 +3266,73 @@ function VideoMessageBubble({
         },
       ]}
     >
-      <VideoView player={player} style={styles.videoMessageView} contentFit="contain" nativeControls surfaceType="textureView" />
+      <VideoView
+        player={player}
+        style={styles.videoMessageView}
+        contentFit="contain"
+        nativeControls
+        surfaceType="textureView"
+      />
       {/* Receive long presses on the video canvas without covering the native seek row. */}
       <Pressable
         onPress={togglePlayback}
         onLongPress={() => onLongPress?.()}
         delayLongPress={430}
-        style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 44, zIndex: 2, alignItems: "center", justifyContent: "center" }}
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 44,
+          zIndex: 2,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
         accessibilityRole="button"
-        accessibilityLabel={isPlaying ? "Pause video or hold for message actions" : "Play video or hold for message actions"}
+        accessibilityLabel={
+          isPlaying
+            ? "Pause video or hold for message actions"
+            : "Play video or hold for message actions"
+        }
       >
         {!isPlaying ? (
-          <View style={{ width: 54, height: 54, borderRadius: 27, backgroundColor: "rgba(0,0,0,.62)", alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: "rgba(255,255,255,.45)" }}>
-            <Ionicons name="play" size={27} color="#FFFFFF" style={{ marginLeft: 3 }} />
+          <View
+            style={{
+              width: 54,
+              height: 54,
+              borderRadius: 27,
+              backgroundColor: "rgba(0,0,0,.62)",
+              alignItems: "center",
+              justifyContent: "center",
+              borderWidth: 1,
+              borderColor: "rgba(255,255,255,.45)",
+            }}
+          >
+            <Ionicons
+              name="play"
+              size={27}
+              color="#FFFFFF"
+              style={{ marginLeft: 3 }}
+            />
           </View>
         ) : null}
       </Pressable>
       {onExpand ? (
         <Pressable
           onPress={expand}
-          style={{ position: "absolute", top: 8, right: 8, zIndex: 4, elevation: 4, width: 34, height: 34, borderRadius: 17, backgroundColor: "rgba(0,0,0,.72)", alignItems: "center", justifyContent: "center" }}
+          style={{
+            position: "absolute",
+            top: 8,
+            right: 8,
+            zIndex: 4,
+            elevation: 4,
+            width: 34,
+            height: 34,
+            borderRadius: 17,
+            backgroundColor: "rgba(0,0,0,.72)",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
           accessibilityRole="button"
           accessibilityLabel="Open video full screen"
         >
@@ -2754,17 +3359,32 @@ function FullScreenRoomVideo({
       if (didRestorePlayback) return;
       didRestorePlayback = true;
       if (startAtSeconds > 0) {
-        try { (player as any).currentTime = startAtSeconds; } catch { /* Player may not be seekable yet. */ }
+        try {
+          (player as any).currentTime = startAtSeconds;
+        } catch {
+          /* Player may not be seekable yet. */
+        }
       }
       if (autoPlay) player.play();
     };
-    const subscription = (player as any).addListener?.("statusChange", (event: any) => {
-      if (event?.status === "readyToPlay") restorePlayback();
-    });
+    const subscription = (player as any).addListener?.(
+      "statusChange",
+      (event: any) => {
+        if (event?.status === "readyToPlay") restorePlayback();
+      },
+    );
     if ((player as any).status === "readyToPlay") restorePlayback();
     return () => subscription?.remove?.();
   }, [autoPlay, player, startAtSeconds]);
-  return <VideoView player={player} style={{ width: "100%", height: "100%", backgroundColor: "#000000" }} contentFit="contain" nativeControls surfaceType="textureView" />;
+  return (
+    <VideoView
+      player={player}
+      style={{ width: "100%", height: "100%", backgroundColor: "#000000" }}
+      contentFit="contain"
+      nativeControls
+      surfaceType="textureView"
+    />
+  );
 }
 
 function AudioMessageBubble({
@@ -3055,8 +3675,8 @@ function buildRoomReactionState(rows: any[], currentUserId: string | null) {
 
   const summaryForUi: Record<string, string[]> = {};
   Object.entries(summary).forEach(([messageId, counts]) => {
-    summaryForUi[messageId] = Object.entries(counts).map(
-      ([emoji, count]) => (count > 1 ? `${emoji} ${count}` : emoji),
+    summaryForUi[messageId] = Object.entries(counts).map(([emoji, count]) =>
+      count > 1 ? `${emoji} ${count}` : emoji,
     );
   });
   return { summaryForUi, mine };
@@ -3066,16 +3686,89 @@ function buildRoomReactionState(rows: any[], currentUserId: string | null) {
 /* Message bubble                                                             */
 /* -------------------------------------------------------------------------- */
 
-const RoomSharedRoomCard = memo(function RoomSharedRoomCard({ room, colors, onOpen }: { room: SharedRoomSnapshot; colors: ThemeColors; onOpen: (roomId: string) => void }) {
+const RoomSharedRoomCard = memo(function RoomSharedRoomCard({
+  room,
+  colors,
+  onOpen,
+}: {
+  room: SharedRoomSnapshot;
+  colors: ThemeColors;
+  onOpen: (roomId: string) => void;
+}) {
   return (
-    <Pressable onPress={() => onOpen(room.id)} style={{ width: 270, borderRadius: 14, overflow: "hidden", borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border, backgroundColor: colors.surface }}>
-      {room.imageUrl ? <Image source={{ uri: room.imageUrl, cache: "force-cache" }} style={{ width: "100%", height: 112 }} resizeMode="cover" /> : <View style={{ height: 82, alignItems: "center", justifyContent: "center", backgroundColor: colors.disabledBackground }}><Ionicons name="people-outline" size={30} color={colors.textSecondary} /></View>}
+    <Pressable
+      onPress={() => onOpen(room.id)}
+      style={{
+        width: 270,
+        borderRadius: 14,
+        overflow: "hidden",
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: colors.border,
+        backgroundColor: colors.surface,
+      }}
+    >
+      {room.imageUrl ? (
+        <Image
+          source={{ uri: room.imageUrl, cache: "force-cache" }}
+          style={{ width: "100%", height: 112 }}
+          resizeMode="cover"
+        />
+      ) : (
+        <View
+          style={{
+            height: 82,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: colors.disabledBackground,
+          }}
+        >
+          <Ionicons
+            name="people-outline"
+            size={30}
+            color={colors.textSecondary}
+          />
+        </View>
+      )}
       <View style={{ padding: 11, gap: 5 }}>
-        <Text numberOfLines={1} style={{ color: colors.textPrimary, fontSize: 13.5, fontWeight: "800" }}>{room.name}</Text>
-        {room.description ? <Text numberOfLines={2} style={{ color: colors.textSecondary, fontSize: 11.5, lineHeight: 16 }}>{room.description}</Text> : null}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 3 }}>
-          <Text style={{ color: colors.textSecondary, fontSize: 10.5 }}>{Number(room.people || 0).toLocaleString()} {Number(room.people || 0) === 1 ? "member" : "members"}</Text>
-          <Text style={{ color: colors.primary, fontSize: 11, fontWeight: "800" }}>View room</Text>
+        <Text
+          numberOfLines={1}
+          style={{
+            color: colors.textPrimary,
+            fontSize: 13.5,
+            fontWeight: "800",
+          }}
+        >
+          {room.name}
+        </Text>
+        {room.description ? (
+          <Text
+            numberOfLines={2}
+            style={{
+              color: colors.textSecondary,
+              fontSize: 11.5,
+              lineHeight: 16,
+            }}
+          >
+            {room.description}
+          </Text>
+        ) : null}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            marginTop: 3,
+          }}
+        >
+          <Text style={{ color: colors.textSecondary, fontSize: 10.5 }}>
+            {Number(room.people || 0).toLocaleString()}{" "}
+            {Number(room.people || 0) === 1 ? "member" : "members"}
+          </Text>
+          <Text
+            style={{ color: colors.primary, fontSize: 11, fontWeight: "800" }}
+          >
+            View room
+          </Text>
         </View>
       </View>
     </Pressable>
@@ -3088,6 +3781,7 @@ const RoomMediaAlbumGrid = memo(function RoomMediaAlbumGrid({
   width,
   previewUrls,
   downloading,
+  downloadedMediaUris,
   colors,
   onOpen,
   onLongPress,
@@ -3098,61 +3792,188 @@ const RoomMediaAlbumGrid = memo(function RoomMediaAlbumGrid({
   width: number;
   previewUrls: Record<string, string>;
   downloading: Record<string, boolean>;
+  downloadedMediaUris: Record<string, string>;
   colors: ThemeColors;
   onOpen: (items: ChatMessage[], index: number) => void;
   onLongPress: (message: ChatMessage) => void;
-  onDownload: (message: ChatMessage) => void;
+  onDownload: (items: ChatMessage[], index: number) => void;
 }) {
   const count = items.length;
   const tileWidth = (width - 3) / 2;
   const tileHeight = count === 2 ? 148 : 116;
   return (
-    <View style={{ width, alignSelf: isOwn ? "flex-end" : "flex-start", marginVertical: 3 }}>
+    <View
+      style={{
+        width,
+        alignSelf: isOwn ? "flex-end" : "flex-start",
+        marginVertical: 3,
+      }}
+    >
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 3 }}>
         {items.slice(0, 4).map((item, index) => {
-          const preview = previewUrls[item.id] || (item.messageType === "image" ? item.mediaUrl : null);
+          const downloadedUri =
+            downloadedMediaUris[item.id] ||
+            (isRoomMediaLocalUri(item.mediaUrl) ? item.mediaUrl : null);
+          const preview =
+            downloadedUri ||
+            previewUrls[item.id] ||
+            item.attachmentMetadata?.thumbnailUrl ||
+            null;
+          const isDownloaded = Boolean(downloadedUri);
           const isVideo = item.messageType === "video";
           const overflow = index === 3 && count > 4;
-          const size = item.mediaSizeBytes || item.attachmentMetadata?.sizeBytes || item.attachmentMetadata?.size;
+          const size =
+            item.mediaSizeBytes ||
+            item.attachmentMetadata?.sizeBytes ||
+            item.attachmentMetadata?.size;
           return (
             <Pressable
               key={item.id}
               onPress={() => onOpen(items, index)}
               onLongPress={() => onLongPress(item)}
               delayLongPress={430}
-              style={{ width: tileWidth, height: tileHeight, borderRadius: 10, overflow: "hidden", alignItems: "center", justifyContent: "center", backgroundColor: colors.disabledBackground }}
+              style={{
+                width: tileWidth,
+                height: tileHeight,
+                borderRadius: 10,
+                overflow: "hidden",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: colors.disabledBackground,
+              }}
             >
               {preview ? (
-                <Image source={{ uri: preview, cache: "force-cache" }} style={{ width: "100%", height: "100%" }} resizeMode="cover" fadeDuration={0} />
+                <Image
+                  source={{ uri: preview, cache: "force-cache" }}
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    opacity: isDownloaded ? 1 : 0.76,
+                  }}
+                  blurRadius={isDownloaded ? 0 : 3}
+                  resizeMode="cover"
+                  fadeDuration={0}
+                />
               ) : (
-                <View style={{ width: "100%", height: "100%", alignItems: "center", justifyContent: "center", backgroundColor: "#26344B" }}>
-                  <Ionicons name={isVideo ? "videocam" : "image-outline"} size={30} color="#FFFFFF" />
+                <View
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: "#26344B",
+                  }}
+                >
+                  <Ionicons
+                    name={isVideo ? "videocam" : "image-outline"}
+                    size={30}
+                    color="#FFFFFF"
+                  />
                 </View>
               )}
               {isVideo ? (
-                <View pointerEvents="none" style={{ position: "absolute", alignSelf: "center", width: 38, height: 38, borderRadius: 19, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(0,0,0,.62)" }}>
-                  <Ionicons name="play" size={20} color="#FFFFFF" style={{ marginLeft: 2 }} />
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    alignSelf: "center",
+                    width: 38,
+                    height: 38,
+                    borderRadius: 19,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: "rgba(0,0,0,.62)",
+                  }}
+                >
+                  <Ionicons
+                    name="play"
+                    size={20}
+                    color="#FFFFFF"
+                    style={{ marginLeft: 2 }}
+                  />
                 </View>
               ) : null}
-              {!overflow ? (
+              {!overflow && !isDownloaded ? (
                 <Pressable
-                  onPress={(event) => { event.stopPropagation?.(); onDownload(item); }}
-                  style={{ position: "absolute", top: 6, right: 6, borderRadius: 12, paddingHorizontal: 7, paddingVertical: 5, backgroundColor: "rgba(15,23,42,.88)", flexDirection: "row", alignItems: "center", gap: 4 }}
+                  onPress={(event) => {
+                    event.stopPropagation?.();
+                    onDownload(items, index);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Download ${formatRoomMediaSize(size)} before viewing`}
+                  style={{
+                    position: "absolute",
+                    top: 6,
+                    right: 6,
+                    borderRadius: 12,
+                    paddingHorizontal: 7,
+                    paddingVertical: 5,
+                    backgroundColor: "rgba(15,23,42,.9)",
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
                 >
-                  {downloading[item.id] ? <ActivityIndicator size="small" color="#FFFFFF" /> : <Ionicons name="download-outline" size={11} color="#FFFFFF" />}
-                  <Text style={{ color: "#FFFFFF", fontSize: 10, fontWeight: "800" }}>{downloading[item.id] ? "…" : formatRoomMediaSize(size)}</Text>
+                  {downloading[item.id] ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Ionicons
+                      name="download-outline"
+                      size={11}
+                      color="#FFFFFF"
+                    />
+                  )}
+                  <Text
+                    style={{
+                      color: "#FFFFFF",
+                      fontSize: 10,
+                      fontWeight: "800",
+                    }}
+                  >
+                    {downloading[item.id] ? "…" : formatRoomMediaSize(size)}
+                  </Text>
                 </Pressable>
               ) : null}
               {overflow ? (
-                <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: "rgba(0,0,0,.58)", alignItems: "center", justifyContent: "center" }}>
-                  <Text style={{ color: "#FFFFFF", fontSize: 25, fontWeight: "800" }}>+{count - 4}</Text>
+                <View
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                    left: 0,
+                    backgroundColor: "rgba(0,0,0,.58)",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: "#FFFFFF",
+                      fontSize: 25,
+                      fontWeight: "800",
+                    }}
+                  >
+                    +{count - 4}
+                  </Text>
                 </View>
               ) : null}
             </Pressable>
           );
         })}
       </View>
-      {items[0]?.messageBody ? <Text style={{ color: isOwn ? "#FFFFFF" : colors.textPrimary, fontSize: 12, paddingHorizontal: 3, paddingTop: 4 }}>{items[0].messageBody}</Text> : null}
+      {items[0]?.messageBody ? (
+        <Text
+          style={{
+            color: isOwn ? "#FFFFFF" : colors.textPrimary,
+            fontSize: 12,
+            paddingHorizontal: 3,
+            paddingTop: 4,
+          }}
+        >
+          {items[0].messageBody}
+        </Text>
+      ) : null}
     </View>
   );
 });
@@ -3172,6 +3993,7 @@ const MessageBubble = memo(function MessageBubble({
   downloadingMedia = false,
   onVideoPress,
   mediaPreviewUri,
+  downloadedMediaUri,
   onAudioPlaybackStart,
   onLocationPress,
   onOpenPost,
@@ -3180,6 +4002,7 @@ const MessageBubble = memo(function MessageBubble({
   onOpenViewOnce,
   onLongPress,
   onSwipeReply,
+  onRetrySend,
   reactions,
   readByCount = 0,
   deliveredToCount = 0,
@@ -3192,14 +4015,23 @@ const MessageBubble = memo(function MessageBubble({
   screenWidth: number;
   timeFormat: TimeFormatPreference;
   onAvatarPress: (participantId: string) => void;
-  onAvatarPreviewPress: (participantId: string, avatarUrl: string | null, name: string) => void;
+  onAvatarPreviewPress: (
+    participantId: string,
+    avatarUrl: string | null,
+    name: string,
+  ) => void;
   onImagePress: (message: ChatMessage) => void;
   onImageSize: (messageId: string, width: number, height: number) => void;
   onDocumentPress: (message: ChatMessage) => void;
-  onDownloadMedia: (message: ChatMessage) => void;
+  onDownloadMedia: (message: ChatMessage) => Promise<string | null>;
   downloadingMedia?: boolean;
-  onVideoPress: (message: ChatMessage, currentTime: number, wasPlaying: boolean) => void;
+  onVideoPress: (
+    message: ChatMessage,
+    currentTime: number,
+    wasPlaying: boolean,
+  ) => void;
   mediaPreviewUri?: string | null;
+  downloadedMediaUri?: string | null;
   onAudioPlaybackStart?: () => void;
   onLocationPress: (message: ChatMessage) => void;
   onOpenPost: (postId: string, mediaIndex?: number, autoPlay?: boolean) => void;
@@ -3211,6 +4043,7 @@ const MessageBubble = memo(function MessageBubble({
   onOpenViewOnce: (message: ChatMessage) => void;
   onLongPress: (message: ChatMessage) => void;
   onSwipeReply: (message: ChatMessage) => void;
+  onRetrySend: (message: ChatMessage) => void;
   reactions: string[];
   readByCount?: number;
   deliveredToCount?: number;
@@ -3227,44 +4060,39 @@ const MessageBubble = memo(function MessageBubble({
   }, [item.id, item.messageBody]);
 
   const imageMessage = item.messageType === "image";
+  const resolvedDownloadedMediaUri =
+    downloadedMediaUri ||
+    (isRoomMediaLocalUri(item.mediaUrl) ? item.mediaUrl : null);
   const isSharedPost = isSharedPostMessage(item);
   const sharedPost = parseSharedPostMessageBody(item.messageBody);
-  const sharedRoom = isSharedRoomMessage(item.messageBody) ? parseSharedRoomMessageBody(item.messageBody) : null;
+  const sharedRoom = isSharedRoomMessage(item.messageBody)
+    ? parseSharedRoomMessageBody(item.messageBody)
+    : null;
 
-  const gestureStartRef = useRef({ x: 0, y: 0 });
   const gestureTriggeredRef = useRef(false);
-
-  const responderProps = useMemo(
-    () => ({
-      onStartShouldSetResponder: () => false,
-      onMoveShouldSetResponder: (event: any) => {
-        const dx = event.nativeEvent.pageX - gestureStartRef.current.x;
-        const dy = event.nativeEvent.pageY - gestureStartRef.current.y;
-
-        return dx < -12 && Math.abs(dx) > Math.abs(dy) * 1.2;
-      },
-      onResponderGrant: (event: any) => {
-        gestureStartRef.current = {
-          x: event.nativeEvent.pageX,
-          y: event.nativeEvent.pageY,
-        };
-        gestureTriggeredRef.current = false;
-      },
-      onResponderMove: (event: any) => {
-        const dx = event.nativeEvent.pageX - gestureStartRef.current.x;
-
-        if (dx < -55 && !gestureTriggeredRef.current) {
-          gestureTriggeredRef.current = true;
-          onSwipeReply(item);
-        }
-      },
-      onResponderRelease: () => {
-        gestureTriggeredRef.current = false;
-      },
-      onResponderTerminate: () => {
-        gestureTriggeredRef.current = false;
-      },
-    }),
+  const replyPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_event, gesture) =>
+          gesture.dx > 18 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.25,
+        onPanResponderGrant: () => {
+          gestureTriggeredRef.current = false;
+        },
+        onPanResponderMove: (_event, gesture) => {
+          if (gesture.dx > 58 && !gestureTriggeredRef.current) {
+            gestureTriggeredRef.current = true;
+            onSwipeReply(item);
+          }
+        },
+        onPanResponderRelease: () => {
+          gestureTriggeredRef.current = false;
+        },
+        onPanResponderTerminate: () => {
+          gestureTriggeredRef.current = false;
+        },
+        onPanResponderTerminationRequest: () => true,
+      }),
     [item, onSwipeReply],
   );
 
@@ -3295,12 +4123,31 @@ const MessageBubble = memo(function MessageBubble({
     </View>
   ) : null;
 
-  if (item.messageType === "system" && item.attachmentMetadata?.systemEvent === "member_joined") {
+  if (
+    item.messageType === "system" &&
+    item.attachmentMetadata?.systemEvent === "member_joined"
+  ) {
     return (
       <>
         {dateSeparator}
-        <View style={{ alignSelf: "center", marginVertical: 7, paddingHorizontal: 13, paddingVertical: 6, borderRadius: 15, backgroundColor: colors.disabledBackground }}>
-          <Text style={{ color: colors.textSecondary, fontSize: 11.5, fontWeight: "600", textAlign: "center" }}>{`${item.senderName || "A member"} joined the room`}</Text>
+        <View
+          style={{
+            alignSelf: "center",
+            marginVertical: 7,
+            paddingHorizontal: 13,
+            paddingVertical: 6,
+            borderRadius: 15,
+            backgroundColor: colors.disabledBackground,
+          }}
+        >
+          <Text
+            style={{
+              color: colors.textSecondary,
+              fontSize: 11.5,
+              fontWeight: "600",
+              textAlign: "center",
+            }}
+          >{`${item.senderName || "A member"} joined the room`}</Text>
         </View>
       </>
     );
@@ -3311,7 +4158,7 @@ const MessageBubble = memo(function MessageBubble({
       <>
         {dateSeparator}
         <Pressable
-          {...responderProps}
+          {...replyPanResponder.panHandlers}
           onLongPress={() => onLongPress(item)}
           delayLongPress={450}
           style={[
@@ -3330,7 +4177,13 @@ const MessageBubble = memo(function MessageBubble({
           {!isOwn ? (
             <TouchableOpacity
               activeOpacity={0.8}
-              onPress={() => onAvatarPreviewPress(item.senderId, item.senderAvatar, item.senderName)}
+              onPress={() =>
+                onAvatarPreviewPress(
+                  item.senderId,
+                  item.senderAvatar,
+                  item.senderName,
+                )
+              }
               style={styles.avatarButton}
             >
               {item.senderAvatar ? (
@@ -3473,7 +4326,7 @@ const MessageBubble = memo(function MessageBubble({
     <>
       {dateSeparator}
       <Pressable
-        {...responderProps}
+        {...replyPanResponder.panHandlers}
         onLongPress={() => onLongPress(item)}
         delayLongPress={450}
         style={[
@@ -3493,7 +4346,12 @@ const MessageBubble = memo(function MessageBubble({
           <TouchableOpacity
             activeOpacity={0.8}
             onPress={() => {
-              if (!item.isAnonymous) onAvatarPreviewPress(item.senderId, item.senderAvatar, item.senderName);
+              if (!item.isAnonymous)
+                onAvatarPreviewPress(
+                  item.senderId,
+                  item.senderAvatar,
+                  item.senderName,
+                );
             }}
             disabled={Boolean(item.isAnonymous)}
             style={styles.avatarButton}
@@ -3599,10 +4457,32 @@ const MessageBubble = memo(function MessageBubble({
                 size={12}
                 color={isOwn ? "rgba(255,255,255,.72)" : colors.textSecondary}
               />
-              <Text style={{ color: isOwn ? "rgba(255,255,255,.72)" : colors.textSecondary, fontSize: 10.5, fontStyle: "italic", marginLeft: 4 }}>
-                Forwarded{item.attachmentMetadata.forwardedFrom.roomName ? " from " : item.attachmentMetadata.forwardedFrom.chatName ? ` from ${item.attachmentMetadata.forwardedFrom.chatName}` : item.attachmentMetadata.forwardedFrom.senderName ? ` from ${item.attachmentMetadata.forwardedFrom.senderName}` : ""}
+              <Text
+                style={{
+                  color: isOwn ? "rgba(255,255,255,.72)" : colors.textSecondary,
+                  fontSize: 10.5,
+                  fontStyle: "italic",
+                  marginLeft: 4,
+                }}
+              >
+                Forwarded
+                {item.attachmentMetadata.forwardedFrom.roomName
+                  ? " from "
+                  : item.attachmentMetadata.forwardedFrom.chatName
+                    ? ` from ${item.attachmentMetadata.forwardedFrom.chatName}`
+                    : item.attachmentMetadata.forwardedFrom.senderName
+                      ? ` from ${item.attachmentMetadata.forwardedFrom.senderName}`
+                      : ""}
                 {item.attachmentMetadata.forwardedFrom.roomName ? (
-                  <Text onPress={() => item.attachmentMetadata?.forwardedFrom?.roomId && onOpenRoom(String(item.attachmentMetadata.forwardedFrom.roomId))} style={{ textDecorationLine: "underline" }}>
+                  <Text
+                    onPress={() =>
+                      item.attachmentMetadata?.forwardedFrom?.roomId &&
+                      onOpenRoom(
+                        String(item.attachmentMetadata.forwardedFrom.roomId),
+                      )
+                    }
+                    style={{ textDecorationLine: "underline" }}
+                  >
                     {String(item.attachmentMetadata.forwardedFrom.roomName)}
                   </Text>
                 ) : null}
@@ -3725,7 +4605,11 @@ const MessageBubble = memo(function MessageBubble({
               ) : null}
             </TouchableOpacity>
           ) : sharedRoom ? (
-            <RoomSharedRoomCard room={sharedRoom} colors={colors} onOpen={onOpenRoom} />
+            <RoomSharedRoomCard
+              room={sharedRoom}
+              colors={colors}
+              onOpen={onOpenRoom}
+            />
           ) : isSharedPost ? (
             sharedPost ? (
               <SharedPostPreview
@@ -3753,7 +4637,13 @@ const MessageBubble = memo(function MessageBubble({
               </View>
             )
           ) : item.messageType === "audio" ? (
-            <AudioMessageBubble uri={item.mediaUrl || ""} isOwn={isOwn} colors={colors} duration={item.audioDuration} onPlaybackStart={onAudioPlaybackStart} />
+            <AudioMessageBubble
+              uri={item.mediaUrl || ""}
+              isOwn={isOwn}
+              colors={colors}
+              duration={item.audioDuration}
+              onPlaybackStart={onAudioPlaybackStart}
+            />
           ) : item.attachmentKind === "document" ? (
             <TouchableOpacity
               activeOpacity={0.82}
@@ -3801,9 +4691,42 @@ const MessageBubble = memo(function MessageBubble({
                   )}
                 </Text>
               </View>
-              <View pointerEvents="none" style={{ position: "absolute", top: 8, right: 8, flexDirection: "row", alignItems: "center", gap: 5, borderRadius: 12, paddingHorizontal: 9, paddingVertical: 6, backgroundColor: "rgba(15,23,42,.88)", borderWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,.22)" }}>
-                <Ionicons name={item.mediaUrl?.startsWith("file://") || item.mediaUrl?.startsWith("content://") ? "folder-open-outline" : "download-outline"} size={12} color="#FFFFFF" />
-                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "800" }}>{formatRoomMediaSize(item.mediaSizeBytes || item.attachmentMetadata?.sizeBytes || item.attachmentMetadata?.size)}</Text>
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  top: 8,
+                  right: 8,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  borderRadius: 12,
+                  paddingHorizontal: 9,
+                  paddingVertical: 6,
+                  backgroundColor: "rgba(15,23,42,.88)",
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: "rgba(255,255,255,.22)",
+                }}
+              >
+                <Ionicons
+                  name={
+                    item.mediaUrl?.startsWith("file://") ||
+                    item.mediaUrl?.startsWith("content://")
+                      ? "folder-open-outline"
+                      : "download-outline"
+                  }
+                  size={12}
+                  color="#FFFFFF"
+                />
+                <Text
+                  style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "800" }}
+                >
+                  {formatRoomMediaSize(
+                    item.mediaSizeBytes ||
+                      item.attachmentMetadata?.sizeBytes ||
+                      item.attachmentMetadata?.size,
+                  )}
+                </Text>
               </View>
             </TouchableOpacity>
           ) : item.attachmentKind === "location" ? (
@@ -3954,22 +4877,55 @@ const MessageBubble = memo(function MessageBubble({
               </View>
             </View>
           ) : item.messageType === "video" ? (
-            item.mediaUrl ? (
+            resolvedDownloadedMediaUri ? (
               <VideoMessageBubble
-                uri={item.mediaUrl}
+                uri={resolvedDownloadedMediaUri}
                 isOwn={isOwn}
                 colors={colors}
                 width={Math.min(screenWidth * 0.72, 300)}
                 onLongPress={() => onLongPress(item)}
-                onExpand={(currentTime, wasPlaying) => onVideoPress(item, currentTime, wasPlaying)}
+                onExpand={(currentTime, wasPlaying) =>
+                  onVideoPress(
+                    { ...item, mediaUrl: resolvedDownloadedMediaUri },
+                    currentTime,
+                    wasPlaying,
+                  )
+                }
               />
             ) : (
-              <RoomDownloadPreview label="Video" sizeBytes={item.mediaSizeBytes || item.attachmentMetadata?.sizeBytes || item.attachmentMetadata?.size} colors={colors} isOwn={isOwn} downloading={downloadingMedia} icon="videocam-outline" previewUri={mediaPreviewUri || item.attachmentMetadata?.thumbnailUrl || null} onPress={() => onDownloadMedia(item)} />
+              <RoomDownloadPreview
+                label="Video"
+                sizeBytes={
+                  item.mediaSizeBytes ||
+                  item.attachmentMetadata?.sizeBytes ||
+                  item.attachmentMetadata?.size
+                }
+                colors={colors}
+                isOwn={isOwn}
+                downloading={downloadingMedia}
+                icon="videocam-outline"
+                previewUri={
+                  mediaPreviewUri ||
+                  item.attachmentMetadata?.thumbnailUrl ||
+                  null
+                }
+                onPress={() => {
+                  void onDownloadMedia(item).then((uri) => {
+                    if (uri) onVideoPress({ ...item, mediaUrl: uri }, 0, false);
+                  });
+                }}
+              />
             )
           ) : imageMessage ? (
             <TouchableOpacity
               activeOpacity={0.92}
-              onPress={() => { if (item.mediaUrl) onImagePress(item); }}
+              onPress={() => {
+                if (resolvedDownloadedMediaUri)
+                  onImagePress({
+                    ...item,
+                    mediaUrl: resolvedDownloadedMediaUri,
+                  });
+              }}
               onLongPress={() => onLongPress(item)}
               delayLongPress={450}
               style={[
@@ -4025,10 +4981,10 @@ const MessageBubble = memo(function MessageBubble({
                 </View>
               ) : null}
 
-              {item.mediaUrl ? (
+              {resolvedDownloadedMediaUri ? (
                 <Image
                   source={{
-                    uri: item.mediaUrl,
+                    uri: resolvedDownloadedMediaUri,
                     cache: "force-cache",
                   }}
                   style={[
@@ -4049,8 +5005,35 @@ const MessageBubble = memo(function MessageBubble({
                   }}
                 />
               ) : (
-                <View style={{ width: imageFrame.width, alignItems: "center", justifyContent: "center" }}>
-                  <RoomDownloadPreview label="Photo" sizeBytes={item.mediaSizeBytes || item.attachmentMetadata?.sizeBytes || item.attachmentMetadata?.size} colors={colors} isOwn={isOwn} downloading={downloadingMedia} icon="image-outline" previewUri={mediaPreviewUri || item.attachmentMetadata?.thumbnailUrl || null} onPress={() => onDownloadMedia(item)} />
+                <View
+                  style={{
+                    width: imageFrame.width,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <RoomDownloadPreview
+                    label="Photo"
+                    sizeBytes={
+                      item.mediaSizeBytes ||
+                      item.attachmentMetadata?.sizeBytes ||
+                      item.attachmentMetadata?.size
+                    }
+                    colors={colors}
+                    isOwn={isOwn}
+                    downloading={downloadingMedia}
+                    icon="image-outline"
+                    previewUri={
+                      mediaPreviewUri ||
+                      item.attachmentMetadata?.thumbnailUrl ||
+                      null
+                    }
+                    onPress={() => {
+                      void onDownloadMedia(item).then((uri) => {
+                        if (uri) onImagePress({ ...item, mediaUrl: uri });
+                      });
+                    }}
+                  />
                 </View>
               )}
 
@@ -4169,14 +5152,41 @@ const MessageBubble = memo(function MessageBubble({
           >
             {formatTime(item.createdAt, timeFormat)}
             {item.editedAt ? " · Edited" : ""}
-            {item.isOptimistic
-              ? " • Sending..."
-              : isOwn && readByCount > 0
+            {item.isOptimistic && item.deliveryStatus !== "failed"
+              ? item.deliveryStatus === "queued"
+                ? " • Waiting to send"
+                : " • Sending..."
+              : isOwn && item.deliveryStatus !== "failed" && readByCount > 0
                 ? ` • Seen by ${readByCount}`
-                : isOwn && deliveredToCount > 0
+                : isOwn &&
+                    item.deliveryStatus !== "failed" &&
+                    deliveredToCount > 0
                   ? ` • Delivered to ${deliveredToCount}`
                   : ""}
           </Text>
+          {isOwn && item.deliveryStatus === "failed" ? (
+            <Pressable
+              onPress={() => onRetrySend(item)}
+              accessibilityRole="button"
+              accessibilityLabel="Message not sent. Tap to retry."
+              hitSlop={8}
+              style={{
+                alignSelf: "flex-end",
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                marginTop: 3,
+                paddingVertical: 2,
+              }}
+            >
+              <Ionicons name="alert-circle" size={12} color="#DC2626" />
+              <Text
+                style={{ color: "#DC2626", fontSize: 10.5, fontWeight: "700" }}
+              >
+                Message not sent · Tap to retry
+              </Text>
+            </Pressable>
+          ) : null}
           {replyReactionRow}
         </View>
       </Pressable>
@@ -4220,7 +5230,10 @@ export default function RoomChatScreen() {
   const userIdRef = useRef<string | null>(null);
 
   const channelRef = useRef<any>(null);
-  const realtimeReconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const realtimeReconnectTimeoutRef = useRef<ReturnType<
+    typeof setTimeout
+  > | null>(null);
+  const realtimeReconnectAttemptRef = useRef(0);
   const restartRealtimeRef = useRef<(() => void) | null>(null);
   // Preserve live changes received during the initial fetch/refresh.
   const realtimeMessageBufferRef = useRef<Map<string, ChatMessage>>(new Map());
@@ -4270,9 +5283,20 @@ export default function RoomChatScreen() {
   const [isRoomAdmin, setIsRoomAdmin] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  messagesRef.current = messages;
   const [unreadMessageId, setUnreadMessageId] = useState<string | null>(null);
-  const [mediaDownloading, setMediaDownloading] = useState<Record<string, boolean>>({});
-  const [mediaPreviewUrls, setMediaPreviewUrls] = useState<Record<string, string>>({});
+  const [mediaDownloading, setMediaDownloading] = useState<
+    Record<string, boolean>
+  >({});
+  // Explicit local-URI map keeps the download badge in sync with completed downloads,
+  // even when the message object came from an older cached snapshot.
+  const [downloadedRoomMediaUris, setDownloadedRoomMediaUris] = useState<
+    Record<string, string>
+  >({});
+  const [mediaPreviewUrls, setMediaPreviewUrls] = useState<
+    Record<string, string>
+  >({});
   const mediaPreviewAttemptedRef = useRef<Set<string>>(new Set());
   const [viewOnceNext, setViewOnceNext] = useState(false);
   const [viewOncePersistent, setViewOncePersistent] = useState(false);
@@ -4289,6 +5313,18 @@ export default function RoomChatScreen() {
   const highlightedMessageTimeoutRef = useRef<ReturnType<
     typeof setTimeout
   > | null>(null);
+  const [roomHighlights, setRoomHighlights] = useState<
+    RoomHighlightNotification[]
+  >([]);
+  const roomHighlightsRef = useRef<RoomHighlightNotification[]>([]);
+  roomHighlightsRef.current = roomHighlights;
+  const dismissedDerivedHighlightsRef = useRef<Set<string>>(new Set());
+  const roomHighlightSchemaWarningRef = useRef(false);
+  const [highlightNavigationBusy, setHighlightNavigationBusy] = useState(false);
+  const [pendingJumpMessageId, setPendingJumpMessageId] = useState<
+    string | null
+  >(null);
+  const requestedMessageHandledRef = useRef<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [timeFormat, setTimeFormat] = useState<TimeFormatPreference>("12h");
@@ -4442,6 +5478,7 @@ export default function RoomChatScreen() {
   const [cameraCaption, setCameraCaption] = useState("");
 
   const [showCameraPreview, setShowCameraPreview] = useState(false);
+  const [showImageCropEditor, setShowImageCropEditor] = useState(false);
   const [showCameraCapture, setShowCameraCapture] = useState(false);
   const [cameraCaptureMode, setCameraCaptureMode] = useState<
     "picture" | "video"
@@ -4457,10 +5494,16 @@ export default function RoomChatScreen() {
 
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
   const [viewerIsVideo, setViewerIsVideo] = useState(false);
-  const [mediaAlbumViewer, setMediaAlbumViewer] = useState<{ items: ChatMessage[]; index: number } | null>(null);
+  const [mediaAlbumViewer, setMediaAlbumViewer] = useState<{
+    items: ChatMessage[];
+    index: number;
+  } | null>(null);
   const [mediaAlbumIndex, setMediaAlbumIndex] = useState(0);
   const mediaAlbumScrollRef = useRef<ScrollView | null>(null);
-  const [participantAvatarPreview, setParticipantAvatarPreview] = useState<{ name: string; uri: string | null } | null>(null);
+  const [participantAvatarPreview, setParticipantAvatarPreview] = useState<{
+    name: string;
+    uri: string | null;
+  } | null>(null);
   const [viewerVideoStartAt, setViewerVideoStartAt] = useState(0);
   const [viewerVideoAutoPlay, setViewerVideoAutoPlay] = useState(false);
 
@@ -4482,19 +5525,26 @@ export default function RoomChatScreen() {
           `room_draft:${roomId}`,
           null,
         ).catch(() => null);
-        const legacyDraft = localDraft === null ? await AsyncStorage.getItem(key) : null;
+        const legacyDraft =
+          localDraft === null ? await AsyncStorage.getItem(key) : null;
         if (!active) return;
         setMessageText(localDraft ?? legacyDraft ?? "");
         draftLoadedKeyRef.current = key;
         if (localDraft === null && legacyDraft) {
-          void setOfflinePreference(draftUserId, `room_draft:${roomId}`, legacyDraft).catch(() => undefined);
+          void setOfflinePreference(
+            draftUserId,
+            `room_draft:${roomId}`,
+            legacyDraft,
+          ).catch(() => undefined);
         }
       } catch (error) {
         console.warn("[1Go Room Chat] Could not restore room draft:", error);
         if (active) draftLoadedKeyRef.current = key;
       }
     })();
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [roomId, draftUserId, editingMessageId]);
 
   useEffect(() => {
@@ -4506,7 +5556,9 @@ export default function RoomChatScreen() {
       void Promise.all([
         AsyncStorage.setItem(key, value),
         setOfflinePreference(draftUserId, `room_draft:${roomId}`, value),
-      ]).catch((error) => console.warn("[1Go Room Chat] Could not save room draft:", error));
+      ]).catch((error) =>
+        console.warn("[1Go Room Chat] Could not save room draft:", error),
+      );
     } else {
       void Promise.all([
         AsyncStorage.removeItem(key),
@@ -4514,7 +5566,6 @@ export default function RoomChatScreen() {
       ]).catch(() => undefined);
     }
   }, [roomId, draftUserId, messageText, editingMessageId]);
-
 
   const [replyingTo, setReplyingTo] = useState<{
     id: string;
@@ -4691,32 +5742,70 @@ export default function RoomChatScreen() {
       const grouped: ChatMessage[] = [message];
       if (groupId) {
         let nextIndex = index + 1;
-        while (nextIndex < visibleMessages.length && getRoomMediaGroupId(visibleMessages[nextIndex]) === groupId) {
+        while (
+          nextIndex < visibleMessages.length &&
+          getRoomMediaGroupId(visibleMessages[nextIndex]) === groupId
+        ) {
           grouped.push(visibleMessages[nextIndex]);
           nextIndex += 1;
         }
       }
       if (grouped.length > 1 && groupId) {
-        grouped.sort((a, b) => Number(a.attachmentMetadata?.mediaGroupIndex || 0) - Number(b.attachmentMetadata?.mediaGroupIndex || 0));
-        messageItems.push({ kind: "mediaGroup", key: `media-group:${groupId}`, timestamp: Date.parse(message.createdAt) || 0, messages: grouped });
+        grouped.sort(
+          (a, b) =>
+            Number(a.attachmentMetadata?.mediaGroupIndex || 0) -
+            Number(b.attachmentMetadata?.mediaGroupIndex || 0),
+        );
+        messageItems.push({
+          kind: "mediaGroup",
+          key: `media-group:${groupId}`,
+          timestamp: Date.parse(message.createdAt) || 0,
+          messages: grouped,
+        });
         index += grouped.length - 1;
       } else {
-        messageItems.push({ kind: "message", key: `message:${message.id}`, timestamp: Date.parse(message.createdAt) || 0, message });
+        messageItems.push({
+          kind: "message",
+          key: `message:${message.id}`,
+          timestamp: Date.parse(message.createdAt) || 0,
+          message,
+        });
       }
     }
     const items: RoomTimelineItem[] = [
       ...messageItems,
-      ...(room?.allow_polls === true ? roomPolls : []).map((poll) => ({ kind: "poll" as const, key: `poll:${poll.id}`, timestamp: Date.parse(poll.created_at) || 0, poll })),
-      ...(room?.allow_events === true ? roomEvents : []).map((event) => ({ kind: "event" as const, key: `event:${event.id}`, timestamp: Date.parse(event.created_at) || Date.parse(event.starts_at) || 0, event })),
+      ...(room?.allow_polls === true ? roomPolls : []).map((poll) => ({
+        kind: "poll" as const,
+        key: `poll:${poll.id}`,
+        timestamp: Date.parse(poll.created_at) || 0,
+        poll,
+      })),
+      ...(room?.allow_events === true ? roomEvents : []).map((event) => ({
+        kind: "event" as const,
+        key: `event:${event.id}`,
+        timestamp:
+          Date.parse(event.created_at) || Date.parse(event.starts_at) || 0,
+        event,
+      })),
     ];
-    items.sort((a, b) => a.timestamp - b.timestamp || a.key.localeCompare(b.key));
+    items.sort(
+      (a, b) => a.timestamp - b.timestamp || a.key.localeCompare(b.key),
+    );
     if (unreadMessageId) {
       const unreadIndex = items.findIndex((entry) =>
-        entry.kind === "message" ? entry.message.id === unreadMessageId : entry.kind === "mediaGroup" ? entry.messages.some((message) => message.id === unreadMessageId) : false,
+        entry.kind === "message"
+          ? entry.message.id === unreadMessageId
+          : entry.kind === "mediaGroup"
+            ? entry.messages.some((message) => message.id === unreadMessageId)
+            : false,
       );
       if (unreadIndex >= 0) {
         const target = items[unreadIndex];
-        items.splice(unreadIndex, 0, { kind: "unread", key: `unread:${unreadMessageId}`, timestamp: target.timestamp - 0.001 });
+        items.splice(unreadIndex, 0, {
+          kind: "unread",
+          key: `unread:${unreadMessageId}`,
+          timestamp: target.timestamp - 0.001,
+        });
       }
     }
     return items;
@@ -4862,6 +5951,47 @@ export default function RoomChatScreen() {
       .on(
         "postgres_changes",
         {
+          event: "*",
+          schema: "public",
+          table: "notifications",
+          filter: userIdRef.current
+            ? `user_id=eq.${userIdRef.current}`
+            : "user_id=eq.00000000-0000-0000-0000-000000000000",
+        },
+        (payload) => {
+          const row = payload.new as Record<string, any>;
+          if (
+            String(row.room_id || "") !== roomId ||
+            !row.room_message_id ||
+            !["reply", "mention"].includes(String(row.type || "")) ||
+            row.read_at
+          )
+            return;
+          const item: RoomHighlightNotification = {
+            id: String(row.id || `live-${row.type}-${row.room_message_id}`),
+            messageId: String(row.room_message_id),
+            kind: row.type === "mention" ? "mention" : "reply",
+            createdAt: String(row.created_at || new Date().toISOString()),
+          };
+          setRoomHighlights((current) => {
+            if (
+              current.some(
+                (existing) =>
+                  existing.id === item.id ||
+                  (existing.messageId === item.messageId &&
+                    existing.kind === item.kind),
+              )
+            )
+              return current;
+            return [item, ...current].sort((a, b) =>
+              b.createdAt.localeCompare(a.createdAt),
+            );
+          });
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
           event: "UPDATE",
           schema: "public",
           table: "rooms",
@@ -4945,12 +6075,6 @@ export default function RoomChatScreen() {
     },
     [timelineItems],
   );
-
-  useEffect(() => {
-    if (!requestedMessageId || loading) return;
-    const timer = setTimeout(() => jumpToMessage(requestedMessageId), 220);
-    return () => clearTimeout(timer);
-  }, [requestedMessageId, loading, jumpToMessage]);
 
   const voteInChat = useCallback(
     async (poll: RoomPollData, option: Record<string, any>) => {
@@ -5432,7 +6556,13 @@ export default function RoomChatScreen() {
         mediaPath,
 
         mediaUrl: null,
-        mediaSizeBytes: Number(row.media_size_bytes || row.attachment_metadata?.sizeBytes || row.attachment_metadata?.size || 0) || undefined,
+        mediaSizeBytes:
+          Number(
+            row.media_size_bytes ||
+              row.attachment_metadata?.sizeBytes ||
+              row.attachment_metadata?.size ||
+              0,
+          ) || undefined,
 
         createdAt: String(row.created_at || new Date().toISOString()),
         replyToId: decodedBody.replyToId,
@@ -5468,9 +6598,9 @@ export default function RoomChatScreen() {
           messageBody: isSharedRoomMessage(target.messageBody)
             ? "Shared room"
             : isSharedPostMessage(target)
-            ? "Shared post"
-            : target.messageBody?.trim() ||
-              (target.messageType === "image" ? "Photo" : "Message"),
+              ? "Shared post"
+              : target.messageBody?.trim() ||
+                (target.messageType === "image" ? "Photo" : "Message"),
           messageType: target.messageType,
         },
       };
@@ -5487,32 +6617,55 @@ export default function RoomChatScreen() {
       if (!currentUserId || !roomId || !messageList.length) return;
       try {
         const durableRestored: Record<string, string> = {};
-        await Promise.all(messageList.filter((message) => !message.viewOnce).map(async (message) => {
-          try {
-            const stored = await getStoredMedia(currentUserId, `room:${roomId}:${message.id}`);
-            if (stored) durableRestored[message.id] = stored.localUri;
-          } catch {
-            // Continue with the existing AsyncStorage media index.
-          }
-        }));
+        await Promise.all(
+          messageList
+            .filter((message) => !message.viewOnce)
+            .map(async (message) => {
+              try {
+                const stored = await getStoredMedia(
+                  currentUserId,
+                  `room:${roomId}:${message.id}`,
+                );
+                if (stored) durableRestored[message.id] = stored.localUri;
+              } catch {
+                // Continue with the existing AsyncStorage media index.
+              }
+            }),
+        );
         if (Object.keys(durableRestored).length && mountedRef.current) {
-          setMessages((current) => current.map((message) => durableRestored[message.id]
-            ? { ...message, mediaUrl: durableRestored[message.id] }
-            : message));
+          setDownloadedRoomMediaUris((current) => ({
+            ...current,
+            ...durableRestored,
+          }));
+          setMessages((current) =>
+            current.map((message) =>
+              durableRestored[message.id]
+                ? { ...message, mediaUrl: durableRestored[message.id] }
+                : message,
+            ),
+          );
         }
         const key = `${ROOM_MEDIA_CACHE_PREFIX}${currentUserId}:${roomId}`;
         const raw = await AsyncStorage.getItem(key);
-        const stored = raw ? JSON.parse(raw) as Record<string, string> : {};
+        const stored = raw ? (JSON.parse(raw) as Record<string, string>) : {};
         const restored: Record<string, string> = {};
-        await Promise.all(Object.entries(stored).map(async ([messageId, uri]) => {
-          if (!messageList.some((message) => message.id === messageId)) return;
-          const info = await FileSystem.getInfoAsync(uri);
-          if (info.exists) restored[messageId] = uri;
-        }));
+        await Promise.all(
+          Object.entries(stored).map(async ([messageId, uri]) => {
+            if (!messageList.some((message) => message.id === messageId))
+              return;
+            const info = await FileSystem.getInfoAsync(uri);
+            if (info.exists) restored[messageId] = uri;
+          }),
+        );
         if (!mountedRef.current || !Object.keys(restored).length) return;
-        setMessages((current) => current.map((message) => restored[message.id]
-          ? { ...message, mediaUrl: restored[message.id] }
-          : message));
+        setDownloadedRoomMediaUris((current) => ({ ...current, ...restored }));
+        setMessages((current) =>
+          current.map((message) =>
+            restored[message.id]
+              ? { ...message, mediaUrl: restored[message.id] }
+              : message,
+          ),
+        );
       } catch (error) {
         console.warn("Room downloaded-media cache restore failed:", error);
       }
@@ -5520,86 +6673,139 @@ export default function RoomChatScreen() {
     [roomId],
   );
 
-  const cacheRoomVoiceNoteOffline = useCallback(async (item: ChatMessage) => {
-    const currentUserId = userIdRef.current;
-    if (!currentUserId || !roomId || item.viewOnce || !item.mediaPath) return;
-    try {
-      const existing = await getStoredMedia(currentUserId, `room:${roomId}:${item.id}`);
-      if (existing) {
-        setMessages((current) => current.map((message) => message.id === item.id
-          ? { ...message, mediaUrl: existing.localUri }
-          : message));
-        return;
+  const cacheRoomVoiceNoteOffline = useCallback(
+    async (item: ChatMessage) => {
+      const currentUserId = userIdRef.current;
+      if (!currentUserId || !roomId || item.viewOnce || !item.mediaPath) return;
+      try {
+        const existing = await getStoredMedia(
+          currentUserId,
+          `room:${roomId}:${item.id}`,
+        );
+        if (existing) {
+          setMessages((current) =>
+            current.map((message) =>
+              message.id === item.id
+                ? { ...message, mediaUrl: existing.localUri }
+                : message,
+            ),
+          );
+          return;
+        }
+        const uri =
+          item.mediaUrl ||
+          (await createMediaUrl(item.mediaPath, false, SIGNED_URL_SECONDS));
+        if (!uri) return;
+        const stored = await persistMediaForOffline(currentUserId, {
+          mediaKey: `room:${roomId}:${item.id}`,
+          uri,
+          mimeType: String(item.attachmentMetadata?.mimeType || "audio/mp4"),
+          pinned: false,
+        });
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === item.id
+              ? { ...message, mediaUrl: stored.localUri }
+              : message,
+          ),
+        );
+      } catch (error) {
+        console.warn(
+          "[1Go Offline] Room voice note could not be cached:",
+          error,
+        );
       }
-      const uri = item.mediaUrl || await createMediaUrl(item.mediaPath, false, SIGNED_URL_SECONDS);
-      if (!uri) return;
-      const stored = await persistMediaForOffline(currentUserId, {
-        mediaKey: `room:${roomId}:${item.id}`,
-        uri,
-        mimeType: String(item.attachmentMetadata?.mimeType || "audio/mp4"),
-        pinned: false,
-      });
-      setMessages((current) => current.map((message) => message.id === item.id
-        ? { ...message, mediaUrl: stored.localUri }
-        : message));
-    } catch (error) {
-      console.warn("[1Go Offline] Room voice note could not be cached:", error);
-    }
-  }, [createMediaUrl, roomId]);
+    },
+    [createMediaUrl, roomId],
+  );
 
   const audioUrlAttemptedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     let active = true;
-    const pendingAudio = visibleMessages.filter((message) =>
-      message.messageType === "audio" &&
-      !message.viewOnce &&
-      Boolean(message.mediaPath) &&
-      !message.mediaUrl &&
-      !audioUrlAttemptedRef.current.has(message.id),
+    const pendingAudio = visibleMessages.filter(
+      (message) =>
+        message.messageType === "audio" &&
+        !message.viewOnce &&
+        Boolean(message.mediaPath) &&
+        !message.mediaUrl &&
+        !audioUrlAttemptedRef.current.has(message.id),
     );
-    pendingAudio.forEach((message) => audioUrlAttemptedRef.current.add(message.id));
+    pendingAudio.forEach((message) =>
+      audioUrlAttemptedRef.current.add(message.id),
+    );
     if (!pendingAudio.length || !roomId || !userIdRef.current) {
-      return () => { active = false; };
+      return () => {
+        active = false;
+      };
     }
     void (async () => {
-      const resolved = await Promise.all(pendingAudio.map(async (message) => {
-        try {
-          const url = await createMediaUrl(message.mediaPath, false, SIGNED_URL_SECONDS);
-          return url ? ([message.id, url] as const) : null;
-        } catch (error) {
-          console.warn("Could not prepare room voice-message playback:", error);
-          return null;
-        }
-      }));
+      const resolved = await Promise.all(
+        pendingAudio.map(async (message) => {
+          try {
+            const url = await createMediaUrl(
+              message.mediaPath,
+              false,
+              SIGNED_URL_SECONDS,
+            );
+            return url ? ([message.id, url] as const) : null;
+          } catch (error) {
+            console.warn(
+              "Could not prepare room voice-message playback:",
+              error,
+            );
+            return null;
+          }
+        }),
+      );
       if (!active) return;
-      const updates = resolved.filter((entry): entry is readonly [string, string] => Boolean(entry));
+      const updates = resolved.filter(
+        (entry): entry is readonly [string, string] => Boolean(entry),
+      );
       if (updates.length) {
-        setMessages((current) => current.map((message) => {
-          const entry = updates.find(([messageId]) => messageId === message.id);
-          return entry && !message.mediaUrl ? { ...message, mediaUrl: entry[1] } : message;
-        }));
+        setMessages((current) =>
+          current.map((message) => {
+            const entry = updates.find(
+              ([messageId]) => messageId === message.id,
+            );
+            return entry && !message.mediaUrl
+              ? { ...message, mediaUrl: entry[1] }
+              : message;
+          }),
+        );
       }
     })();
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [visibleMessages, roomId, createMediaUrl]);
 
   useEffect(() => {
     let active = true;
-    const pending = visibleMessages.filter((message) =>
-      message.messageType === "image" && !message.viewOnce && !message.mediaUrl &&
-      Boolean(message.mediaPath) && !mediaPreviewAttemptedRef.current.has(message.id),
+    const pending = visibleMessages.filter(
+      (message) =>
+        message.messageType === "image" &&
+        !message.viewOnce &&
+        !message.mediaUrl &&
+        Boolean(message.mediaPath) &&
+        !mediaPreviewAttemptedRef.current.has(message.id),
     );
-    pending.forEach((message) => mediaPreviewAttemptedRef.current.add(message.id));
+    pending.forEach((message) =>
+      mediaPreviewAttemptedRef.current.add(message.id),
+    );
     const currentUserId = userIdRef.current;
     if (!pending.length || !roomId || !currentUserId) {
-      return () => { active = false; };
+      return () => {
+        active = false;
+      };
     }
     void (async () => {
       const cacheKey = `${ROOM_PREVIEW_CACHE_PREFIX}${currentUserId}:${roomId}`;
       let stored: Record<string, string> = {};
       try {
         const rawCache = await AsyncStorage.getItem(cacheKey);
-        stored = rawCache ? JSON.parse(rawCache) as Record<string, string> : {};
+        stored = rawCache
+          ? (JSON.parse(rawCache) as Record<string, string>)
+          : {};
       } catch {
         stored = {};
       }
@@ -5616,21 +6822,40 @@ export default function RoomChatScreen() {
             delete stored[message.id];
           }
           const raw = String(message.mediaPath || "");
-          const match = raw.match(new RegExp(`/storage/v1/object/(?:public|sign|authenticated)/${STORAGE_BUCKET}/(.+)$`, "i"));
+          const match = raw.match(
+            new RegExp(
+              `/storage/v1/object/(?:public|sign|authenticated)/${STORAGE_BUCKET}/(.+)$`,
+              "i",
+            ),
+          );
           if (/^https?:\/\//i.test(raw) && !match) continue;
-          const objectPath = match ? decodeURIComponent(match[1].split("?")[0]) : raw.replace(/^\/+/, "");
+          const objectPath = match
+            ? decodeURIComponent(match[1].split("?")[0])
+            : raw.replace(/^\/+/, "");
           if (!objectPath) continue;
           const storage = supabase.storage.from(STORAGE_BUCKET) as any;
-          const { data, error } = await storage.createSignedUrl(objectPath, 60 * 60, {
-            transform: { width: 320, height: 220, resize: "contain", quality: 40 },
-          });
+          const { data, error } = await storage.createSignedUrl(
+            objectPath,
+            60 * 60,
+            {
+              transform: {
+                width: 320,
+                height: 220,
+                resize: "contain",
+                quality: 40,
+              },
+            },
+          );
           if (error || !data?.signedUrl) continue;
           if (FileSystem.documentDirectory) {
             const folder = `${FileSystem.documentDirectory}1go-chat-thumbnails/room/${roomId}/`;
-            await FileSystem.makeDirectoryAsync(folder, { intermediates: true });
+            await FileSystem.makeDirectoryAsync(folder, {
+              intermediates: true,
+            });
             const destination = `${folder}${message.id}.jpg`;
             const oldInfo = await FileSystem.getInfoAsync(destination);
-            if (!oldInfo.exists) await FileSystem.downloadAsync(data.signedUrl, destination);
+            if (!oldInfo.exists)
+              await FileSystem.downloadAsync(data.signedUrl, destination);
             const localInfo = await FileSystem.getInfoAsync(destination);
             if (localInfo.exists) {
               stored[message.id] = destination;
@@ -5652,31 +6877,54 @@ export default function RoomChatScreen() {
         setMediaPreviewUrls((current) => ({ ...current, ...updates }));
       }
     })();
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [visibleMessages, roomId]);
 
   useEffect(() => {
     const currentUserId = userIdRef.current;
     if (!currentUserId || !roomId || !room) return;
     const key = `${ROOM_CHAT_CACHE_PREFIX}${currentUserId}:${roomId}`;
-    const snapshotMessages = messages.filter((message) => !message.viewOnce).slice(-MAX_MESSAGES).map((message) => ({
-      ...message,
-      // View-once links must never be persisted; ordinary media is restored
-      // only via the verified local-download index below.
-      mediaUrl: message.viewOnce ? null : (message.mediaUrl?.startsWith("file://") || message.mediaUrl?.startsWith("content://") ? message.mediaUrl : null),
-    }));
-    void AsyncStorage.setItem(key, JSON.stringify({
-      room,
-      roomName,
-      roomDescription,
-      participantCount,
-      historyCutoffAt,
-      isMember: Boolean(isMember),
-      imageUrl: roomImage,
-      messages: snapshotMessages,
-      savedAt: Date.now(),
-    })).catch((error) => console.warn("Room chat snapshot write failed:", error));
-  }, [roomId, room, roomName, roomDescription, participantCount, historyCutoffAt, isMember, roomImage, messages]);
+    const snapshotMessages = messages
+      .filter((message) => !message.viewOnce)
+      .slice(-MAX_MESSAGES)
+      .map((message) => ({
+        ...message,
+        // View-once links must never be persisted; ordinary media is restored
+        // only via the verified local-download index below.
+        mediaUrl: message.viewOnce
+          ? null
+          : message.mediaUrl?.startsWith("file://") ||
+              message.mediaUrl?.startsWith("content://")
+            ? message.mediaUrl
+            : null,
+      }));
+    void AsyncStorage.setItem(
+      key,
+      JSON.stringify({
+        room,
+        roomName,
+        roomDescription,
+        participantCount,
+        historyCutoffAt,
+        isMember: Boolean(isMember),
+        imageUrl: roomImage,
+        messages: snapshotMessages,
+        savedAt: Date.now(),
+      }),
+    ).catch((error) => console.warn("Room chat snapshot write failed:", error));
+  }, [
+    roomId,
+    room,
+    roomName,
+    roomDescription,
+    participantCount,
+    historyCutoffAt,
+    isMember,
+    roomImage,
+    messages,
+  ]);
 
   // Persist every non-View-Once room message into the account's encrypted
   // SQLite database. Remote signed URLs are deliberately not cached.
@@ -5701,31 +6949,67 @@ export default function RoomChatScreen() {
           if (!active || message.viewOnce) continue;
           const safeMessage = {
             ...message,
-            mediaUrl: message.mediaUrl?.startsWith("file://") || message.mediaUrl?.startsWith("content://")
-              ? message.mediaUrl
-              : null,
+            mediaUrl:
+              message.mediaUrl?.startsWith("file://") ||
+              message.mediaUrl?.startsWith("content://")
+                ? message.mediaUrl
+                : null,
           };
           const signature = JSON.stringify(safeMessage);
           const signatureKey = `${namespace}:${message.id}`;
-          if (offlineCacheSignaturesRef.current.get(signatureKey) === signature) continue;
-          await cacheRecord(
-            currentUserId,
-            namespace,
-            message.id,
-            safeMessage,
-            {
-              serverUpdatedAt: message.createdAt,
-              syncState: message.isOptimistic ? "pending" : "synced",
-            },
-          );
+          if (offlineCacheSignaturesRef.current.get(signatureKey) === signature)
+            continue;
+          await cacheRecord(currentUserId, namespace, message.id, safeMessage, {
+            serverUpdatedAt: message.createdAt,
+            syncState: message.isOptimistic ? "pending" : "synced",
+          });
           offlineCacheSignaturesRef.current.set(signatureKey, signature);
         }
       } catch (error) {
         console.warn("[1Go Offline] Room chat cache write skipped:", error);
       }
     })();
-    return () => { active = false; };
-  }, [roomId, room, roomName, roomDescription, participantCount, historyCutoffAt, isMember, isRoomAdmin, roomImage, messages]);
+    return () => {
+      active = false;
+    };
+  }, [
+    roomId,
+    room,
+    roomName,
+    roomDescription,
+    participantCount,
+    historyCutoffAt,
+    isMember,
+    isRoomAdmin,
+    roomImage,
+    messages,
+  ]);
+
+  const broadcastRoomReceiptChanges = useCallback(
+    (messageIds: string[]) => {
+      const channel = channelRef.current;
+      const currentUserId = userIdRef.current;
+      const ids = Array.from(new Set(messageIds.filter(Boolean))).slice(
+        -MAX_MESSAGES,
+      );
+      if (!channel || !currentUserId || !ids.length) return;
+      void channel
+        .send({
+          type: "broadcast",
+          event: "room_message_receipt_changed",
+          payload: {
+            room_id: roomId,
+            user_id: currentUserId,
+            message_ids: ids,
+            changed_at: Date.now(),
+          },
+        })
+        .catch((error: unknown) => {
+          console.warn("[1Go Room Chat] Receipt broadcast failed:", error);
+        });
+    },
+    [roomId],
+  );
 
   /* ------------------------------------------------------------------------ */
   /* Load room                                                                */
@@ -5742,32 +7026,62 @@ export default function RoomChatScreen() {
       const messageNamespace = `room_messages:${roomId}`;
       try {
         const [sqliteMessages, sqliteMeta, savedPosition] = await Promise.all([
-          getCachedRecords<ChatMessage>(currentUserId, messageNamespace, MAX_MESSAGES),
-          getCachedRecord<Record<string, any>>(currentUserId, `room_meta:${roomId}`, "meta"),
+          getCachedRecords<ChatMessage>(
+            currentUserId,
+            messageNamespace,
+            MAX_MESSAGES,
+          ),
+          getCachedRecord<Record<string, any>>(
+            currentUserId,
+            `room_meta:${roomId}`,
+            "meta",
+          ),
           getFeedPosition(currentUserId, `room_chat:${roomId}`),
         ]);
-        const sqliteHistoryCutoff = typeof sqliteMeta?.data?.historyCutoffAt === "string"
-          ? Date.parse(sqliteMeta.data.historyCutoffAt)
-          : 0;
+        const sqliteHistoryCutoff =
+          typeof sqliteMeta?.data?.historyCutoffAt === "string"
+            ? Date.parse(sqliteMeta.data.historyCutoffAt)
+            : 0;
         persistedMessages = sqliteMessages
           .map((entry) => entry.data)
-          .filter((message) => message && !message.viewOnce && (!sqliteHistoryCutoff || Date.parse(message.createdAt) >= sqliteHistoryCutoff))
+          .filter(
+            (message) =>
+              message &&
+              !message.viewOnce &&
+              (!sqliteHistoryCutoff ||
+                Date.parse(message.createdAt) >= sqliteHistoryCutoff),
+          )
           .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         if (sqliteMeta?.data) {
           const meta = sqliteMeta.data;
           if (meta.room) setRoom(meta.room as RoomData);
           if (meta.roomName) setRoomName(String(meta.roomName));
-          if (meta.roomDescription != null) setRoomDescription(String(meta.roomDescription));
+          if (meta.roomDescription != null)
+            setRoomDescription(String(meta.roomDescription));
           if (meta.imageUrl) setRoomImage(String(meta.imageUrl));
-          if (Number.isFinite(Number(meta.participantCount))) setParticipantCount(Number(meta.participantCount));
-          if (typeof meta.historyCutoffAt === "string" || meta.historyCutoffAt === null) setHistoryCutoffAt(meta.historyCutoffAt);
+          if (Number.isFinite(Number(meta.participantCount)))
+            setParticipantCount(Number(meta.participantCount));
+          if (
+            typeof meta.historyCutoffAt === "string" ||
+            meta.historyCutoffAt === null
+          )
+            setHistoryCutoffAt(meta.historyCutoffAt);
           setIsMember(Boolean(meta.isMember));
           setIsRoomAdmin(Boolean(meta.isRoomAdmin));
           hasRestoredRoomDataRef.current = true;
         }
-        if (savedPosition) restoredRoomScrollOffsetRef.current = savedPosition.offsetY;
+        if (savedPosition)
+          restoredRoomScrollOffsetRef.current = savedPosition.offsetY;
         if (persistedMessages.length) {
-          const restored = persistedMessages.map((message) => ({ ...message, mediaUrl: message.viewOnce ? null : (message.mediaUrl?.startsWith("file://") || message.mediaUrl?.startsWith("content://") ? message.mediaUrl : null) }));
+          const restored = persistedMessages.map((message) => ({
+            ...message,
+            mediaUrl: message.viewOnce
+              ? null
+              : message.mediaUrl?.startsWith("file://") ||
+                  message.mediaUrl?.startsWith("content://")
+                ? message.mediaUrl
+                : null,
+          }));
           persistedMessages = restored;
           setMessages(restored);
           hasRestoredRoomDataRef.current = true;
@@ -5775,47 +7089,80 @@ export default function RoomChatScreen() {
           void hydrateImageMessages(restored);
         }
       } catch (sqliteCacheError) {
-        console.warn("[1Go Offline] SQLite room restore unavailable:", sqliteCacheError);
+        console.warn(
+          "[1Go Offline] SQLite room restore unavailable:",
+          sqliteCacheError,
+        );
       }
       try {
-        const snapshotRaw = await AsyncStorage.getItem(`${ROOM_CHAT_CACHE_PREFIX}${currentUserId}:${roomId}`);
+        const snapshotRaw = await AsyncStorage.getItem(
+          `${ROOM_CHAT_CACHE_PREFIX}${currentUserId}:${roomId}`,
+        );
         const snapshot = snapshotRaw ? JSON.parse(snapshotRaw) : null;
         if (snapshot) {
           if (snapshot.room) setRoom(snapshot.room as RoomData);
           if (snapshot.roomName) setRoomName(String(snapshot.roomName));
-          if (snapshot.roomDescription != null) setRoomDescription(String(snapshot.roomDescription));
+          if (snapshot.roomDescription != null)
+            setRoomDescription(String(snapshot.roomDescription));
           if (snapshot.imageUrl) setRoomImage(String(snapshot.imageUrl));
-          if (Number.isFinite(Number(snapshot.participantCount))) setParticipantCount(Number(snapshot.participantCount));
+          if (Number.isFinite(Number(snapshot.participantCount)))
+            setParticipantCount(Number(snapshot.participantCount));
           const savedHistoryCutoff =
             typeof snapshot.historyCutoffAt === "string"
               ? snapshot.historyCutoffAt
               : null;
           setHistoryCutoffAt(savedHistoryCutoff);
-          if (typeof snapshot.isMember === "boolean") setIsMember(snapshot.isMember);
+          if (typeof snapshot.isMember === "boolean")
+            setIsMember(snapshot.isMember);
           const snapshotMessages = Array.isArray(snapshot.messages)
-            ? (snapshot.messages as ChatMessage[]).filter((message) =>
-                !message.viewOnce && (!savedHistoryCutoff || Date.parse(message.createdAt) >= Date.parse(savedHistoryCutoff)),
+            ? (snapshot.messages as ChatMessage[]).filter(
+                (message) =>
+                  !message.viewOnce &&
+                  (!savedHistoryCutoff ||
+                    Date.parse(message.createdAt) >=
+                      Date.parse(savedHistoryCutoff)),
               )
             : [];
-          const mergedSnapshotMessages = new Map<string, ChatMessage>(persistedMessages.map((message) => [message.id, message]));
-          for (const message of snapshotMessages) if (!mergedSnapshotMessages.has(message.id)) mergedSnapshotMessages.set(message.id, message);
-          persistedMessages = [...mergedSnapshotMessages.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(-MAX_MESSAGES);
-          const mediaRaw = await AsyncStorage.getItem(`${ROOM_MEDIA_CACHE_PREFIX}${currentUserId}:${roomId}`);
-          const mediaMap = mediaRaw ? JSON.parse(mediaRaw) as Record<string, string> : {};
-          const restoredMessages = await Promise.all(persistedMessages.map(async (message) => {
-            if (message.viewOnce) return { ...message, mediaUrl: null };
-            const localUri = mediaMap[message.id];
-            if (!localUri) return { ...message, mediaUrl: null };
-            const info = await FileSystem.getInfoAsync(localUri);
-            return { ...message, mediaUrl: info.exists ? localUri : null };
-          }));
+          const mergedSnapshotMessages = new Map<string, ChatMessage>(
+            persistedMessages.map((message) => [message.id, message]),
+          );
+          for (const message of snapshotMessages)
+            if (!mergedSnapshotMessages.has(message.id))
+              mergedSnapshotMessages.set(message.id, message);
+          persistedMessages = [...mergedSnapshotMessages.values()]
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+            .slice(-MAX_MESSAGES);
+          const mediaRaw = await AsyncStorage.getItem(
+            `${ROOM_MEDIA_CACHE_PREFIX}${currentUserId}:${roomId}`,
+          );
+          const mediaMap = mediaRaw
+            ? (JSON.parse(mediaRaw) as Record<string, string>)
+            : {};
+          const restoredMessages = await Promise.all(
+            persistedMessages.map(async (message) => {
+              if (message.viewOnce) return { ...message, mediaUrl: null };
+              const localUri = mediaMap[message.id];
+              if (!localUri) return { ...message, mediaUrl: null };
+              const info = await FileSystem.getInfoAsync(localUri);
+              return { ...message, mediaUrl: info.exists ? localUri : null };
+            }),
+          );
           persistedMessages = restoredMessages;
           setMessages(restoredMessages);
           hasRestoredRoomDataRef.current = true;
           setLoading(false);
           for (const message of restoredMessages) {
             if (!message.viewOnce) {
-              void cacheRecord(currentUserId, messageNamespace, message.id, message, { serverUpdatedAt: message.createdAt, syncState: message.isOptimistic ? "pending" : "synced" }).catch(() => undefined);
+              void cacheRecord(
+                currentUserId,
+                messageNamespace,
+                message.id,
+                message,
+                {
+                  serverUpdatedAt: message.createdAt,
+                  syncState: message.isOptimistic ? "pending" : "synced",
+                },
+              ).catch(() => undefined);
             }
           }
         }
@@ -5829,9 +7176,14 @@ export default function RoomChatScreen() {
           setLoading(false);
           return;
         }
-        throw new Error("This room has not been saved on this device yet. Connect to the internet to load it for offline use.");
+        throw new Error(
+          "This room has not been saved on this device yet. Connect to the internet to load it for offline use.",
+        );
       }
-      const syncCheckpoint = await getSyncCheckpoint(currentUserId, messageNamespace).catch(() => null);
+      const syncCheckpoint = await getSyncCheckpoint(
+        currentUserId,
+        messageNamespace,
+      ).catch(() => null);
       const cachedRoom = roomScreenCache.get(roomId);
       if (cachedRoom) {
         setRoom(cachedRoom.room);
@@ -5841,7 +7193,17 @@ export default function RoomChatScreen() {
         setParticipantCount(cachedRoom.participantCount);
         // Do not trust a cached membership flag for access-sensitive controls.
         // The current account's membership is revalidated from Supabase below.
-        setMessages(cachedRoom.messages.map((message) => ({ ...message, mediaUrl: message.viewOnce ? null : (message.mediaUrl?.startsWith("file://") || message.mediaUrl?.startsWith("content://") ? message.mediaUrl : null) })));
+        setMessages(
+          cachedRoom.messages.map((message) => ({
+            ...message,
+            mediaUrl: message.viewOnce
+              ? null
+              : message.mediaUrl?.startsWith("file://") ||
+                  message.mediaUrl?.startsWith("content://")
+                ? message.mediaUrl
+                : null,
+          })),
+        );
         setLoading(false);
       }
 
@@ -5876,11 +7238,21 @@ export default function RoomChatScreen() {
           .or("status.is.null,status.in.(active,muted)"),
 
         (() => {
-          let query: any = supabase.from("room_messages").select("*").eq("room_id", roomId);
-          const lastSyncedCachedAt = [...persistedMessages].reverse().find((message) => !message.isOptimistic)?.createdAt;
+          let query: any = supabase
+            .from("room_messages")
+            .select("*")
+            .eq("room_id", roomId);
+          const lastSyncedCachedAt = [...persistedMessages]
+            .reverse()
+            .find((message) => !message.isOptimistic)?.createdAt;
           const latestCachedAt = syncCheckpoint?.cursor || lastSyncedCachedAt;
           if (latestCachedAt) query = query.gte("created_at", latestCachedAt);
-          return query.order("created_at", { ascending: true }).limit(MAX_MESSAGES);
+          // A first-time room open must load the newest window, not the
+          // oldest rows. Incremental refreshes continue forward from the
+          // saved cursor in ascending order.
+          return query
+            .order("created_at", { ascending: Boolean(latestCachedAt) })
+            .limit(MAX_MESSAGES);
         })(),
 
         (supabase as any)
@@ -5984,8 +7356,9 @@ export default function RoomChatScreen() {
         const createdAt = Date.parse(String(row.created_at || ""));
         return Number.isFinite(createdAt) && createdAt >= cutoffTime;
       };
-      const recentRows = ((messagesResult.data || []) as Record<string, any>[])
-        .filter(withinMemberHistory);
+      const recentRows = (
+        (messagesResult.data || []) as Record<string, any>[]
+      ).filter(withinMemberHistory);
       const rowsById = new Map<string, Record<string, any>>(
         recentRows.map((row) => [String(row.id), row]),
       );
@@ -6003,13 +7376,25 @@ export default function RoomChatScreen() {
         }
       }
       const rows = Array.from(rowsById.values())
-        .filter((row) => !(row.attachment_metadata?.systemEvent === "member_joined" && String(row.sender_id || "") === currentUserId))
-        .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+        .filter(
+          (row) =>
+            !(
+              row.attachment_metadata?.systemEvent === "member_joined" &&
+              String(row.sender_id || "") === currentUserId
+            ),
+        )
+        .sort((a, b) =>
+          String(a.created_at || "").localeCompare(String(b.created_at || "")),
+        );
 
-      const senderIds = [...new Set([
-        ...rows.map((row) => String(row.sender_id || "")),
-        ...persistedMessages.map((message) => message.senderId),
-      ].filter(Boolean))];
+      const senderIds = [
+        ...new Set(
+          [
+            ...rows.map((row) => String(row.sender_id || "")),
+            ...persistedMessages.map((message) => message.senderId),
+          ].filter(Boolean),
+        ),
+      ];
 
       const roomMemberIds = (roomMembersResult.data || [])
         .map((row: any) => String(row.user_id || ""))
@@ -6029,13 +7414,15 @@ export default function RoomChatScreen() {
         .map((row) => mapRow(row, currentUserId));
       const messagesById = new Map<string, ChatMessage>(
         persistedMessages
-          .filter((message) =>
-            (!cutoffTime || Date.parse(message.createdAt) >= cutoffTime) &&
-            !realtimeDeletedMessageIdsRef.current.has(message.id),
+          .filter(
+            (message) =>
+              (!cutoffTime || Date.parse(message.createdAt) >= cutoffTime) &&
+              !realtimeDeletedMessageIdsRef.current.has(message.id),
           )
           .map((message) => [message.id, message]),
       );
-      for (const message of fetchedMessages) messagesById.set(message.id, message);
+      for (const message of fetchedMessages)
+        messagesById.set(message.id, message);
       // Prefer the latest Realtime version if an INSERT/UPDATE arrived while
       // the database query (or a later refresh) was still in progress.
       for (const [
@@ -6119,17 +7506,30 @@ export default function RoomChatScreen() {
           setUserMessageReactions(normalizedReactions.mine);
         }
         if (!receiptResult.error) {
-          const readByMe = new Set((receiptResult.data || [])
-            .filter((row: any) => String(row.user_id) === currentUserId && Boolean(row.read_at))
-            .map((row: any) => String(row.message_id)));
-          const firstUnread = messagesWithViewState.find((message) =>
-            message.senderId !== currentUserId && !message.isOptimistic && !readByMe.has(message.id),
+          const readByMe = new Set(
+            (receiptResult.data || [])
+              .filter(
+                (row: any) =>
+                  String(row.user_id) === currentUserId && Boolean(row.read_at),
+              )
+              .map((row: any) => String(row.message_id)),
+          );
+          const firstUnread = messagesWithViewState.find(
+            (message) =>
+              message.senderId !== currentUserId &&
+              !message.isOptimistic &&
+              !readByMe.has(message.id),
           );
           setUnreadMessageId(firstUnread?.id || null);
           initialScrollDoneRef.current = false;
           const seen: Record<string, Set<string>> = {};
           const delivered: Record<string, Set<string>> = {};
-          for (const row of (receiptResult.data || []) as any[]) {
+          for (const row of (receiptResult.data || []) as Array<{
+            user_id?: string | null;
+            message_id?: string | null;
+            delivered_at?: string | null;
+            read_at?: string | null;
+          }>) {
             if (String(row.user_id) === currentUserId) continue;
             const messageId = String(row.message_id || "");
             if (!messageId) continue;
@@ -6172,11 +7572,16 @@ export default function RoomChatScreen() {
               onConflict: "message_id,user_id",
               ignoreDuplicates: true,
             });
-          if (receiptWriteError)
+          if (receiptWriteError) {
             console.warn(
               "Unable to save room delivery receipts:",
               receiptWriteError.message,
             );
+          } else {
+            broadcastRoomReceiptChanges(
+              receiptRows.map((row) => row.message_id),
+            );
+          }
         }
       }
       const latestCacheMessagesById = new Map<string, ChatMessage>(
@@ -6213,19 +7618,38 @@ export default function RoomChatScreen() {
         room: roomData,
         roomName: getRoomName(roomData),
         roomDescription: getRoomDescription(roomData),
-        participantCount: Number.isFinite(publicParticipantTotal) ? publicParticipantTotal : 0,
+        participantCount: Number.isFinite(publicParticipantTotal)
+          ? publicParticipantTotal
+          : 0,
         isMember: Boolean(membershipResult.data) || isRoomCreator,
-        isRoomAdmin: isRoomCreator || ["admin", "moderator", "owner"].includes(String((membershipResult.data as any)?.role || "")),
+        isRoomAdmin:
+          isRoomCreator ||
+          ["admin", "moderator", "owner"].includes(
+            String((membershipResult.data as any)?.role || ""),
+          ),
         historyCutoffAt: historyCutoff,
         imageUrl: directRoomImage,
       };
-      void cacheRecord(currentUserId, `room_meta:${roomId}`, "meta", roomMetaSnapshot).catch(() => undefined);
-      const latestServerMessageAt = (messagesResult.data || []).reduce((latest: string | null, row: any) => {
-        const value = typeof row.created_at === "string" ? row.created_at : null;
-        return value && (!latest || value > latest) ? value : latest;
-      }, syncCheckpoint?.cursor || null);
+      void cacheRecord(
+        currentUserId,
+        `room_meta:${roomId}`,
+        "meta",
+        roomMetaSnapshot,
+      ).catch(() => undefined);
+      const latestServerMessageAt = (messagesResult.data || []).reduce(
+        (latest: string | null, row: any) => {
+          const value =
+            typeof row.created_at === "string" ? row.created_at : null;
+          return value && (!latest || value > latest) ? value : latest;
+        },
+        syncCheckpoint?.cursor || null,
+      );
       if (latestServerMessageAt) {
-        void saveSyncCheckpoint(currentUserId, messageNamespace, latestServerMessageAt).catch(() => undefined);
+        void saveSyncCheckpoint(
+          currentUserId,
+          messageNamespace,
+          latestServerMessageAt,
+        ).catch(() => undefined);
       }
       hasRestoredRoomDataRef.current = true;
 
@@ -6337,6 +7761,7 @@ export default function RoomChatScreen() {
       void hydrateImageMessages(basicMessages);
     },
     [
+      broadcastRoomReceiptChanges,
       hydrateImageMessages,
       hydrateProfileAvatars,
       loadProfiles,
@@ -6346,6 +7771,500 @@ export default function RoomChatScreen() {
       roomId,
     ],
   );
+
+  /* ------------------------------------------------------------------------ */
+  /* Live reconciliation + room reply/mention highlights                      */
+  /* ------------------------------------------------------------------------ */
+
+  const refreshRoomLiveState = useCallback(
+    async (specificMessageId?: string) => {
+      const currentUserId = userIdRef.current;
+      if (!roomId || !currentUserId) return;
+
+      const networkState = await getOfflineNetworkState().catch(() => ({
+        isOnline: false,
+      }));
+      if (!networkState.isOnline) return;
+
+      const localMessages = messagesRef.current;
+      // During initial loading the membership history boundary may not have
+      // been resolved yet. Wait for loadRoom before running a broad fallback
+      // query, so messages from before joining are never exposed accidentally.
+      if (loading && !specificMessageId) return;
+
+      const newestCreatedAt = localMessages
+        .filter((message) => !message.isOptimistic)
+        .reduce<number>((latest, message) => {
+          const value = Date.parse(message.createdAt || "");
+          return Number.isFinite(value) ? Math.max(latest, value) : latest;
+        }, 0);
+      const historyCutoffTime = historyCutoffAt
+        ? Date.parse(historyCutoffAt)
+        : 0;
+      const historyCutoffIso =
+        Number.isFinite(historyCutoffTime) && historyCutoffTime > 0
+          ? new Date(historyCutoffTime).toISOString()
+          : null;
+      const initialWindow = !specificMessageId && newestCreatedAt <= 0;
+
+      let messageQuery: any = (supabase as any)
+        .from("room_messages")
+        .select("*")
+        .eq("room_id", roomId)
+        .is("deleted_at", null);
+
+      if (specificMessageId) {
+        messageQuery = messageQuery.eq("id", specificMessageId);
+      } else if (newestCreatedAt > 0) {
+        // Overlap the latest row by four seconds so equal timestamps and
+        // just-committed rows are not skipped by the fallback poll.
+        const overlapTime = Math.max(0, newestCreatedAt - 4000);
+        const safeFrom =
+          historyCutoffTime > 0
+            ? Math.max(overlapTime, historyCutoffTime)
+            : overlapTime;
+        messageQuery = messageQuery.gte(
+          "created_at",
+          new Date(safeFrom).toISOString(),
+        );
+      } else if (historyCutoffIso) {
+        messageQuery = messageQuery.gte("created_at", historyCutoffIso);
+      }
+
+      const { data: latestRows, error: messageError } = await messageQuery
+        .order("created_at", { ascending: !initialWindow })
+        .limit(
+          specificMessageId ? 1 : newestCreatedAt > 0 ? 100 : MAX_MESSAGES,
+        );
+
+      if (messageError) throw messageError;
+
+      const incomingMessages: ChatMessage[] = (
+        (latestRows || []) as Record<string, any>[]
+      )
+        .filter((row: Record<string, any>) => {
+          const createdAt = Date.parse(String(row.created_at || ""));
+          const withinHistory =
+            !historyCutoffTime ||
+            (Number.isFinite(createdAt) && createdAt >= historyCutoffTime);
+          return (
+            withinHistory &&
+            !realtimeDeletedMessageIdsRef.current.has(String(row.id || ""))
+          );
+        })
+        .sort((a: Record<string, any>, b: Record<string, any>) =>
+          String(a.created_at || "").localeCompare(String(b.created_at || "")),
+        )
+        .map((row: Record<string, any>) => mapRow(row, currentUserId));
+
+      if (incomingMessages.length) {
+        for (const incoming of incomingMessages) {
+          realtimeMessageBufferRef.current.set(incoming.id, incoming);
+          cacheRoomChatMessage(roomId, incoming);
+        }
+        setMessages((current: ChatMessage[]) =>
+          incomingMessages.reduce(
+            (merged: ChatMessage[], incoming: ChatMessage) =>
+              mergeRoomChatMessage(merged, incoming),
+            current,
+          ),
+        );
+
+        const deliveredRows: Array<{
+          room_id: string;
+          message_id: string;
+          user_id: string;
+          delivered_at: string;
+        }> = incomingMessages
+          .filter(
+            (message: ChatMessage) =>
+              message.senderId !== currentUserId && !message.viewOnce,
+          )
+          .map((message: ChatMessage) => ({
+            room_id: roomId,
+            message_id: message.id,
+            user_id: currentUserId,
+            delivered_at: new Date().toISOString(),
+          }));
+        if (deliveredRows.length) {
+          const { error: receiptError } = await (supabase as any)
+            .from("room_message_receipts")
+            .upsert(deliveredRows, {
+              onConflict: "message_id,user_id",
+              ignoreDuplicates: true,
+            });
+          if (receiptError) {
+            console.warn(
+              "[1Go Room Chat] Delivery receipt reconciliation failed:",
+              receiptError.message,
+            );
+          } else {
+            broadcastRoomReceiptChanges(
+              deliveredRows.map(
+                (row: { message_id: string }) => row.message_id,
+              ),
+            );
+          }
+        }
+
+        const senderIds: string[] = Array.from(
+          new Set<string>(
+            incomingMessages.map((message: ChatMessage) => message.senderId),
+          ),
+        );
+        if (senderIds.length) {
+          void loadProfiles(senderIds)
+            .then(() => {
+              if (!mountedRef.current) return;
+              const updated: ChatMessage[] = incomingMessages.map(
+                (message: ChatMessage) => {
+                  const profile = profileCacheRef.current[message.senderId];
+                  return {
+                    ...message,
+                    senderName: message.isAnonymous
+                      ? message.senderId === currentUserId
+                        ? "You"
+                        : "Anonymous"
+                      : message.senderId === currentUserId
+                        ? "You"
+                        : getProfileName(profile),
+                    senderUsername:
+                      message.isAnonymous || message.senderId === currentUserId
+                        ? null
+                        : getProfileUsername(profile),
+                    senderAvatar: message.isAnonymous
+                      ? null
+                      : getProfileAvatar(profile),
+                  };
+                },
+              );
+              setMessages((current: ChatMessage[]) =>
+                updated.reduce(
+                  (merged: ChatMessage[], incoming: ChatMessage) =>
+                    mergeRoomChatMessage(merged, incoming),
+                  current,
+                ),
+              );
+            })
+            .catch(() => undefined);
+        }
+
+        const mediaMessages: ChatMessage[] = incomingMessages.filter(
+          (message: ChatMessage) =>
+            ["image", "video", "audio"].includes(message.messageType) ||
+            message.attachmentKind === "document",
+        );
+        if (mediaMessages.length) void hydrateImageMessages(mediaMessages);
+
+        if (
+          isNearBottomRef.current &&
+          incomingMessages.some(
+            (message: ChatMessage) => message.senderId !== currentUserId,
+          )
+        ) {
+          setTimeout(
+            () => listRef.current?.scrollToEnd({ animated: true }),
+            50,
+          );
+        }
+      }
+
+      const messageIds: string[] = Array.from(
+        new Set<string>([
+          ...localMessages.map((message: ChatMessage) => message.id),
+          ...incomingMessages.map((message: ChatMessage) => message.id),
+        ]),
+      )
+        .filter((id: string) => id.length > 0 && !id.startsWith("optimistic-"))
+        .slice(-MAX_MESSAGES);
+
+      if (!messageIds.length) return;
+
+      const [reactionResult, receiptResult] = await Promise.all([
+        (supabase as any)
+          .from("room_message_reactions")
+          .select("message_id,user_id,reaction")
+          .eq("room_id", roomId)
+          .in("message_id", messageIds),
+        (supabase as any)
+          .from("room_message_receipts")
+          .select("message_id,user_id,delivered_at,read_at")
+          .eq("room_id", roomId)
+          .in("message_id", messageIds),
+      ]);
+
+      if (!reactionResult.error) {
+        const normalized = buildRoomReactionState(
+          reactionResult.data || [],
+          currentUserId,
+        );
+        setMessageReactions(normalized.summaryForUi);
+        setUserMessageReactions(normalized.mine);
+      }
+
+      if (!receiptResult.error) {
+        const seen: Record<string, Set<string>> = {};
+        const delivered: Record<string, Set<string>> = {};
+        for (const row of (receiptResult.data || []) as Array<{
+          user_id?: string | null;
+          message_id?: string | null;
+          delivered_at?: string | null;
+          read_at?: string | null;
+        }>) {
+          if (String(row.user_id) === currentUserId) continue;
+          const messageId = String(row.message_id || "");
+          if (!messageId) continue;
+          if (row.delivered_at) {
+            delivered[messageId] ??= new Set<string>();
+            delivered[messageId].add(String(row.user_id));
+          }
+          if (row.read_at) {
+            seen[messageId] ??= new Set<string>();
+            seen[messageId].add(String(row.user_id));
+          }
+        }
+        const readCounts: Record<string, number> = {};
+        const deliveredCounts: Record<string, number> = {};
+        Object.entries(seen).forEach(([id, users]) => {
+          readCounts[id] = users.size;
+        });
+        Object.entries(delivered).forEach(([id, users]) => {
+          deliveredCounts[id] = users.size;
+        });
+        setMessageReadBy(readCounts);
+        setMessageDeliveredTo(deliveredCounts);
+      }
+    },
+    [
+      broadcastRoomReceiptChanges,
+      historyCutoffAt,
+      hydrateImageMessages,
+      loadProfiles,
+      loading,
+      mapRow,
+      roomId,
+    ],
+  );
+
+  const loadRoomHighlights = useCallback(async () => {
+    const currentUserId = userIdRef.current;
+    if (!currentUserId || !roomId) return [];
+
+    let notificationItems: RoomHighlightNotification[] = [];
+    const { data, error } = await (supabase as any)
+      .from("notifications")
+      .select("id,room_id,room_message_id,type,created_at,read_at")
+      .eq("user_id", currentUserId)
+      .eq("room_id", roomId)
+      .in("type", ["reply", "mention"])
+      .is("read_at", null)
+      .not("room_message_id", "is", null)
+      .order("created_at", { ascending: false })
+      .limit(100);
+
+    if (error) {
+      if (!roomHighlightSchemaWarningRef.current) {
+        roomHighlightSchemaWarningRef.current = true;
+        console.warn(
+          "[1Go Room Chat] Reply/mention links require the room reply notification migration:",
+          error.message,
+        );
+      }
+    } else {
+      roomHighlightSchemaWarningRef.current = false;
+      const cutoffTime = historyCutoffAt ? Date.parse(historyCutoffAt) : 0;
+      notificationItems = (data || [])
+        .filter((row: Record<string, any>) => {
+          if (!row.room_message_id) return false;
+          if (!cutoffTime) return true;
+          const createdAt = Date.parse(String(row.created_at || ""));
+          return Number.isFinite(createdAt) && createdAt >= cutoffTime;
+        })
+        .map((row: Record<string, any>) => ({
+          id: String(row.id),
+          messageId: String(row.room_message_id),
+          kind:
+            String(row.type) === "mention"
+              ? ("mention" as const)
+              : ("reply" as const),
+          createdAt: String(row.created_at || ""),
+        }));
+    }
+
+    // Derive recent highlights from message metadata as a fallback for older
+    // notifications or before the room-message link migration is installed.
+    const cachedMessages = messagesRef.current;
+    const ownMessageIds = new Set(
+      cachedMessages
+        .filter((message) => message.senderId === currentUserId)
+        .map((message) => message.id),
+    );
+    const derivedItems: RoomHighlightNotification[] = [];
+    for (const message of cachedMessages) {
+      if (
+        message.senderId === currentUserId ||
+        message.deletedAt ||
+        message.viewOnce ||
+        dismissedDerivedHighlightsRef.current.has(message.id)
+      )
+        continue;
+      const kind =
+        message.replyToId && ownMessageIds.has(message.replyToId)
+          ? "reply"
+          : message.mentions?.some(
+                (mention) => mention.userId === currentUserId,
+              )
+            ? "mention"
+            : null;
+      if (!kind) continue;
+      derivedItems.push({
+        id: `derived-${kind}-${message.id}`,
+        messageId: message.id,
+        kind,
+        createdAt: message.createdAt,
+        derived: true,
+      });
+    }
+
+    const unique = new Map<string, RoomHighlightNotification>();
+    for (const item of [...notificationItems, ...derivedItems]) {
+      const existing = unique.get(item.messageId);
+      if (!existing || (existing.kind === "mention" && item.kind === "reply")) {
+        unique.set(item.messageId, item);
+      }
+    }
+    const sorted = [...unique.values()].sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt),
+    );
+    setRoomHighlights(sorted);
+    return sorted;
+  }, [historyCutoffAt, roomId]);
+
+  const ensureRoomMessageLoaded = useCallback(
+    async (messageId: string): Promise<boolean> => {
+      if (!messageId || !roomId) return false;
+      if (messagesRef.current.some((message) => message.id === messageId))
+        return true;
+
+      const currentUserId = userIdRef.current;
+      if (!currentUserId) return false;
+      const cutoffTime = historyCutoffAt ? Date.parse(historyCutoffAt) : 0;
+      let messageQuery: any = (supabase as any)
+        .from("room_messages")
+        .select("*")
+        .eq("room_id", roomId)
+        .eq("id", messageId);
+      if (cutoffTime > 0)
+        messageQuery = messageQuery.gte(
+          "created_at",
+          new Date(cutoffTime).toISOString(),
+        );
+      const { data, error } = await messageQuery.maybeSingle();
+      if (error) throw error;
+      if (!data) return false;
+
+      const senderId = String(data.sender_id || "");
+      if (senderId) await loadProfiles([senderId]);
+      const incoming = mapRow(data as Record<string, any>, currentUserId);
+      if (incoming.deletedAt || incoming.viewOnce) return false;
+      setMessages((current) => mergeRoomChatMessage(current, incoming));
+      return true;
+    },
+    [historyCutoffAt, loadProfiles, mapRow, roomId],
+  );
+
+  useEffect(() => {
+    if (
+      !requestedMessageId ||
+      loading ||
+      requestedMessageHandledRef.current === requestedMessageId
+    )
+      return;
+
+    requestedMessageHandledRef.current = requestedMessageId;
+    let active = true;
+    void ensureRoomMessageLoaded(requestedMessageId)
+      .then((available) => {
+        if (active && available) setPendingJumpMessageId(requestedMessageId);
+      })
+      .catch((error: any) => {
+        console.warn(
+          "[1Go Room Chat] Could not load linked room message:",
+          error?.message || error,
+        );
+      });
+    return () => {
+      active = false;
+    };
+  }, [ensureRoomMessageLoaded, loading, requestedMessageId]);
+
+  useEffect(() => {
+    if (!pendingJumpMessageId) return;
+    const exists = timelineItems.some(
+      (entry) =>
+        entry.kind === "message" && entry.message.id === pendingJumpMessageId,
+    );
+    if (!exists) return;
+    const timer = setTimeout(() => {
+      jumpToMessage(pendingJumpMessageId);
+      setPendingJumpMessageId(null);
+    }, 160);
+    return () => clearTimeout(timer);
+  }, [jumpToMessage, pendingJumpMessageId, timelineItems]);
+
+  const markRoomHighlightRead = useCallback(
+    async (highlight: RoomHighlightNotification) => {
+      const currentUserId = userIdRef.current;
+      setRoomHighlights((current) =>
+        current.filter((item) => item.id !== highlight.id),
+      );
+      if (highlight.derived) {
+        dismissedDerivedHighlightsRef.current.add(highlight.messageId);
+        return;
+      }
+      if (!currentUserId) return;
+      const { error } = await (supabase as any)
+        .from("notifications")
+        .update({ read_at: new Date().toISOString() })
+        .eq("user_id", currentUserId)
+        .eq("room_id", roomId)
+        .eq("room_message_id", highlight.messageId)
+        .is("read_at", null);
+      if (error) {
+        console.warn(
+          "[1Go Room Chat] Could not mark room highlight as read:",
+          error.message,
+        );
+      }
+    },
+    [roomId],
+  );
+
+  const jumpToNextRoomHighlight = useCallback(async () => {
+    const highlight = roomHighlightsRef.current[0];
+    if (!highlight || highlightNavigationBusy) return;
+    setHighlightNavigationBusy(true);
+    try {
+      const available = await ensureRoomMessageLoaded(highlight.messageId);
+      if (!available) {
+        Alert.alert(
+          "Message unavailable",
+          "This highlighted message is no longer available in this room.",
+        );
+        await markRoomHighlightRead(highlight);
+        return;
+      }
+      setPendingJumpMessageId(highlight.messageId);
+      await markRoomHighlightRead(highlight);
+    } catch (error: any) {
+      Alert.alert(
+        "Unable to open message",
+        error?.message || "Please try again.",
+      );
+    } finally {
+      setHighlightNavigationBusy(false);
+    }
+  }, [ensureRoomMessageLoaded, highlightNavigationBusy, markRoomHighlightRead]);
 
   /* ------------------------------------------------------------------------ */
   /* Realtime                                                                  */
@@ -6476,6 +8395,74 @@ export default function RoomChatScreen() {
         }
       })
       .on(
+        "broadcast",
+        { event: "room_message_created" },
+        ({ payload }: { payload?: any }) => {
+          if (payload?.room_id && String(payload.room_id) !== roomId) return;
+          const messageId =
+            typeof payload?.message_id === "string"
+              ? payload.message_id
+              : undefined;
+          void refreshRoomLiveState(messageId).catch((syncError) =>
+            console.warn(
+              "[1Go Room Chat] Broadcast message refresh failed:",
+              syncError,
+            ),
+          );
+        },
+      )
+      .on(
+        "broadcast",
+        { event: "room_message_reaction_changed" },
+        async ({ payload }: { payload?: any }) => {
+          if (payload?.room_id && String(payload.room_id) !== roomId) return;
+          const currentUserId = userIdRef.current;
+          let reactionQuery: any = (supabase as any)
+            .from("room_message_reactions")
+            .select("message_id,user_id,reaction")
+            .eq("room_id", roomId);
+          if (payload?.message_id)
+            reactionQuery = reactionQuery.eq(
+              "message_id",
+              String(payload.message_id),
+            );
+          const { data, error } = await reactionQuery;
+          if (error) {
+            console.warn(
+              "[1Go Room Chat] Broadcast reaction refresh failed:",
+              error.message,
+            );
+            return;
+          }
+          const normalized = buildRoomReactionState(data || [], currentUserId);
+          setMessageReactions((current) => {
+            if (!payload?.message_id) return normalized.summaryForUi;
+            const next = { ...current };
+            delete next[String(payload.message_id)];
+            return { ...next, ...normalized.summaryForUi };
+          });
+          setUserMessageReactions((current) => {
+            if (!payload?.message_id) return normalized.mine;
+            const next = { ...current };
+            delete next[String(payload.message_id)];
+            return { ...next, ...normalized.mine };
+          });
+        },
+      )
+      .on(
+        "broadcast",
+        { event: "room_message_receipt_changed" },
+        ({ payload }: { payload?: any }) => {
+          if (payload?.room_id && String(payload.room_id) !== roomId) return;
+          void refreshRoomLiveState().catch((receiptError) =>
+            console.warn(
+              "[1Go Room Chat] Receipt broadcast refresh failed:",
+              receiptError,
+            ),
+          );
+        },
+      )
+      .on(
         "postgres_changes",
         {
           event: "UPDATE",
@@ -6503,7 +8490,11 @@ export default function RoomChatScreen() {
             if (!currentUserId) return;
 
             const row = payload.new as Record<string, any>;
-            if (row.attachment_metadata?.systemEvent === "member_joined" && String(row.sender_id || "") === currentUserId) return;
+            if (
+              row.attachment_metadata?.systemEvent === "member_joined" &&
+              String(row.sender_id || "") === currentUserId
+            )
+              return;
             const messageId = String(row.id || "");
             if (
               !messageId ||
@@ -6630,11 +8621,14 @@ export default function RoomChatScreen() {
                   { onConflict: "message_id,user_id", ignoreDuplicates: true },
                 )
                 .then((result: { error: { message: string } | null }) => {
-                  if (result.error)
+                  if (result.error) {
                     console.warn(
                       "Unable to mark room message as delivered:",
                       result.error.message,
                     );
+                  } else {
+                    broadcastRoomReceiptChanges([incoming.id]);
+                  }
                 });
             }
 
@@ -6894,7 +8888,10 @@ export default function RoomChatScreen() {
             .select("message_id,user_id,reaction")
             .eq("room_id", roomId);
           if (error) return;
-          const normalizedReactions = buildRoomReactionState(data || [], currentUserId);
+          const normalizedReactions = buildRoomReactionState(
+            data || [],
+            currentUserId,
+          );
           setMessageReactions(normalizedReactions.summaryForUi);
           setUserMessageReactions(normalizedReactions.mine);
         },
@@ -6943,55 +8940,99 @@ export default function RoomChatScreen() {
       )
       .subscribe((status, error) => {
         if (status === "SUBSCRIBED") {
+          realtimeReconnectAttemptRef.current = 0;
           console.info(
             `[1Go Room Chat] Realtime connected for room ${roomId}.`,
           );
-          if (typingStopTimeoutRef.current) {
+          void refreshRoomLiveState().catch((syncError) =>
+            console.warn(
+              "[1Go Room Chat] Initial live reconciliation failed:",
+              syncError,
+            ),
+          );
+          void loadRoomHighlights().catch((syncError) =>
+            console.warn(
+              "[1Go Room Chat] Reply/mention refresh failed:",
+              syncError,
+            ),
+          );
+          if (typingStopTimeoutRef.current)
             broadcastRoomActivity("typing", true);
-          }
-          if (recordingPresenceHeartbeatRef.current) {
+          if (recordingPresenceHeartbeatRef.current)
             broadcastRoomActivity("recording", true);
-          }
           return;
         }
-        if (status === "CLOSED") {
-          // Route cleanup, room switches and explicit channel replacement all
-          // close the old channel normally. Ignore those closures. If the
-          // currently-owned channel closes while this screen is active, retry
-          // the subscription without flooding the console with warnings.
-          if (!mountedRef.current || channelRef.current !== channel) return;
-          console.info(`[1Go Room Chat] Realtime channel closed for room ${roomId}; reconnecting.`);
-          if (realtimeReconnectTimeoutRef.current) clearTimeout(realtimeReconnectTimeoutRef.current);
+
+        if (!mountedRef.current || channelRef.current !== channel) return;
+        if (
+          status === "CHANNEL_ERROR" ||
+          status === "TIMED_OUT" ||
+          status === "CLOSED"
+        ) {
+          if (status !== "CLOSED") {
+            console.warn(
+              `[1Go Room Chat] Realtime ${status.toLowerCase()} for room ${roomId}.`,
+              error?.message || error || "No additional error details.",
+            );
+          }
+          if (realtimeReconnectTimeoutRef.current) return;
+
+          const attempt = Math.min(realtimeReconnectAttemptRef.current, 5);
+          realtimeReconnectAttemptRef.current += 1;
+          const delayMs = Math.min(20000, 1000 * 2 ** attempt);
           realtimeReconnectTimeoutRef.current = setTimeout(() => {
             realtimeReconnectTimeoutRef.current = null;
             if (mountedRef.current && channelRef.current === channel) {
               restartRealtimeRef.current?.();
             }
-          }, 900);
-          return;
-        }
-        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-          console.warn(
-            `[1Go Room Chat] Realtime ${status.toLowerCase()} for room ${roomId}.`,
-            error?.message || error || "No additional error details.",
-          );
+          }, delayMs);
         }
       });
 
     channelRef.current = channel;
   }, [
     broadcastRoomActivity,
+    broadcastRoomReceiptChanges,
     hydrateImageMessages,
     hydrateProfileAvatars,
     loadProfiles,
+    loadRoomHighlights,
     mapRow,
+    refreshRoomLiveState,
     roomId,
   ]);
+
+  const broadcastRoomMessageCreated = useCallback(
+    (messageId: string) => {
+      const currentUserId = userIdRef.current;
+      const channel = channelRef.current;
+      if (!messageId || !currentUserId || !channel) return;
+      void channel
+        .send({
+          type: "broadcast",
+          event: "room_message_created",
+          payload: {
+            room_id: roomId,
+            message_id: messageId,
+            sender_id: currentUserId,
+            sent_at: Date.now(),
+          },
+        })
+        .catch((error: unknown) => {
+          console.warn(
+            "[1Go Room Chat] Message-created broadcast failed:",
+            error,
+          );
+        });
+    },
+    [roomId],
+  );
 
   useEffect(() => {
     restartRealtimeRef.current = startRealtime;
     return () => {
-      if (restartRealtimeRef.current === startRealtime) restartRealtimeRef.current = null;
+      if (restartRealtimeRef.current === startRealtime)
+        restartRealtimeRef.current = null;
     };
   }, [startRealtime]);
 
@@ -7070,7 +9111,9 @@ export default function RoomChatScreen() {
           if (hasRestoredRoomDataRef.current) {
             setErrorMessage("");
           } else {
-            setErrorMessage(error?.message || "Unable to open this room right now.");
+            setErrorMessage(
+              error?.message || "Unable to open this room right now.",
+            );
           }
           setLoading(false);
         }
@@ -7124,10 +9167,18 @@ export default function RoomChatScreen() {
       const currentUserId = userIdRef.current;
       if (state.isOnline && currentUserId && roomId) {
         void runOfflineSyncCycle(currentUserId)
-          .catch((syncError) => console.warn("[1Go Offline] Room outbox retry deferred:", syncError))
+          .catch((syncError) =>
+            console.warn(
+              "[1Go Offline] Room outbox retry deferred:",
+              syncError,
+            ),
+          )
           .finally(() => {
             void loadRoom(currentUserId).catch((error: any) => {
-              console.warn("[1Go Offline] Room reconnect refresh deferred:", error?.message || error);
+              console.warn(
+                "[1Go Offline] Room reconnect refresh deferred:",
+                error?.message || error,
+              );
             });
           });
       }
@@ -7136,22 +9187,60 @@ export default function RoomChatScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      let focused = true;
       void loadTimeFormatPreference();
+
+      const currentUserId = userIdRef.current;
       if (!firstChatFocusRef.current) {
         firstChatFocusRef.current = true;
-        return;
+      } else if (currentUserId) {
+        void loadRoom(currentUserId)
+          .then(() => loadRoomActivities())
+          .catch((error: any) => {
+            console.warn(
+              "[1Go Room Chat] Could not refresh room settings on return:",
+              error?.message || error,
+            );
+          });
       }
-      const currentUserId = userIdRef.current;
-      if (!currentUserId) return;
-      void loadRoom(currentUserId)
-        .then(() => loadRoomActivities())
-        .catch((error: any) => {
+
+      if (currentUserId) {
+        void refreshRoomLiveState().catch((error) =>
+          console.warn("[1Go Room Chat] Focus live refresh failed:", error),
+        );
+        void loadRoomHighlights().catch((error) =>
           console.warn(
-            "[1Go Room Chat] Could not refresh room settings on return:",
-            error?.message || error,
-          );
-        });
-    }, [loadRoom, loadRoomActivities, loadTimeFormatPreference]),
+            "[1Go Room Chat] Focus highlight refresh failed:",
+            error,
+          ),
+        );
+      }
+
+      // Postgres changes are the primary delivery path. This short, scoped
+      // reconciliation is a fallback for mobile transport interruptions and
+      // missed reaction / receipt events; it does not reload the whole screen.
+      const liveInterval = setInterval(() => {
+        if (!focused || !userIdRef.current) return;
+        void refreshRoomLiveState().catch((error) =>
+          console.warn(
+            "[1Go Room Chat] Live reconciliation will retry:",
+            error,
+          ),
+        );
+        void loadRoomHighlights().catch(() => undefined);
+      }, 4000);
+
+      return () => {
+        focused = false;
+        clearInterval(liveInterval);
+      };
+    }, [
+      loadRoom,
+      loadRoomActivities,
+      loadTimeFormatPreference,
+      loadRoomHighlights,
+      refreshRoomLiveState,
+    ]),
   );
 
   // Keep the LIVE badge in sync with the same 5-minute / 1-minute activity
@@ -7352,7 +9441,10 @@ export default function RoomChatScreen() {
 
   const handleParticipantAvatarPreviewPress = useCallback(
     (_participantId: string, avatarUrl: string | null, name: string) => {
-      setParticipantAvatarPreview({ name: name || "Participant", uri: avatarUrl || null });
+      setParticipantAvatarPreview({
+        name: name || "Participant",
+        uri: avatarUrl || null,
+      });
     },
     [],
   );
@@ -7517,7 +9609,8 @@ export default function RoomChatScreen() {
         !currentUserId ||
         message.isOptimistic ||
         message.messageType === "admin_deleted"
-      ) return;
+      )
+        return;
 
       setSelectedMessage(null);
       try {
@@ -7529,7 +9622,10 @@ export default function RoomChatScreen() {
           .eq("room_id", roomId);
         if (lookupError) throw lookupError;
 
-        const existing = (existingRows || []) as Array<{ id: string; reaction: string }>;
+        const existing = (existingRows || []) as Array<{
+          id: string;
+          reaction: string;
+        }>;
         const currentReaction = existing[0]?.reaction || null;
         const isTogglingOff = currentReaction === reaction;
 
@@ -7556,11 +9652,36 @@ export default function RoomChatScreen() {
           if (error) throw error;
         }
 
+        const reactionChannel = channelRef.current;
+        if (reactionChannel) {
+          void reactionChannel
+            .send({
+              type: "broadcast",
+              event: "room_message_reaction_changed",
+              payload: {
+                room_id: roomId,
+                message_id: message.id,
+                user_id: currentUserId,
+                reaction: isTogglingOff ? null : reaction,
+                sent_at: Date.now(),
+              },
+            })
+            .catch((broadcastError: unknown) => {
+              console.warn(
+                "[1Go Room Chat] Reaction broadcast failed:",
+                broadcastError,
+              );
+            });
+        }
+
         const { data: rows, error: reloadError } = await table
           .select("message_id,user_id,reaction")
           .eq("room_id", roomId);
         if (reloadError) throw reloadError;
-        const normalizedReactions = buildRoomReactionState(rows || [], currentUserId);
+        const normalizedReactions = buildRoomReactionState(
+          rows || [],
+          currentUserId,
+        );
         setMessageReactions(normalizedReactions.summaryForUi);
         setUserMessageReactions(normalizedReactions.mine);
       } catch (error: any) {
@@ -7909,10 +10030,147 @@ export default function RoomChatScreen() {
     stopRoomTyping,
   ]);
 
+  const queueRoomAttachment = useCallback(
+    async (params: {
+      message: ChatMessage;
+      row: Record<string, any>;
+      localUri: string;
+      contentType: string;
+      retry?: boolean;
+    }) => {
+      const currentUserId = userIdRef.current;
+      if (!currentUserId || !roomId) throw new Error("The room is not ready.");
+      if (params.message.viewOnce || params.row.view_once === true) {
+        throw new Error(
+          "View Once attachments require an internet connection and cannot be queued.",
+        );
+      }
+      if (
+        String(params.row.sender_id || "") !== currentUserId ||
+        String(params.row.room_id || "") !== roomId
+      ) {
+        throw new Error(
+          "The attachment does not belong to this room or account.",
+        );
+      }
+
+      const initialMessage: ChatMessage = {
+        ...params.message,
+        mediaPath: String(
+          params.row.media_url || params.message.mediaPath || "",
+        ),
+        mediaUrl: params.localUri,
+        isOptimistic: true,
+        deliveryStatus: "sending",
+        deliveryError: null,
+      };
+      cacheRoomChatMessage(roomId, initialMessage);
+      setMessages((current) => mergeRoomChatMessage(current, initialMessage));
+
+      try {
+        const stored = await persistMediaForOffline(currentUserId, {
+          mediaKey: `room:${roomId}:${params.message.id}`,
+          uri: params.localUri,
+          mimeType: params.contentType,
+          pinned: true,
+        });
+        if (isRoomMediaLocalUri(stored.localUri)) {
+          setDownloadedRoomMediaUris((current) => ({
+            ...current,
+            [params.message.id]: stored.localUri,
+          }));
+        }
+        const network = await getOfflineNetworkState();
+        const queuedMessage: ChatMessage = {
+          ...initialMessage,
+          mediaUrl: stored.localUri,
+          attachmentMetadata:
+            params.row.attachment_metadata ||
+            params.message.attachmentMetadata ||
+            null,
+          mediaSizeBytes:
+            Number(
+              params.row.attachment_metadata?.size ||
+                params.message.mediaSizeBytes ||
+                0,
+            ) || undefined,
+          isOptimistic: true,
+          deliveryStatus: network.isOnline ? "sending" : "queued",
+          deliveryError: null,
+        };
+
+        await enqueueOfflineOperation(currentUserId, {
+          operation: "room_attachment.send",
+          entityType: "room_attachment",
+          entityId: params.message.id,
+          idempotencyId: params.retry
+            ? `room-attachment-retry:${params.message.id}:${Date.now()}`
+            : `room-attachment:${params.message.id}`,
+          payload: {
+            row: params.row,
+            bucket: STORAGE_BUCKET,
+            localUri: stored.localUri,
+            contentType: params.contentType,
+            cachedMessage: queuedMessage,
+          },
+        });
+        await cacheRecord(
+          currentUserId,
+          `room_messages:${roomId}`,
+          params.message.id,
+          queuedMessage,
+          { serverUpdatedAt: params.message.createdAt, syncState: "pending" },
+        );
+
+        cacheRoomChatMessage(roomId, queuedMessage);
+        setMessages((current) => mergeRoomChatMessage(current, queuedMessage));
+        setUnreadMessageId(null);
+        setReplyingTo(null);
+
+        if (network.isOnline) {
+          void runOfflineSyncCycle(currentUserId)
+            .then(() => loadRoom(currentUserId))
+            .catch((syncError) =>
+              console.warn(
+                "[1Go Offline] Room attachment sync will retry:",
+                syncError,
+              ),
+            );
+        }
+      } catch (error: any) {
+        const failureMessage = String(
+          error?.message || error || "Attachment could not be queued.",
+        );
+        const failedMessage: ChatMessage = {
+          ...initialMessage,
+          deliveryStatus: "failed",
+          deliveryError: failureMessage,
+        };
+        await cacheRecord(
+          currentUserId,
+          `room_messages:${roomId}`,
+          params.message.id,
+          failedMessage,
+          {
+            serverUpdatedAt: params.message.createdAt,
+            syncState: "pending",
+          },
+        ).catch((cacheError) =>
+          console.warn(
+            "[1Go Offline] Could not cache failed room attachment:",
+            cacheError,
+          ),
+        );
+        cacheRoomChatMessage(roomId, failedMessage);
+        setMessages((current) => mergeRoomChatMessage(current, failedMessage));
+        throw error;
+      }
+    },
+    [roomId, loadRoom],
+  );
+
   const stopAudioRecording = useCallback(async () => {
-    const optimisticId = `local-audio-${Date.now()}-${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
+    const optimisticId = Crypto.randomUUID();
 
     try {
       await audioRecorder.stop();
@@ -7992,21 +10250,43 @@ export default function RoomChatScreen() {
         );
       }
 
-      const arrayBuffer = await localFile.arrayBuffer();
-
-      if (arrayBuffer.byteLength < 1000) {
-        throw new Error(
-          `The recorded audio data is invalid. ArrayBuffer size: ${arrayBuffer.byteLength} bytes.`,
-        );
-      }
-
       /*
        * Store audio under the same room-media bucket used by images.
        */
-      const fileName = `${Date.now()}-${Math.random()
-        .toString(36)
-        .slice(2, 9)}.m4a`;
+      const fileName = `voice-${optimisticId}.m4a`;
       const storagePath = `${roomId}/${currentUserId}/${fileName}`;
+      const createdAt = localAudio.createdAt;
+      const audioRow = {
+        id: optimisticId,
+        room_id: roomId,
+        sender_id: currentUserId,
+        message_type: "audio",
+        message_body: replyContext?.id
+          ? encodeMessageBody("", { replyToId: replyContext.id, mentions: [] })
+          : null,
+        media_url: storagePath,
+        attachment_metadata: {
+          name: fileName,
+          mimeType: "audio/mp4",
+          size: fileSize,
+        },
+        audio_duration_ms: duration * 1000,
+        audio_mime_type: "audio/mp4",
+        is_anonymous: anonymousPosting,
+        view_once: false,
+        created_at: createdAt,
+      };
+      if (!viewOnceNext) {
+        await queueRoomAttachment({
+          message: localAudio,
+          row: audioRow,
+          localUri: uri,
+          contentType: "audio/mp4",
+        });
+        setReplyingTo(null);
+        consumeComposerModes();
+        return;
+      }
 
       setMessages((current) =>
         current.map((message) =>
@@ -8019,6 +10299,12 @@ export default function RoomChatScreen() {
         ),
       );
 
+      const arrayBuffer = await localFile.arrayBuffer();
+      if (arrayBuffer.byteLength < 1000) {
+        throw new Error(
+          `The recorded audio data is invalid. ArrayBuffer size: ${arrayBuffer.byteLength} bytes.`,
+        );
+      }
       const { error: uploadError } = await supabase.storage
         .from(STORAGE_BUCKET)
         .upload(storagePath, arrayBuffer, {
@@ -8046,15 +10332,8 @@ export default function RoomChatScreen() {
       const { data, error } = await supabase
         .from("room_messages")
         .insert({
-          room_id: roomId,
-          sender_id: currentUserId,
-          message_type: "audio",
+          ...audioRow,
           message_body: messageBody,
-          media_url: storagePath,
-          attachment_metadata: { name: fileName, mimeType: "audio/mp4", size: fileSize },
-          audio_duration_ms: duration * 1000,
-          audio_mime_type: "audio/mp4",
-          is_anonymous: anonymousPosting,
           view_once: viewOnceNext,
         })
         .select("*")
@@ -8068,6 +10347,7 @@ export default function RoomChatScreen() {
       if (!data) {
         throw new Error("The audio message was not saved.");
       }
+      broadcastRoomMessageCreated(String(data.id));
 
       const authoritative = mapRow(data as Record<string, any>, currentUserId);
 
@@ -8088,12 +10368,29 @@ export default function RoomChatScreen() {
 
       setReplyingTo(null);
       consumeComposerModes();
-
     } catch (error: any) {
       stopRoomRecordingPresence();
-      setMessages((current) =>
-        current.filter((message) => message.id !== optimisticId),
-      );
+      if (viewOnceNext) {
+        setMessages((current) =>
+          current.filter((message) => message.id !== optimisticId),
+        );
+      } else {
+        const failureMessage = String(
+          error?.message || error || "Voice message could not be sent.",
+        );
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === optimisticId
+              ? {
+                  ...message,
+                  isOptimistic: true,
+                  deliveryStatus: "failed",
+                  deliveryError: failureMessage,
+                }
+              : message,
+          ),
+        );
+      }
 
       setRecording(false);
       recordingStartedAtRef.current = null;
@@ -8116,6 +10413,8 @@ export default function RoomChatScreen() {
     anonymousPosting,
     viewOnceNext,
     consumeComposerModes,
+    queueRoomAttachment,
+    broadcastRoomMessageCreated,
   ]);
 
   const selectMention = useCallback(
@@ -8295,6 +10594,299 @@ export default function RoomChatScreen() {
   /* Text messages                                                            */
   /* ------------------------------------------------------------------------ */
 
+  const retryRoomTextMessage = useCallback(
+    async (message: ChatMessage) => {
+      const currentUserId = userIdRef.current;
+      const isDocument = message.attachmentKind === "document";
+      const isAttachment =
+        isDocument || ["image", "video", "audio"].includes(message.messageType);
+      if (isAttachment) {
+        if (
+          !currentUserId ||
+          !roomId ||
+          message.senderId !== currentUserId ||
+          message.viewOnce ||
+          message.deliveryStatus !== "failed"
+        )
+          return;
+        const stored = await getStoredMedia(
+          currentUserId,
+          `room:${roomId}:${message.id}`,
+        ).catch(() => null);
+        const mediaUrlIsLocal = Boolean(
+          message.mediaUrl && /^(file|content):\/\//i.test(message.mediaUrl),
+        );
+        const localUri =
+          stored?.localUri || (mediaUrlIsLocal ? message.mediaUrl! : null);
+        const storagePath = message.mediaPath;
+        if (
+          !localUri ||
+          !storagePath ||
+          /^(file|content):\/\//i.test(storagePath)
+        ) {
+          setMessages((current) =>
+            current.map((item) =>
+              item.id === message.id
+                ? {
+                    ...item,
+                    deliveryStatus: "failed",
+                    deliveryError:
+                      "The saved attachment is no longer available on this device.",
+                  }
+                : item,
+            ),
+          );
+          return;
+        }
+        const metadata = message.attachmentMetadata || {};
+        const row: Record<string, any> = {
+          id: message.id,
+          room_id: roomId,
+          sender_id: currentUserId,
+          message_type: isDocument ? "text" : message.messageType,
+          message_body:
+            message.messageType === "audio" && message.replyToId
+              ? encodeMessageBody("", {
+                  replyToId: message.replyToId,
+                  mentions: [],
+                })
+              : message.messageBody,
+          media_url: storagePath,
+          attachment_metadata: metadata,
+          is_anonymous: message.isAnonymous === true,
+          view_once: false,
+          created_at: message.createdAt,
+        };
+        if (isDocument) row.attachment_kind = "document";
+        if (message.messageType === "audio") {
+          row.audio_duration_ms = Math.max(
+            0,
+            Number(message.audioDuration || 0) * 1000,
+          );
+          row.audio_mime_type = String(metadata.mimeType || "audio/mp4");
+        }
+        try {
+          await queueRoomAttachment({
+            message,
+            row,
+            localUri,
+            contentType: String(
+              metadata.mimeType ||
+                (message.messageType === "image"
+                  ? "image/jpeg"
+                  : message.messageType === "video"
+                    ? "video/mp4"
+                    : message.messageType === "audio"
+                      ? "audio/mp4"
+                      : "application/octet-stream"),
+            ),
+            retry: true,
+          });
+        } catch (error: any) {
+          setMessages((current) =>
+            current.map((item) =>
+              item.id === message.id
+                ? {
+                    ...item,
+                    deliveryStatus: "failed",
+                    deliveryError: String(
+                      error?.message || error || "Attachment retry failed.",
+                    ),
+                  }
+                : item,
+            ),
+          );
+        }
+        return;
+      }
+      if (
+        !currentUserId ||
+        !roomId ||
+        message.senderId !== currentUserId ||
+        message.messageType !== "text" ||
+        message.viewOnce ||
+        message.deliveryStatus !== "failed"
+      ) {
+        return;
+      }
+
+      const row = {
+        id: message.id,
+        room_id: roomId,
+        sender_id: currentUserId,
+        message_type: "text",
+        message_body: encodeMessageBody(message.messageBody || "", {
+          replyToId: message.replyToId || null,
+          mentions: message.mentions || [],
+          isAnonymous: message.isAnonymous === true,
+        }),
+        is_anonymous: message.isAnonymous === true,
+        view_once: false,
+        created_at: message.createdAt,
+      };
+      const queuedPayload = {
+        row,
+        cachedMessage: {
+          ...message,
+          viewOnce: false,
+          deliveryStatus: "queued",
+          deliveryError: null,
+        },
+        mentions: message.mentions || [],
+      };
+
+      setMessages((current) =>
+        current.map((item) =>
+          item.id === message.id
+            ? {
+                ...item,
+                isOptimistic: true,
+                deliveryStatus: "sending",
+                deliveryError: null,
+              }
+            : item,
+        ),
+      );
+
+      try {
+        const network = await getOfflineNetworkState();
+        if (!network.isOnline) {
+          await enqueueOfflineOperation(currentUserId, {
+            operation: "room_message.send",
+            entityType: "room_message",
+            entityId: message.id,
+            // A new outbox ID makes an explicit user retry immediately eligible,
+            // while the stable room_messages.id keeps the server insert idempotent.
+            idempotencyId: `room-message-retry:${message.id}:${Date.now()}`,
+            payload: queuedPayload,
+          });
+          setMessages((current) =>
+            current.map((item) =>
+              item.id === message.id
+                ? {
+                    ...item,
+                    isOptimistic: true,
+                    deliveryStatus: "queued",
+                    deliveryError: null,
+                  }
+                : item,
+            ),
+          );
+          void runOfflineSyncCycle(currentUserId).catch((syncError) =>
+            console.warn(
+              "[1Go Offline] Retried room message sync will retry:",
+              syncError,
+            ),
+          );
+          return;
+        }
+
+        let result = await (supabase as any)
+          .from("room_messages")
+          .insert(row)
+          .select("*")
+          .single();
+
+        if (result.error?.code === "23505") {
+          result = await (supabase as any)
+            .from("room_messages")
+            .select("*")
+            .eq("id", message.id)
+            .eq("sender_id", currentUserId)
+            .maybeSingle();
+        }
+        if (result.error) throw result.error;
+        if (!result.data)
+          throw new Error("The message was not returned after retry.");
+        broadcastRoomMessageCreated(String(result.data.id));
+
+        const authoritative = mapRow(
+          result.data as Record<string, any>,
+          currentUserId,
+        );
+        setMessages((current) =>
+          current.map((item) =>
+            item.id === message.id
+              ? {
+                  ...authoritative,
+                  replyTo: item.replyTo || authoritative.replyTo || null,
+                  isOptimistic: false,
+                  deliveryStatus: "sent",
+                  deliveryError: null,
+                }
+              : item,
+          ),
+        );
+
+        if (message.mentions?.length) {
+          void Promise.resolve(
+            (supabase as any).rpc("notify_room_message_mentions", {
+              p_room_id: roomId,
+              p_message_id: message.id,
+              p_mentions: message.mentions,
+            }),
+          ).catch((mentionError: any) =>
+            console.warn(
+              "[1Go Room Chat] Retry mention notification failed:",
+              mentionError?.message || mentionError,
+            ),
+          );
+        }
+      } catch (error: any) {
+        const afterFailure = await getOfflineNetworkState();
+        if (!afterFailure.isOnline || isRoomNetworkFailure(error)) {
+          try {
+            await enqueueOfflineOperation(currentUserId, {
+              operation: "room_message.send",
+              entityType: "room_message",
+              entityId: message.id,
+              idempotencyId: `room-message-retry:${message.id}:${Date.now()}`,
+              payload: queuedPayload,
+            });
+            setMessages((current) =>
+              current.map((item) =>
+                item.id === message.id
+                  ? {
+                      ...item,
+                      isOptimistic: true,
+                      deliveryStatus: "queued",
+                      deliveryError: null,
+                    }
+                  : item,
+              ),
+            );
+            void runOfflineSyncCycle(currentUserId).catch((syncError) =>
+              console.warn(
+                "[1Go Offline] Retried room message sync will retry:",
+                syncError,
+              ),
+            );
+            return;
+          } catch (queueError: any) {
+            error = queueError;
+          }
+        }
+
+        const failureMessage = String(
+          error?.message || error || "Message could not be sent.",
+        );
+        setMessages((current) =>
+          current.map((item) =>
+            item.id === message.id
+              ? {
+                  ...item,
+                  isOptimistic: true,
+                  deliveryStatus: "failed",
+                  deliveryError: failureMessage,
+                }
+              : item,
+          ),
+        );
+      }
+    },
+    [mapRow, roomId, queueRoomAttachment, broadcastRoomMessageCreated],
+  );
+
   const sendText = useCallback(
     async (explicitText?: string) => {
       const text = (explicitText ?? messageText).trim();
@@ -8370,7 +10962,8 @@ export default function RoomChatScreen() {
                 if (mentionNotificationError) {
                   console.warn(
                     "[1Go Room Chat] Mention notifications from an edit could not be created:",
-                    mentionNotificationError.message || mentionNotificationError,
+                    mentionNotificationError.message ||
+                      mentionNotificationError,
                   );
                 }
               })
@@ -8454,6 +11047,8 @@ export default function RoomChatScreen() {
         createdAt: new Date().toISOString(),
 
         isOptimistic: true,
+        deliveryStatus: "sending",
+        deliveryError: null,
 
         replyTo: replyContext,
       };
@@ -8483,17 +11078,38 @@ export default function RoomChatScreen() {
       };
       const queueRoomMessage = async () => {
         if (viewOnceNext) {
-          throw new Error("View Once messages require an internet connection and cannot be queued offline.");
+          throw new Error(
+            "View Once messages require an internet connection and cannot be queued offline.",
+          );
         }
         await enqueueOfflineOperation(currentUserId, {
           operation: "room_message.send",
           entityType: "room_message",
           entityId: optimisticId,
           idempotencyId: optimisticId,
-          payload: { row: offlineRow, cachedMessage: { ...optimistic, viewOnce: false }, mentions },
+          payload: {
+            row: offlineRow,
+            cachedMessage: { ...optimistic, viewOnce: false },
+            mentions,
+          },
         });
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === optimisticId
+              ? {
+                  ...message,
+                  deliveryStatus: "queued",
+                  deliveryError: null,
+                  isOptimistic: true,
+                }
+              : message,
+          ),
+        );
         void runOfflineSyncCycle(currentUserId).catch((syncError) =>
-          console.warn("[1Go Offline] Room message sync will retry:", syncError),
+          console.warn(
+            "[1Go Offline] Room message sync will retry:",
+            syncError,
+          ),
         );
         consumeComposerModes();
       };
@@ -8529,6 +11145,7 @@ export default function RoomChatScreen() {
         if (!data) {
           return;
         }
+        broadcastRoomMessageCreated(String(data.id));
 
         // Create one in-app notification for each distinct member mentioned in
         // this newly sent message. The RPC validates the sender, room membership
@@ -8541,7 +11158,8 @@ export default function RoomChatScreen() {
               p_message_id: data.id,
               p_mentions: mentions,
             }),
-          ).then(({ error: mentionNotificationError }: { error: any }) => {
+          )
+            .then(({ error: mentionNotificationError }: { error: any }) => {
               if (mentionNotificationError) {
                 console.warn(
                   "[1Go Room Chat] Mention notifications could not be created:",
@@ -8568,6 +11186,9 @@ export default function RoomChatScreen() {
               ? {
                   ...authoritative,
                   replyTo: message.replyTo || null,
+                  isOptimistic: false,
+                  deliveryStatus: "sent",
+                  deliveryError: null,
                 }
               : message,
           ),
@@ -8575,16 +11196,37 @@ export default function RoomChatScreen() {
         consumeComposerModes();
       } catch (error: any) {
         const networkState = await getOfflineNetworkState();
-        if ((!networkState.isOnline || isRoomNetworkFailure(error)) && !viewOnceNext) {
+        if (
+          (!networkState.isOnline || isRoomNetworkFailure(error)) &&
+          !viewOnceNext
+        ) {
           try {
             await queueRoomMessage();
             return;
           } catch (queueError: any) {
-            console.warn("[1Go Room Chat] Could not queue offline message:", queueError);
+            console.warn(
+              "[1Go Room Chat] Could not queue offline message:",
+              queueError,
+            );
+            error = queueError;
           }
         }
+        // Never discard the user's text after a failed send/queue attempt. The
+        // message is retained in the local snapshot and can be retried in place.
+        const failureMessage = String(
+          error?.message || error || "Message could not be sent.",
+        );
         setMessages((current) =>
-          current.filter((message) => message.id !== optimisticId),
+          current.map((message) =>
+            message.id === optimisticId
+              ? {
+                  ...message,
+                  isOptimistic: true,
+                  deliveryStatus: "failed",
+                  deliveryError: failureMessage,
+                }
+              : message,
+          ),
         );
 
         if (error?.code === "PGRST116") {
@@ -8613,9 +11255,11 @@ export default function RoomChatScreen() {
             );
           }
         } else {
-          Alert.alert(
-            "Message not sent",
-            error?.message || "Something went wrong while sending the message.",
+          // The inline red retry label below the message is the user-facing
+          // failure state; avoid a blocking alert that interrupts the chat.
+          console.warn(
+            "[1Go Room Chat] Message remains locally unsent:",
+            error?.message || error,
           );
         }
       }
@@ -8637,6 +11281,7 @@ export default function RoomChatScreen() {
       router,
       stopRoomTyping,
       consumeComposerModes,
+      broadcastRoomMessageCreated,
     ],
   );
 
@@ -8784,7 +11429,7 @@ export default function RoomChatScreen() {
       }
 
       setUnreadMessageId(null);
-      const optimisticId = `local-video-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const optimisticId = Crypto.randomUUID();
       const optimistic: ChatMessage = {
         id: optimisticId,
         roomId,
@@ -8820,12 +11465,6 @@ export default function RoomChatScreen() {
           throw new Error("The recorded video could not be read correctly.");
         }
 
-        const arrayBuffer = await localFile.arrayBuffer();
-
-        if (arrayBuffer.byteLength < 1000) {
-          throw new Error("The recorded video data is invalid.");
-        }
-
         const normalizedVideoMime = String(sourceMimeType || "").toLowerCase();
         const isQuickTime =
           normalizedVideoMime.includes("quicktime") || /\.mov$/i.test(uri);
@@ -8837,8 +11476,45 @@ export default function RoomChatScreen() {
           : isWebM
             ? "video/webm"
             : "video/mp4";
-        const fileName = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}.${extension}`;
+        const fileName = `video-${optimisticId}.${extension}`;
         const storagePath = `${roomId}/${currentUserId}/${fileName}`;
+        const attachmentMetadata = {
+          name: fileName,
+          mimeType: contentType,
+          size: fileSize,
+          ...(mediaGroup
+            ? {
+                mediaGroupId: mediaGroup.id,
+                mediaGroupIndex: mediaGroup.index,
+                mediaGroupCount: mediaGroup.count,
+              }
+            : {}),
+        };
+        const videoRow = {
+          id: optimisticId,
+          room_id: roomId,
+          sender_id: currentUserId,
+          message_type: "video",
+          message_body: null,
+          media_url: storagePath,
+          attachment_metadata: attachmentMetadata,
+          is_anonymous: anonymousPosting,
+          view_once: false,
+          created_at: optimistic.createdAt,
+        };
+        if (!viewOnceNext) {
+          await queueRoomAttachment({
+            message: optimistic,
+            row: videoRow,
+            localUri: uri,
+            contentType,
+          });
+          if (!mediaGroup) consumeComposerModes();
+          return;
+        }
+        const arrayBuffer = await localFile.arrayBuffer();
+        if (arrayBuffer.byteLength < 1000)
+          throw new Error("The recorded video data is invalid.");
 
         setMessages((current) =>
           current.map((message) =>
@@ -8863,13 +11539,7 @@ export default function RoomChatScreen() {
         const { data, error } = await supabase
           .from("room_messages")
           .insert({
-            room_id: roomId,
-            sender_id: currentUserId,
-            message_type: "video",
-            message_body: null,
-            media_url: storagePath,
-            attachment_metadata: { name: fileName, mimeType: contentType, size: fileSize, ...(mediaGroup ? { mediaGroupId: mediaGroup.id, mediaGroupIndex: mediaGroup.index, mediaGroupCount: mediaGroup.count } : {}) },
-            is_anonymous: anonymousPosting,
+            ...videoRow,
             view_once: viewOnceNext,
           })
           .select("*")
@@ -8883,11 +11553,36 @@ export default function RoomChatScreen() {
         if (!data) {
           return;
         }
+        broadcastRoomMessageCreated(String(data.id));
 
         const authoritative = mapRow(
           data as Record<string, any>,
           currentUserId,
         );
+
+        let senderLocalMediaUri = uri;
+        if (!viewOnceNext) {
+          try {
+            const savedMedia = await persistMediaForOffline(currentUserId, {
+              mediaKey: `room:${roomId}:${authoritative.id}`,
+              uri,
+              mimeType: contentType,
+              pinned: true,
+            });
+            senderLocalMediaUri = savedMedia.localUri;
+          } catch (cacheError) {
+            console.warn(
+              "[1Go Offline] Sent room video could not be retained locally:",
+              cacheError,
+            );
+          }
+        }
+        if (isRoomMediaLocalUri(senderLocalMediaUri)) {
+          setDownloadedRoomMediaUris((current) => ({
+            ...current,
+            [authoritative.id]: senderLocalMediaUri,
+          }));
+        }
 
         setMessages((current) =>
           current.map((message) =>
@@ -8895,7 +11590,7 @@ export default function RoomChatScreen() {
               ? {
                   ...authoritative,
                   mediaPath: storagePath,
-                  mediaUrl: uri,
+                  mediaUrl: senderLocalMediaUri,
                   isOptimistic: false,
                 }
               : message,
@@ -8904,9 +11599,27 @@ export default function RoomChatScreen() {
 
         if (!mediaGroup) consumeComposerModes();
       } catch (error: any) {
-        setMessages((current) =>
-          current.filter((message) => message.id !== optimisticId),
-        );
+        if (viewOnceNext) {
+          setMessages((current) =>
+            current.filter((message) => message.id !== optimisticId),
+          );
+        } else {
+          const failureMessage = String(
+            error?.message || error || "Video could not be sent.",
+          );
+          setMessages((current) =>
+            current.map((message) =>
+              message.id === optimisticId
+                ? {
+                    ...message,
+                    isOptimistic: true,
+                    deliveryStatus: "failed",
+                    deliveryError: failureMessage,
+                  }
+                : message,
+            ),
+          );
+        }
         Alert.alert(
           "Video not sent",
           error?.message || "Something went wrong while sending the video.",
@@ -8923,6 +11636,8 @@ export default function RoomChatScreen() {
       anonymousPosting,
       viewOnceNext,
       consumeComposerModes,
+      queueRoomAttachment,
+      broadcastRoomMessageCreated,
     ],
   );
 
@@ -8993,262 +11708,321 @@ export default function RoomChatScreen() {
   /* Send photo                                                                */
   /* ------------------------------------------------------------------------ */
 
-  const sendPhoto = useCallback(async (photoOverride?: CameraPhoto, mediaGroup?: MediaGroupInfo) => {
-    const currentUserId = userIdRef.current;
-    const photo = photoOverride || cameraPhoto;
+  const sendPhoto = useCallback(
+    async (photoOverride?: CameraPhoto, mediaGroup?: MediaGroupInfo) => {
+      const currentUserId = userIdRef.current;
+      const photo = photoOverride || cameraPhoto;
 
-    if (!photo || !currentUserId || !roomId || !canSendRoomMessages) {
-      return;
-    }
-    if (roomRef.current?.allow_photos === false) {
-      Alert.alert(
-        "Photos disabled",
-        "The room admin has disabled photo sharing.",
-      );
-      setCameraPhoto(null);
-      setShowCameraPreview(false);
-      return;
-    }
-
-    setUnreadMessageId(null);
-
-    const caption = cameraCaption.trim() || null;
-    if (caption && !roomLinksAllowed && containsRoomLink(caption)) {
-      Alert.alert(
-        "Links are disabled",
-        "This room does not allow links in messages.",
-      );
-      return;
-    }
-
-    const optimisticId = `local-image-${Date.now()}-${Math.random()
-      .toString(36)
-      .slice(2, 7)}`;
-
-    /*
-     * Show the local camera image immediately.
-     * We do not wait for Supabase.
-     */
-    const optimistic: ChatMessage = {
-      id: optimisticId,
-
-      roomId,
-
-      senderId: currentUserId,
-
-      senderName: "You",
-
-      senderUsername: null,
-
-      senderAvatar: null,
-      isAnonymous: anonymousPosting,
-      viewOnce: viewOnceNext,
-
-      messageType: "image",
-
-      messageBody: caption,
-
-      mediaPath: null,
-
-      mediaUrl: photo.uri,
-
-      createdAt: new Date().toISOString(),
-
-      isOptimistic: true,
-
-      imageWidth: photo.width,
-
-      imageHeight: photo.height,
-    };
-
-    cacheRoomChatMessage(roomId, optimistic);
-    setMessages((current) => [...current, optimistic]);
-
-    setShowCameraPreview(false);
-
-    setCameraPhoto(null);
-
-    setCameraCaption("");
-
-    setTimeout(() => {
-      listRef.current?.scrollToEnd({
-        animated: true,
-      });
-    }, 40);
-
-    try {
-      setUploadingImage(true);
-
-      /*
-       * ----------------------------------------------------------
-       * Read actual camera file.
-       * ----------------------------------------------------------
-       */
-      // Apply the same Create Post image optimizer once, immediately before
-      // upload. The original local URI remains in the optimistic preview.
-      const optimizedPhoto = await optimizeRoomChatImageForUpload(
-        photo.uri,
-        photo.mimeType || "image/jpeg",
-        photo.width,
-        photo.height,
-      );
-      const localFile = new File(optimizedPhoto.uri);
-
-      const fileSize = localFile.size;
-
-      if (!fileSize || fileSize < 1000) {
-        throw new Error(
-          `The captured image could not be read correctly. File size: ${
-            fileSize || 0
-          } bytes.`,
+      if (!photo || !currentUserId || !roomId || !canSendRoomMessages) {
+        return;
+      }
+      if (roomRef.current?.allow_photos === false) {
+        Alert.alert(
+          "Photos disabled",
+          "The room admin has disabled photo sharing.",
         );
-      }
-
-      const arrayBuffer = await localFile.arrayBuffer();
-
-      if (arrayBuffer.byteLength < 1000) {
-        throw new Error(
-          `The captured image data is invalid. ArrayBuffer size: ${arrayBuffer.byteLength} bytes.`,
-        );
-      }
-
-      /*
-       * ----------------------------------------------------------
-       * Create Storage path.
-       * ----------------------------------------------------------
-       */
-      const extension = imageExtension(optimizedPhoto.mimeType);
-
-      const fileName = `${Date.now()}-${Math.random()
-        .toString(36)
-        .slice(2, 9)}.${extension}`;
-
-      const storagePath = `${roomId}/${currentUserId}/${fileName}`;
-
-      /*
-       * Keep local image visible while upload happens,
-       * but now attach the Storage path to the optimistic
-       * message so Realtime can deduplicate it later.
-       */
-      setMessages((current) =>
-        current.map((message) =>
-          message.id === optimisticId
-            ? {
-                ...message,
-                mediaPath: storagePath,
-              }
-            : message,
-        ),
-      );
-
-      /*
-       * ----------------------------------------------------------
-       * Upload actual binary.
-       * ----------------------------------------------------------
-       */
-      const { error: uploadError } = await supabase.storage
-        .from(STORAGE_BUCKET)
-        .upload(storagePath, arrayBuffer, {
-          contentType: optimizedPhoto.mimeType || "image/jpeg",
-
-          cacheControl: "3600",
-
-          upsert: false,
-        });
-
-      if (uploadError) {
-        throw uploadError;
-      }
-
-      /*
-       * ----------------------------------------------------------
-       * Save room_messages.
-       * ----------------------------------------------------------
-       */
-      const { data, error } = await supabase
-        .from("room_messages")
-        .insert({
-          room_id: roomId,
-
-          sender_id: currentUserId,
-
-          message_type: "image",
-
-          message_body: caption,
-
-          media_url: storagePath,
-          attachment_metadata: { name: fileName, mimeType: optimizedPhoto.mimeType || "image/jpeg", size: fileSize, ...(mediaGroup ? { mediaGroupId: mediaGroup.id, mediaGroupIndex: mediaGroup.index, mediaGroupCount: mediaGroup.count } : {}) },
-          is_anonymous: anonymousPosting,
-          view_once: viewOnceNext,
-        })
-        .select("*")
-        .single();
-
-      if (error) {
-        await supabase.storage.from(STORAGE_BUCKET).remove([storagePath]);
-
-        throw error;
-      }
-
-      if (!data) {
+        setCameraPhoto(null);
+        setShowCameraPreview(false);
         return;
       }
 
-      const authoritative = mapRow(data as Record<string, any>, currentUserId);
+      setUnreadMessageId(null);
+
+      const caption = cameraCaption.trim() || null;
+      if (caption && !roomLinksAllowed && containsRoomLink(caption)) {
+        Alert.alert(
+          "Links are disabled",
+          "This room does not allow links in messages.",
+        );
+        return;
+      }
+
+      const optimisticId = Crypto.randomUUID();
 
       /*
-       * Keep the local camera URI.
-       *
-       * A signed URL is obtained below
-       * without blocking the visible image.
+       * Show the local camera image immediately.
+       * We do not wait for Supabase.
        */
-      setMessages((current) =>
-        current.map((message) =>
-          message.id === optimisticId
+      const optimistic: ChatMessage = {
+        id: optimisticId,
+
+        roomId,
+
+        senderId: currentUserId,
+
+        senderName: "You",
+
+        senderUsername: null,
+
+        senderAvatar: null,
+        isAnonymous: anonymousPosting,
+        viewOnce: viewOnceNext,
+
+        messageType: "image",
+
+        messageBody: caption,
+
+        mediaPath: null,
+
+        mediaUrl: photo.uri,
+
+        createdAt: new Date().toISOString(),
+
+        isOptimistic: true,
+
+        imageWidth: photo.width,
+
+        imageHeight: photo.height,
+      };
+
+      cacheRoomChatMessage(roomId, optimistic);
+      setMessages((current) => [...current, optimistic]);
+
+      setShowCameraPreview(false);
+
+      setCameraPhoto(null);
+
+      setCameraCaption("");
+
+      setTimeout(() => {
+        listRef.current?.scrollToEnd({
+          animated: true,
+        });
+      }, 40);
+
+      try {
+        setUploadingImage(true);
+
+        /*
+         * ----------------------------------------------------------
+         * Read actual camera file.
+         * ----------------------------------------------------------
+         */
+        // Apply the same Create Post image optimizer once, immediately before
+        // upload. The original local URI remains in the optimistic preview.
+        const optimizedPhoto = await optimizeRoomChatImageForUpload(
+          photo.uri,
+          photo.mimeType || "image/jpeg",
+          photo.width,
+          photo.height,
+        );
+        const localFile = new File(optimizedPhoto.uri);
+
+        const fileSize = localFile.size;
+
+        if (!fileSize || fileSize < 1000) {
+          throw new Error(
+            `The captured image could not be read correctly. File size: ${
+              fileSize || 0
+            } bytes.`,
+          );
+        }
+
+        /*
+         * ----------------------------------------------------------
+         * Create Storage path.
+         * ----------------------------------------------------------
+         */
+        const extension = imageExtension(optimizedPhoto.mimeType);
+
+        const fileName = `image-${optimisticId}.${extension}`;
+
+        const storagePath = `${roomId}/${currentUserId}/${fileName}`;
+        const imageMimeType = optimizedPhoto.mimeType || "image/jpeg";
+        const attachmentMetadata = {
+          name: fileName,
+          mimeType: imageMimeType,
+          size: fileSize,
+          ...(mediaGroup
             ? {
-                ...authoritative,
-
-                mediaPath: storagePath,
-
-                mediaUrl: photo.uri,
-
-                imageWidth: photo.width,
-
-                imageHeight: photo.height,
-
-                isOptimistic: false,
+                mediaGroupId: mediaGroup.id,
+                mediaGroupIndex: mediaGroup.index,
+                mediaGroupCount: mediaGroup.count,
               }
-            : message,
-        ),
-      );
+            : {}),
+        };
+        const imageRow = {
+          id: optimisticId,
+          room_id: roomId,
+          sender_id: currentUserId,
+          message_type: "image",
+          message_body: caption,
+          media_url: storagePath,
+          attachment_metadata: attachmentMetadata,
+          is_anonymous: anonymousPosting,
+          view_once: false,
+          created_at: optimistic.createdAt,
+        };
+        if (!viewOnceNext) {
+          await queueRoomAttachment({
+            message: optimistic,
+            row: imageRow,
+            localUri: optimizedPhoto.uri,
+            contentType: imageMimeType,
+          });
+          if (!mediaGroup) consumeComposerModes();
+          return;
+        }
+        const arrayBuffer = await localFile.arrayBuffer();
+        if (arrayBuffer.byteLength < 1000)
+          throw new Error("The captured image data is invalid.");
 
-      if (!mediaGroup) consumeComposerModes();
-    } catch (error: any) {
-      setMessages((current) =>
-        current.filter((message) => message.id !== optimisticId),
-      );
+        /*
+         * Keep local image visible while upload happens,
+         * but now attach the Storage path to the optimistic
+         * message so Realtime can deduplicate it later.
+         */
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === optimisticId
+              ? {
+                  ...message,
+                  mediaPath: storagePath,
+                }
+              : message,
+          ),
+        );
 
-      console.error("PHOTO SEND ERROR:", error);
+        /*
+         * ----------------------------------------------------------
+         * Upload actual binary.
+         * ----------------------------------------------------------
+         */
+        const { error: uploadError } = await supabase.storage
+          .from(STORAGE_BUCKET)
+          .upload(storagePath, arrayBuffer, {
+            contentType: optimizedPhoto.mimeType || "image/jpeg",
 
-      Alert.alert(
-        "Photo not sent",
-        error?.message || "Something went wrong while sending the photo.",
-      );
-    } finally {
-      setUploadingImage(false);
-    }
-  }, [
-    cameraCaption,
-    cameraPhoto,
-    createMediaUrl,
-    canSendRoomMessages,
-    mapRow,
-    roomId,
-    roomLinksAllowed,
-    anonymousPosting,
-    viewOnceNext,
-    consumeComposerModes,
-  ]);
+            cacheControl: "3600",
+
+            upsert: false,
+          });
+
+        if (uploadError) {
+          throw uploadError;
+        }
+
+        /*
+         * ----------------------------------------------------------
+         * Save room_messages.
+         * ----------------------------------------------------------
+         */
+        const { data, error } = await supabase
+          .from("room_messages")
+          .insert({
+            ...imageRow,
+            view_once: viewOnceNext,
+          })
+          .select("*")
+          .single();
+
+        if (error) {
+          await supabase.storage.from(STORAGE_BUCKET).remove([storagePath]);
+
+          throw error;
+        }
+
+        if (!data) {
+          return;
+        }
+        broadcastRoomMessageCreated(String(data.id));
+
+        const authoritative = mapRow(
+          data as Record<string, any>,
+          currentUserId,
+        );
+
+        // Keep the sender's own uploaded image in the app's durable media store.
+        // This prevents the sender from being asked to download their own image
+        // again after leaving and reopening the room. View Once media is excluded.
+        let senderLocalMediaUri = optimizedPhoto.uri;
+        if (!viewOnceNext) {
+          try {
+            const savedMedia = await persistMediaForOffline(currentUserId, {
+              mediaKey: `room:${roomId}:${authoritative.id}`,
+              uri: optimizedPhoto.uri,
+              mimeType: optimizedPhoto.mimeType,
+              pinned: true,
+            });
+            senderLocalMediaUri = savedMedia.localUri;
+          } catch (cacheError) {
+            console.warn(
+              "[1Go Offline] Sent room photo could not be retained locally:",
+              cacheError,
+            );
+          }
+        }
+        if (isRoomMediaLocalUri(senderLocalMediaUri)) {
+          setDownloadedRoomMediaUris((current) => ({
+            ...current,
+            [authoritative.id]: senderLocalMediaUri,
+          }));
+        }
+
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === optimisticId
+              ? {
+                  ...authoritative,
+                  mediaPath: storagePath,
+                  mediaUrl: senderLocalMediaUri,
+                  imageWidth: photo.width,
+                  imageHeight: photo.height,
+                  isOptimistic: false,
+                }
+              : message,
+          ),
+        );
+
+        if (!mediaGroup) consumeComposerModes();
+      } catch (error: any) {
+        if (viewOnceNext) {
+          setMessages((current) =>
+            current.filter((message) => message.id !== optimisticId),
+          );
+        } else {
+          const failureMessage = String(
+            error?.message || error || "Photo could not be sent.",
+          );
+          setMessages((current) =>
+            current.map((message) =>
+              message.id === optimisticId
+                ? {
+                    ...message,
+                    isOptimistic: true,
+                    deliveryStatus: "failed",
+                    deliveryError: failureMessage,
+                  }
+                : message,
+            ),
+          );
+        }
+
+        console.error("PHOTO SEND ERROR:", error);
+
+        Alert.alert(
+          "Photo not sent",
+          error?.message || "Something went wrong while sending the photo.",
+        );
+      } finally {
+        setUploadingImage(false);
+      }
+    },
+    [
+      cameraCaption,
+      cameraPhoto,
+      createMediaUrl,
+      canSendRoomMessages,
+      mapRow,
+      roomId,
+      roomLinksAllowed,
+      anonymousPosting,
+      viewOnceNext,
+      consumeComposerModes,
+      queueRoomAttachment,
+      broadcastRoomMessageCreated,
+    ],
+  );
 
   /* ------------------------------------------------------------------------ */
   /* Room chat attachments                                                     */
@@ -9260,31 +12034,53 @@ export default function RoomChatScreen() {
     const allowVideos = roomRef.current?.allow_videos !== false;
     if (!allowPhotos && !allowVideos) return;
     try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      const permission =
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!permission.granted) {
-        Alert.alert("Photos permission", "Allow 1Go to access your library to attach media.");
+        Alert.alert(
+          "Photos permission",
+          "Allow 1Go to access your library to attach media.",
+        );
         return;
       }
-      const mediaTypes = allowPhotos && allowVideos ? ["images", "videos"] : allowPhotos ? ["images"] : ["videos"];
+      const mediaTypes =
+        allowPhotos && allowVideos
+          ? ["images", "videos"]
+          : allowPhotos
+            ? ["images"]
+            : ["videos"];
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: mediaTypes as any,
         quality: 1,
-        ...(Platform.OS === "ios" && allowVideos ? { videoExportPreset: ImagePicker.VideoExportPreset.H264_1280x720 } : {}),
+        ...(Platform.OS === "ios" && allowVideos
+          ? { videoExportPreset: ImagePicker.VideoExportPreset.H264_1280x720 }
+          : {}),
         allowsEditing: false,
         allowsMultipleSelection: true,
         selectionLimit: 10,
       });
       if (result.canceled || !result.assets?.length) return;
       const assets = result.assets.slice(0, 10);
-      const isVideoAsset = (asset: any) => asset.type === "video" || String(asset.mimeType || "").startsWith("video/");
+      const isVideoAsset = (asset: any) =>
+        asset.type === "video" ||
+        String(asset.mimeType || "").startsWith("video/");
       if (assets.length === 1) {
         const asset = assets[0];
         if (isVideoAsset(asset)) {
           if (roomRef.current?.allow_videos === false) return;
-          await sendVideo(asset.uri, Math.max(1, Math.round(Number(asset.duration || 1000) / 1000)), asset.mimeType || "video/mp4");
+          await sendVideo(
+            asset.uri,
+            Math.max(1, Math.round(Number(asset.duration || 1000) / 1000)),
+            asset.mimeType || "video/mp4",
+          );
         } else {
           if (roomRef.current?.allow_photos === false) return;
-          setCameraPhoto({ uri: asset.uri, width: Number(asset.width || 1080), height: Number(asset.height || 1080), mimeType: asset.mimeType || "image/jpeg" });
+          setCameraPhoto({
+            uri: asset.uri,
+            width: Number(asset.width || 1080),
+            height: Number(asset.height || 1080),
+            mimeType: asset.mimeType || "image/jpeg",
+          });
           setCameraCaption("");
           setShowCameraPreview(true);
         }
@@ -9298,10 +12094,23 @@ export default function RoomChatScreen() {
           const group = { id: groupId, index, count: assets.length };
           if (isVideoAsset(asset)) {
             if (roomRef.current?.allow_videos === false) continue;
-            await sendVideo(asset.uri, Math.max(1, Math.round(Number(asset.duration || 1000) / 1000)), asset.mimeType || "video/mp4", group);
+            await sendVideo(
+              asset.uri,
+              Math.max(1, Math.round(Number(asset.duration || 1000) / 1000)),
+              asset.mimeType || "video/mp4",
+              group,
+            );
           } else {
             if (roomRef.current?.allow_photos === false) continue;
-            await sendPhoto({ uri: asset.uri, width: Number(asset.width || 1080), height: Number(asset.height || 1080), mimeType: asset.mimeType || "image/jpeg" }, group);
+            await sendPhoto(
+              {
+                uri: asset.uri,
+                width: Number(asset.width || 1080),
+                height: Number(asset.height || 1080),
+                mimeType: asset.mimeType || "image/jpeg",
+              },
+              group,
+            );
           }
         }
         consumeComposerModes();
@@ -9309,7 +12118,10 @@ export default function RoomChatScreen() {
         setAttachmentSending(false);
       }
     } catch (error: any) {
-      Alert.alert("Media unavailable", error?.message || "Unable to choose media.");
+      Alert.alert(
+        "Media unavailable",
+        error?.message || "Unable to choose media.",
+      );
     }
   }, [consumeComposerModes, sendPhoto, sendVideo]);
 
@@ -9343,13 +12155,59 @@ export default function RoomChatScreen() {
       setUnreadMessageId(null);
       const localFile = new File(picked.uri);
       const size = Number(picked.size ?? localFile.size ?? 0);
-      const arrayBuffer = await localFile.arrayBuffer();
-      if (!arrayBuffer.byteLength)
+      if (!size)
         throw new Error("The selected file is empty or could not be read.");
       const originalName = picked.name || `document-${Date.now()}`;
       const mimeType = getRoomAttachmentMimeType(originalName, picked.mimeType);
       const safeName = safeRoomAttachmentName(originalName, mimeType);
-      const storagePath = `${roomId}/${currentUserId}/files/${Date.now()}-${safeName}`;
+      const messageId = Crypto.randomUUID();
+      const createdAt = new Date().toISOString();
+      const storagePath = `${roomId}/${currentUserId}/files/${messageId}-${safeName}`;
+      const metadata = { name: originalName, mimeType, size };
+      const optimistic: ChatMessage = {
+        id: messageId,
+        roomId,
+        senderId: currentUserId,
+        senderName: "You",
+        senderUsername: null,
+        senderAvatar: null,
+        messageType: "text",
+        messageBody: originalName,
+        mediaPath: storagePath,
+        mediaUrl: picked.uri,
+        createdAt,
+        isOptimistic: true,
+        isAnonymous: anonymousPosting,
+        viewOnce: viewOnceNext,
+        attachmentKind: "document",
+        attachmentMetadata: metadata,
+      };
+      if (!viewOnceNext) {
+        const row = {
+          id: messageId,
+          room_id: roomId,
+          sender_id: currentUserId,
+          message_type: "text",
+          message_body: originalName,
+          media_url: storagePath,
+          attachment_kind: "document",
+          attachment_metadata: metadata,
+          is_anonymous: anonymousPosting,
+          view_once: false,
+          created_at: createdAt,
+        };
+        await queueRoomAttachment({
+          message: optimistic,
+          row,
+          localUri: picked.uri,
+          contentType: mimeType,
+        });
+        consumeComposerModes();
+        return;
+      }
+      const arrayBuffer = await localFile.arrayBuffer();
+      if (!arrayBuffer.byteLength)
+        throw new Error("The selected file is empty or could not be read.");
       const { error: uploadError } = await supabase.storage
         .from(STORAGE_BUCKET)
         .upload(storagePath, arrayBuffer, {
@@ -9361,15 +12219,17 @@ export default function RoomChatScreen() {
       const { data, error } = await (supabase as any)
         .from("room_messages")
         .insert({
+          id: messageId,
           room_id: roomId,
           sender_id: currentUserId,
           message_type: "text",
           message_body: originalName,
           media_url: storagePath,
           attachment_kind: "document",
-          attachment_metadata: { name: originalName, mimeType, size },
+          attachment_metadata: metadata,
           is_anonymous: anonymousPosting,
           view_once: viewOnceNext,
+          created_at: createdAt,
         })
         .select("*")
         .single();
@@ -9377,6 +12237,7 @@ export default function RoomChatScreen() {
         await supabase.storage.from(STORAGE_BUCKET).remove([storagePath]);
         throw error || new Error("The document message was not saved.");
       }
+      broadcastRoomMessageCreated(String(data.id));
       const mapped = mapRow(data as Record<string, any>, currentUserId);
       setMessages((current) =>
         current.some((item) => item.id === mapped.id)
@@ -9389,7 +12250,10 @@ export default function RoomChatScreen() {
       setReplyingTo(null);
       consumeComposerModes();
     } catch (error: any) {
-      Alert.alert("Document not sent", error?.message || "Please try again.");
+      const failureMessage = String(
+        error?.message || error || "Document could not be sent.",
+      );
+      Alert.alert("Document not sent", failureMessage);
     } finally {
       setAttachmentSending(false);
     }
@@ -9401,6 +12265,8 @@ export default function RoomChatScreen() {
     anonymousPosting,
     viewOnceNext,
     consumeComposerModes,
+    queueRoomAttachment,
+    broadcastRoomMessageCreated,
   ]);
 
   const sendRoomLocation = useCallback(async () => {
@@ -9459,6 +12325,7 @@ export default function RoomChatScreen() {
         .single();
       if (error || !data)
         throw error || new Error("The location message was not saved.");
+      broadcastRoomMessageCreated(String(data.id));
       const mapped = mapRow(data as Record<string, any>, currentUserId);
       setMessages((current) =>
         current.some((item) => item.id === mapped.id)
@@ -9482,6 +12349,7 @@ export default function RoomChatScreen() {
     anonymousPosting,
     viewOnceNext,
     consumeComposerModes,
+    broadcastRoomMessageCreated,
   ]);
 
   const openRoomAttachmentLocation = useCallback(async (item: ChatMessage) => {
@@ -9522,104 +12390,222 @@ export default function RoomChatScreen() {
     }
   }, []);
 
-  const downloadRoomMedia = useCallback(async (item: ChatMessage): Promise<string | null> => {
-    const currentUserId = userIdRef.current;
-    if (!currentUserId || !roomId || item.viewOnce || mediaDownloading[item.id]) return null;
-    setMediaDownloading((current) => ({ ...current, [item.id]: true }));
-    try {
-      try {
-        const durable = await getStoredMedia(currentUserId, `room:${roomId}:${item.id}`);
-        if (durable) {
-          setMessages((current) => current.map((message) => message.id === item.id ? { ...message, mediaUrl: durable.localUri } : message));
-          return durable.localUri;
-        }
-      } catch {
-        // Fall through to the legacy per-room media cache.
-      }
-      const existing = item.mediaUrl;
-      if (existing && (existing.startsWith("file://") || existing.startsWith("content://"))) {
-        const info = await FileSystem.getInfoAsync(existing);
-        if (info.exists) {
-          const fileName = String(item.attachmentMetadata?.name || `${item.messageType}-${item.id}`);
-          const mimeType = getRoomAttachmentMimeType(fileName, item.attachmentMetadata?.mimeType);
-          const durable = await persistMediaForOffline(currentUserId, {
-            mediaKey: `room:${roomId}:${item.id}`,
-            uri: existing,
-            mimeType,
-            pinned: true,
-          });
-          return durable.localUri;
-        }
-      }
-      const remoteUrl = await createMediaUrl(item.mediaPath || item.mediaUrl, false);
-      if (!remoteUrl) throw new Error("The attachment could not be prepared for download.");
-      const baseDirectory = FileSystem.documentDirectory;
-      if (!baseDirectory) throw new Error("This device does not provide persistent storage.");
-      const folder = `${baseDirectory}1go-chat-media/room/${roomId}/`;
-      await FileSystem.makeDirectoryAsync(folder, { intermediates: true });
-      const storedFileName = String(item.mediaPath || "").split("?")[0].split("/").pop() || "";
-      const name = String(item.attachmentMetadata?.name || (/\.[a-z0-9]{1,10}$/i.test(storedFileName) ? storedFileName : `${item.messageType}-${item.id}`));
-      const mimeType = getRoomAttachmentMimeType(name, item.attachmentMetadata?.mimeType);
-      const safeName = safeRoomAttachmentName(name, mimeType);
-      const extension = safeName.split(".").pop() || "bin";
-      const destination = `${folder}${item.id}.${extension}`;
-      const previous = await FileSystem.getInfoAsync(destination);
-      let localUri = destination;
-      if (!previous.exists) {
-        const downloaded = await FileSystem.downloadAsync(remoteUrl, destination);
-        if (!downloaded?.uri) throw new Error("The attachment download did not complete.");
-        localUri = downloaded.uri;
-      }
-      const info = await FileSystem.getInfoAsync(localUri);
-      // Expo FileInfo is a discriminated union; only read `size` after
-      // confirming that the returned info shape contains it.
-      const downloadedSizeBytes =
-        "size" in info && typeof info.size === "number" ? info.size : 0;
-      const durable = await persistMediaForOffline(currentUserId, {
-        mediaKey: `room:${roomId}:${item.id}`,
-        uri: localUri,
-        mimeType,
-        pinned: true,
-      });
-      localUri = durable.localUri;
-      setMessages((current) => current.map((message) => message.id === item.id
-        ? {
-            ...message,
-            mediaUrl: localUri,
-            mediaSizeBytes:
-              downloadedSizeBytes || message.mediaSizeBytes || undefined,
-          }
-        : message));
-      const key = `${ROOM_MEDIA_CACHE_PREFIX}${currentUserId}:${roomId}`;
-      const raw = await AsyncStorage.getItem(key);
-      const stored = raw ? JSON.parse(raw) : {};
-      stored[item.id] = localUri;
-      await AsyncStorage.setItem(key, JSON.stringify(stored));
-      const cachedRoom = roomScreenCache.get(roomId);
-      if (cachedRoom) {
-        roomScreenCache.set(roomId, {
-          ...cachedRoom,
-          messages: cachedRoom.messages.map((message) =>
+  const downloadRoomMedia = useCallback(
+    async (item: ChatMessage): Promise<string | null> => {
+      const currentUserId = userIdRef.current;
+      if (
+        !currentUserId ||
+        !roomId ||
+        item.viewOnce ||
+        mediaDownloading[item.id]
+      )
+        return null;
+      setMediaDownloading((current) => ({ ...current, [item.id]: true }));
+
+      const markDownloaded = async (localUri: string, sizeBytes?: number) => {
+        setDownloadedRoomMediaUris((current) => ({
+          ...current,
+          [item.id]: localUri,
+        }));
+        setMessages((current) =>
+          current.map((message) =>
             message.id === item.id
               ? {
                   ...message,
                   mediaUrl: localUri,
                   mediaSizeBytes:
-                    downloadedSizeBytes || message.mediaSizeBytes || undefined,
+                    sizeBytes || message.mediaSizeBytes || undefined,
                 }
               : message,
           ),
-          savedAt: Date.now(),
+        );
+        const key = `${ROOM_MEDIA_CACHE_PREFIX}${currentUserId}:${roomId}`;
+        try {
+          const raw = await AsyncStorage.getItem(key);
+          const stored = raw ? JSON.parse(raw) : {};
+          stored[item.id] = localUri;
+          await AsyncStorage.setItem(key, JSON.stringify(stored));
+        } catch (cacheError) {
+          // The SQLCipher media index is authoritative; a legacy index failure
+          // must not turn an already-completed download into a failed download.
+          console.warn(
+            "[1Go Room Chat] Legacy media index update skipped:",
+            cacheError,
+          );
+        }
+        const cachedRoom = roomScreenCache.get(roomId);
+        if (cachedRoom) {
+          roomScreenCache.set(roomId, {
+            ...cachedRoom,
+            messages: cachedRoom.messages.map((message) =>
+              message.id === item.id
+                ? {
+                    ...message,
+                    mediaUrl: localUri,
+                    mediaSizeBytes:
+                      sizeBytes || message.mediaSizeBytes || undefined,
+                  }
+                : message,
+            ),
+            savedAt: Date.now(),
+          });
+        }
+      };
+
+      try {
+        try {
+          const durable = await getStoredMedia(
+            currentUserId,
+            `room:${roomId}:${item.id}`,
+          );
+          if (durable) {
+            await markDownloaded(
+              durable.localUri,
+              durable.sizeBytes || undefined,
+            );
+            return durable.localUri;
+          }
+        } catch {
+          // Fall through to the legacy per-room media cache.
+        }
+
+        const existing = item.mediaUrl;
+        if (isRoomMediaLocalUri(existing)) {
+          const info = await FileSystem.getInfoAsync(existing);
+          if (info.exists) {
+            const fileName = String(
+              item.attachmentMetadata?.name || `${item.messageType}-${item.id}`,
+            );
+            const mimeType = getRoomAttachmentMimeType(
+              fileName,
+              item.attachmentMetadata?.mimeType,
+            );
+            const durable = await persistMediaForOffline(currentUserId, {
+              mediaKey: `room:${roomId}:${item.id}`,
+              uri: existing,
+              mimeType,
+              pinned: true,
+            });
+            await markDownloaded(
+              durable.localUri,
+              durable.sizeBytes || undefined,
+            );
+            return durable.localUri;
+          }
+        }
+
+        const remoteUrl = await createMediaUrl(
+          item.mediaPath || item.mediaUrl,
+          false,
+        );
+        if (!remoteUrl)
+          throw new Error("The attachment could not be prepared for download.");
+        const baseDirectory = FileSystem.documentDirectory;
+        if (!baseDirectory)
+          throw new Error("This device does not provide persistent storage.");
+        const folder = `${baseDirectory}1go-chat-media/room/${roomId}/`;
+        await FileSystem.makeDirectoryAsync(folder, { intermediates: true });
+        const storedFileName =
+          String(item.mediaPath || "")
+            .split("?")[0]
+            .split("/")
+            .pop() || "";
+        const name = String(
+          item.attachmentMetadata?.name ||
+            (/\.[a-z0-9]{1,10}$/i.test(storedFileName)
+              ? storedFileName
+              : `${item.messageType}-${item.id}`),
+        );
+        const mimeType = getRoomAttachmentMimeType(
+          name,
+          item.attachmentMetadata?.mimeType,
+        );
+        const safeName = safeRoomAttachmentName(name, mimeType);
+        const extension = safeName.split(".").pop() || "bin";
+        const destination = `${folder}${item.id}.${extension}`;
+        const previous = await FileSystem.getInfoAsync(destination);
+        let localUri = destination;
+        if (!previous.exists) {
+          const downloaded = await FileSystem.downloadAsync(
+            remoteUrl,
+            destination,
+          );
+          if (!downloaded?.uri)
+            throw new Error("The attachment download did not complete.");
+          localUri = downloaded.uri;
+        }
+        const info = await FileSystem.getInfoAsync(localUri);
+        const downloadedSizeBytes =
+          "size" in info && typeof info.size === "number" ? info.size : 0;
+        const durable = await persistMediaForOffline(currentUserId, {
+          mediaKey: `room:${roomId}:${item.id}`,
+          uri: localUri,
+          mimeType,
+          pinned: true,
         });
+        localUri = durable.localUri;
+        await markDownloaded(
+          localUri,
+          downloadedSizeBytes || durable.sizeBytes || undefined,
+        );
+        return localUri;
+      } catch (error: any) {
+        Alert.alert(
+          "Download failed",
+          error?.message || "Unable to download this attachment.",
+        );
+        return null;
+      } finally {
+        setMediaDownloading((current) => ({ ...current, [item.id]: false }));
       }
-      return localUri;
-    } catch (error: any) {
-      Alert.alert("Download failed", error?.message || "Unable to download this attachment.");
-      return null;
-    } finally {
-      setMediaDownloading((current) => ({ ...current, [item.id]: false }));
-    }
-  }, [createMediaUrl, mediaDownloading, roomId]);
+    },
+    [createMediaUrl, mediaDownloading, roomId],
+  );
+
+  const openRoomMediaAlbum = useCallback(
+    async (items: ChatMessage[], index: number) => {
+      const selected = items[index];
+      if (!selected) return;
+
+      // Never expose the original remote media in the viewer. Download it first;
+      // the low-resolution thumbnail remains visible in the chat while this runs.
+      const localUri = isRoomMediaLocalUri(selected.mediaUrl)
+        ? selected.mediaUrl
+        : await downloadRoomMedia(selected);
+      if (!localUri) return;
+
+      const readyItems = items.map((entry) =>
+        entry.id === selected.id ? { ...entry, mediaUrl: localUri } : entry,
+      );
+      setMediaAlbumIndex(index);
+      setMediaAlbumViewer({ items: readyItems, index });
+    },
+    [downloadRoomMedia],
+  );
+
+  const downloadRoomMediaAlbumPage = useCallback(
+    (index: number) => {
+      const selected = mediaAlbumViewer?.items[index];
+      if (!selected || isRoomMediaLocalUri(selected.mediaUrl)) return;
+
+      void downloadRoomMedia(selected).then((localUri) => {
+        if (!localUri) return;
+        setMediaAlbumViewer((current) =>
+          current
+            ? {
+                ...current,
+                items: current.items.map((entry) =>
+                  entry.id === selected.id
+                    ? { ...entry, mediaUrl: localUri }
+                    : entry,
+                ),
+              }
+            : current,
+        );
+      });
+    },
+    [downloadRoomMedia, mediaAlbumViewer],
+  );
 
   const openRoomAttachmentDocument = useCallback(
     async (item: ChatMessage) => {
@@ -9762,10 +12748,16 @@ export default function RoomChatScreen() {
             view_once: false,
           });
         if (joinNoticeError) {
-          console.warn("[1Go Room Chat] Join notice could not be saved:", joinNoticeError.message);
+          console.warn(
+            "[1Go Room Chat] Join notice could not be saved:",
+            joinNoticeError.message,
+          );
         }
       } catch (joinNoticeError: any) {
-        console.warn("[1Go Room Chat] Join notice could not be saved:", joinNoticeError?.message || joinNoticeError);
+        console.warn(
+          "[1Go Room Chat] Join notice could not be saved:",
+          joinNoticeError?.message || joinNoticeError,
+        );
       }
 
       await loadRoom(currentUserId);
@@ -9924,7 +12916,7 @@ export default function RoomChatScreen() {
           onImagePress={openImage}
           onImageSize={handleImageSize}
           onDocumentPress={openRoomAttachmentDocument}
-          onDownloadMedia={(selected) => void downloadRoomMedia(selected)}
+          onDownloadMedia={downloadRoomMedia}
           downloadingMedia={Boolean(mediaDownloading[item.id])}
           onVideoPress={(selected, currentTime, wasPlaying) => {
             if (!selected.mediaUrl) return;
@@ -9934,6 +12926,7 @@ export default function RoomChatScreen() {
             setViewerUrl(selected.mediaUrl);
           }}
           mediaPreviewUri={mediaPreviewUrls[item.id] || null}
+          downloadedMediaUri={downloadedRoomMediaUris[item.id] || null}
           onAudioPlaybackStart={() => void cacheRoomVoiceNoteOffline(item)}
           onLocationPress={openRoomAttachmentLocation}
           onOpenPost={(postId, mediaIndex, autoPlay) =>
@@ -9969,6 +12962,7 @@ export default function RoomChatScreen() {
           onOpenViewOnce={(selected) => void openViewOnce(selected)}
           onLongPress={handleMessageLongPress}
           onSwipeReply={startMessageReplyFromGesture}
+          onRetrySend={(message) => void retryRoomTextMessage(message)}
           reactions={messageReactions[item.id] || []}
           readByCount={messageReadBy[item.id] || 0}
           deliveredToCount={messageDeliveredTo[item.id] || 0}
@@ -9992,6 +12986,7 @@ export default function RoomChatScreen() {
       downloadRoomMedia,
       mediaDownloading,
       mediaPreviewUrls,
+      downloadedRoomMediaUris,
       openRoomAttachmentLocation,
       handleParticipantAvatarPress,
       handleParticipantAvatarPreviewPress,
@@ -10001,39 +12996,67 @@ export default function RoomChatScreen() {
       messageReadBy,
       visibleMessages,
       openImage,
-      screenWidth,
       startMessageReplyFromGesture,
       highlightedMessageId,
       openViewOnce,
+      retryRoomTextMessage,
       cacheRoomVoiceNoteOffline,
       router,
-      screenWidth,
-      mediaPreviewUrls,
-      mediaDownloading,
-      handleMessageLongPress,
-      downloadRoomMedia,
     ],
   );
 
   const renderTimelineItem = useCallback(
     ({ item }: { item: RoomTimelineItem; index: number }) => {
       if (item.kind === "unread") {
-        return <View style={{ alignSelf: "center", paddingHorizontal: 12, paddingVertical: 5, borderRadius: 14, marginVertical: 8, backgroundColor: colors.disabledBackground }}><Text style={{ color: colors.textSecondary, fontSize: 11, fontWeight: "800" }}>Unread messages</Text></View>;
+        return (
+          <View
+            style={{
+              alignSelf: "center",
+              paddingHorizontal: 12,
+              paddingVertical: 5,
+              borderRadius: 14,
+              marginVertical: 8,
+              backgroundColor: colors.disabledBackground,
+            }}
+          >
+            <Text
+              style={{
+                color: colors.textSecondary,
+                fontSize: 11,
+                fontWeight: "800",
+              }}
+            >
+              Unread messages
+            </Text>
+          </View>
+        );
       }
       if (item.kind === "mediaGroup") {
         const first = item.messages[0];
         return (
-          <View style={{ width: "100%", alignItems: first.senderId === userIdRef.current ? "flex-end" : "flex-start", paddingHorizontal: 8 }}>
+          <View
+            style={{
+              width: "100%",
+              alignItems:
+                first.senderId === userIdRef.current
+                  ? "flex-end"
+                  : "flex-start",
+              paddingHorizontal: 8,
+            }}
+          >
             <RoomMediaAlbumGrid
               items={item.messages}
               isOwn={first.senderId === userIdRef.current}
               width={Math.min(screenWidth * 0.72, 300)}
               previewUrls={mediaPreviewUrls}
               downloading={mediaDownloading}
+              downloadedMediaUris={downloadedRoomMediaUris}
               colors={colors}
-              onOpen={(items, index) => { setMediaAlbumIndex(index); setMediaAlbumViewer({ items, index }); }}
+              onOpen={(items, index) => void openRoomMediaAlbum(items, index)}
               onLongPress={handleMessageLongPress}
-              onDownload={(selected) => void downloadRoomMedia(selected)}
+              onDownload={(items, index) =>
+                void openRoomMediaAlbum(items, index)
+              }
             />
           </View>
         );
@@ -10076,6 +13099,10 @@ export default function RoomChatScreen() {
       closePollInChat,
       colors,
       isRoomAdmin,
+      openRoomMediaAlbum,
+      downloadedRoomMediaUris,
+      mediaPreviewUrls,
+      mediaDownloading,
       renderMessage,
       respondToEventInChat,
       visibleMessages,
@@ -10126,11 +13153,16 @@ export default function RoomChatScreen() {
             { onConflict: "message_id,user_id" },
           )
           .then((result: { error: { message: string } | null }) => {
-            if (result.error)
+            if (result.error) {
               console.warn(
                 "Unable to save room read receipts:",
                 result.error.message,
               );
+            } else {
+              broadcastRoomReceiptChanges(
+                readableMessages.map((message) => message.id),
+              );
+            }
           });
       }
 
@@ -10138,15 +13170,18 @@ export default function RoomChatScreen() {
     },
   ).current;
 
-  const persistRoomScrollPosition = useCallback((event: any) => {
-    const currentUserId = userIdRef.current;
-    if (!currentUserId || !roomId) return;
-    const offsetY = Number(event?.nativeEvent?.contentOffset?.y ?? 0);
-    void saveFeedPosition(currentUserId, `room_chat:${roomId}`, {
-      itemId: null,
-      offsetY: Math.max(0, offsetY),
-    }).catch(() => undefined);
-  }, [roomId]);
+  const persistRoomScrollPosition = useCallback(
+    (event: any) => {
+      const currentUserId = userIdRef.current;
+      if (!currentUserId || !roomId) return;
+      const offsetY = Number(event?.nativeEvent?.contentOffset?.y ?? 0);
+      void saveFeedPosition(currentUserId, `room_chat:${roomId}`, {
+        itemId: null,
+        offsetY: Math.max(0, offsetY),
+      }).catch(() => undefined);
+    },
+    [roomId],
+  );
 
   const handleMessagesScroll = useCallback(
     (event: any) => {
@@ -10991,6 +14026,84 @@ export default function RoomChatScreen() {
               colors={colors}
               mode={colorScheme === "dark" ? "dark" : "light"}
             />
+            {roomHighlights.length > 0 ? (
+              <View
+                style={{
+                  marginHorizontal: 12,
+                  marginTop: 9,
+                  marginBottom: 4,
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  borderRadius: 13,
+                  borderWidth: 1,
+                  borderColor: `${colors.primary}55`,
+                  backgroundColor: colors.surface,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 10,
+                }}
+              >
+                <Ionicons
+                  name={
+                    roomHighlights[0].kind === "mention"
+                      ? "at"
+                      : "chatbubble-ellipses-outline"
+                  }
+                  size={19}
+                  color={colors.primary}
+                />
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text
+                    style={{
+                      color: colors.textPrimary,
+                      fontSize: 12,
+                      fontWeight: "800",
+                    }}
+                    numberOfLines={1}
+                  >
+                    {roomHighlights.length} new{" "}
+                    {roomHighlights.length === 1
+                      ? "reply or mention"
+                      : "replies or mentions"}
+                  </Text>
+                  <Text
+                    style={{
+                      color: colors.textSecondary,
+                      fontSize: 11,
+                      marginTop: 2,
+                    }}
+                    numberOfLines={1}
+                  >
+                    {roomHighlights[0].kind === "mention"
+                      ? "Someone mentioned you in this room"
+                      : "Someone replied to your message"}
+                  </Text>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Go to next room reply or mention"
+                  disabled={highlightNavigationBusy}
+                  onPress={() => void jumpToNextRoomHighlight()}
+                  style={{
+                    paddingHorizontal: 11,
+                    paddingVertical: 8,
+                    borderRadius: 9,
+                    backgroundColor: colors.primary,
+                    opacity: highlightNavigationBusy ? 0.65 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: "#FFFFFF",
+                      fontSize: 11,
+                      fontWeight: "800",
+                    }}
+                  >
+                    {highlightNavigationBusy ? "Opening..." : "View next"}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
             {pinnedMessages.length > 0 ? (
               <View
                 style={[
@@ -11129,20 +14242,40 @@ export default function RoomChatScreen() {
                 if (floatingDateTimeoutRef.current) {
                   clearTimeout(floatingDateTimeoutRef.current);
                 }
-                floatingDateTimeoutRef.current = setTimeout(() => setShowFloatingDate(false), 500);
+                floatingDateTimeoutRef.current = setTimeout(
+                  () => setShowFloatingDate(false),
+                  500,
+                );
               }}
               onScrollBeginDrag={() => setUnreadMessageId(null)}
               onContentSizeChange={() => {
                 if (!initialScrollDoneRef.current && timelineItems.length) {
                   initialScrollDoneRef.current = true;
                   requestAnimationFrame(() => {
-                    const unreadIndex = unreadMessageId ? timelineItems.findIndex((entry) => entry.kind === "unread") : -1;
+                    const unreadIndex = unreadMessageId
+                      ? timelineItems.findIndex(
+                          (entry) => entry.kind === "unread",
+                        )
+                      : -1;
                     if (unreadIndex >= 0) {
                       roomScrollRestoreAppliedRef.current = true;
-                      listRef.current?.scrollToIndex({ index: unreadIndex, animated: false, viewPosition: 0.12 });
-                    } else if (restoredRoomScrollOffsetRef.current !== null && !roomScrollRestoreAppliedRef.current) {
+                      listRef.current?.scrollToIndex({
+                        index: unreadIndex,
+                        animated: false,
+                        viewPosition: 0.12,
+                      });
+                    } else if (
+                      restoredRoomScrollOffsetRef.current !== null &&
+                      !roomScrollRestoreAppliedRef.current
+                    ) {
                       roomScrollRestoreAppliedRef.current = true;
-                      listRef.current?.scrollToOffset({ offset: Math.max(0, restoredRoomScrollOffsetRef.current), animated: false });
+                      listRef.current?.scrollToOffset({
+                        offset: Math.max(
+                          0,
+                          restoredRoomScrollOffsetRef.current,
+                        ),
+                        animated: false,
+                      });
                       restoredRoomScrollOffsetRef.current = null;
                     } else {
                       roomScrollRestoreAppliedRef.current = true;
@@ -12666,7 +15799,26 @@ export default function RoomChatScreen() {
 
             <Text style={styles.cameraTitle}>Preview</Text>
 
-            <View style={styles.cameraSpacer} />
+            <TouchableOpacity
+              activeOpacity={0.8}
+              disabled={uploadingImage || !cameraPhoto}
+              onPress={() => setShowImageCropEditor(true)}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                opacity: uploadingImage || !cameraPhoto ? 0.45 : 1,
+              }}
+            >
+              <Ionicons name="crop-outline" size={17} color="#FFFFFF" />
+              <Text
+                style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}
+              >
+                Crop
+              </Text>
+            </TouchableOpacity>
           </View>
 
           <View style={styles.cameraImageArea}>
@@ -12731,6 +15883,20 @@ export default function RoomChatScreen() {
           </View>
         </View>
       </Modal>
+
+      {cameraPhoto ? (
+        <RoomImageCropEditor
+          visible={showImageCropEditor}
+          uri={cameraPhoto.uri}
+          imageWidth={cameraPhoto.width}
+          imageHeight={cameraPhoto.height}
+          onCancel={() => setShowImageCropEditor(false)}
+          onApply={(croppedPhoto) => {
+            setCameraPhoto(croppedPhoto);
+            setShowImageCropEditor(false);
+          }}
+        />
+      ) : null}
 
       <Modal
         visible={Boolean(viewOncePreview)}
@@ -12937,19 +16103,74 @@ export default function RoomChatScreen() {
         statusBarTranslucent
         onRequestClose={() => setParticipantAvatarPreview(null)}
       >
-        <Pressable onPress={() => setParticipantAvatarPreview(null)} style={{ flex: 1, backgroundColor: "rgba(0,0,0,.92)", alignItems: "center", justifyContent: "center", padding: 24 }}>
-          <TouchableOpacity activeOpacity={0.8} onPress={() => setParticipantAvatarPreview(null)} style={[styles.viewerClose, { top: Math.max(insets.top, 18), right: 18 }]}>
+        <Pressable
+          onPress={() => setParticipantAvatarPreview(null)}
+          style={{
+            flex: 1,
+            backgroundColor: "rgba(0,0,0,.92)",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <TouchableOpacity
+            activeOpacity={0.8}
+            onPress={() => setParticipantAvatarPreview(null)}
+            style={[
+              styles.viewerClose,
+              { top: Math.max(insets.top, 18), right: 18 },
+            ]}
+          >
             <Ionicons name="close" size={25} color="#FFFFFF" />
           </TouchableOpacity>
           {participantAvatarPreview?.uri ? (
-            <Image source={{ uri: participantAvatarPreview.uri, cache: "force-cache" }} style={{ width: "100%", maxWidth: 360, height: 420, borderRadius: 16 }} resizeMode="contain" />
+            <Image
+              source={{
+                uri: participantAvatarPreview.uri,
+                cache: "force-cache",
+              }}
+              style={{
+                width: "100%",
+                maxWidth: 360,
+                height: 420,
+                borderRadius: 16,
+              }}
+              resizeMode="contain"
+            />
           ) : (
-            <View style={{ alignItems: "center", justifyContent: "center", width: 220, height: 220, borderRadius: 110, backgroundColor: "#26344B" }}>
+            <View
+              style={{
+                alignItems: "center",
+                justifyContent: "center",
+                width: 220,
+                height: 220,
+                borderRadius: 110,
+                backgroundColor: "#26344B",
+              }}
+            >
               <Ionicons name="person-outline" size={76} color="#FFFFFF" />
-              <Text style={{ color: "#FFFFFF", fontSize: 13, fontWeight: "700", marginTop: 12 }}>No profile picture</Text>
+              <Text
+                style={{
+                  color: "#FFFFFF",
+                  fontSize: 13,
+                  fontWeight: "700",
+                  marginTop: 12,
+                }}
+              >
+                No profile picture
+              </Text>
             </View>
           )}
-          <Text style={{ color: "#FFFFFF", fontSize: 15, fontWeight: "800", marginTop: 18 }}>{participantAvatarPreview?.name || "Participant"}</Text>
+          <Text
+            style={{
+              color: "#FFFFFF",
+              fontSize: 15,
+              fontWeight: "800",
+              marginTop: 18,
+            }}
+          >
+            {participantAvatarPreview?.name || "Participant"}
+          </Text>
         </Pressable>
       </Modal>
 
@@ -12961,38 +16182,177 @@ export default function RoomChatScreen() {
         onRequestClose={() => setMediaAlbumViewer(null)}
       >
         <View style={styles.viewer}>
-          <TouchableOpacity activeOpacity={0.8} onPress={() => setMediaAlbumViewer(null)} style={[styles.viewerClose, { top: Math.max(insets.top, 18) }]}>
+          <TouchableOpacity
+            activeOpacity={0.8}
+            onPress={() => setMediaAlbumViewer(null)}
+            style={[styles.viewerClose, { top: Math.max(insets.top, 18) }]}
+          >
             <Ionicons name="close" size={25} color="#FFFFFF" />
           </TouchableOpacity>
           {mediaAlbumViewer ? (
             <>
-              <Text style={{ position: "absolute", top: Math.max(insets.top, 18) + 5, alignSelf: "center", color: "#FFFFFF", fontSize: 13, fontWeight: "800" }}>{mediaAlbumIndex + 1} / {mediaAlbumViewer.items.length}</Text>
+              <Text
+                style={{
+                  position: "absolute",
+                  top: Math.max(insets.top, 18) + 5,
+                  alignSelf: "center",
+                  color: "#FFFFFF",
+                  fontSize: 13,
+                  fontWeight: "800",
+                }}
+              >
+                {mediaAlbumIndex + 1} / {mediaAlbumViewer.items.length}
+              </Text>
               <ScrollView
-                ref={(ref) => { mediaAlbumScrollRef.current = ref; }}
+                ref={(ref) => {
+                  mediaAlbumScrollRef.current = ref;
+                }}
                 horizontal
                 pagingEnabled
                 showsHorizontalScrollIndicator={false}
-                contentOffset={{ x: mediaAlbumViewer.index * screenWidth, y: 0 }}
-                onMomentumScrollEnd={(event) => setMediaAlbumIndex(Math.round(event.nativeEvent.contentOffset.x / screenWidth))}
+                contentOffset={{
+                  x: mediaAlbumViewer.index * screenWidth,
+                  y: 0,
+                }}
+                onMomentumScrollEnd={(event) => {
+                  const nextIndex = Math.max(
+                    0,
+                    Math.min(
+                      mediaAlbumViewer.items.length - 1,
+                      Math.round(
+                        event.nativeEvent.contentOffset.x / screenWidth,
+                      ),
+                    ),
+                  );
+                  setMediaAlbumIndex(nextIndex);
+                  downloadRoomMediaAlbumPage(nextIndex);
+                }}
                 style={{ flex: 1, width: screenWidth }}
               >
-                {mediaAlbumViewer.items.map((entry, index) => (
-                  <View key={entry.id} style={{ width: screenWidth, height: "100%", alignItems: "center", justifyContent: "center", paddingTop: 60, paddingBottom: 40 }}>
-                    {index === mediaAlbumIndex ? (
-                      entry.messageType === "video" ? (
-                        entry.mediaUrl ? <FullScreenRoomVideo uri={entry.mediaUrl} autoPlay /> : <Image source={{ uri: mediaPreviewUrls[entry.id] || "" }} style={{ width: "100%", height: "80%" }} resizeMode="contain" />
-                      ) : (
-                        <Image source={{ uri: entry.mediaUrl || mediaPreviewUrls[entry.id] || "" }} style={{ width: "100%", height: "85%" }} resizeMode="contain" fadeDuration={0} />
-                      )
-                    ) : null}
-                  </View>
-                ))}
+                {mediaAlbumViewer.items.map((entry, index) => {
+                  const localUri = isRoomMediaLocalUri(entry.mediaUrl)
+                    ? entry.mediaUrl
+                    : null;
+                  const previewUri =
+                    mediaPreviewUrls[entry.id] ||
+                    entry.attachmentMetadata?.thumbnailUrl ||
+                    null;
+                  const downloadingOriginal = Boolean(
+                    mediaDownloading[entry.id],
+                  );
+                  return (
+                    <View
+                      key={entry.id}
+                      style={{
+                        width: screenWidth,
+                        height: "100%",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        paddingTop: 60,
+                        paddingBottom: 40,
+                      }}
+                    >
+                      {index === mediaAlbumIndex ? (
+                        localUri ? (
+                          entry.messageType === "video" ? (
+                            <FullScreenRoomVideo uri={localUri} autoPlay />
+                          ) : (
+                            <Image
+                              source={{ uri: localUri, cache: "force-cache" }}
+                              style={{ width: "100%", height: "85%" }}
+                              resizeMode="contain"
+                              fadeDuration={0}
+                            />
+                          )
+                        ) : (
+                          <View
+                            style={{
+                              width: "100%",
+                              height: "80%",
+                              alignItems: "center",
+                              justifyContent: "center",
+                            }}
+                          >
+                            {previewUri ? (
+                              <Image
+                                source={{
+                                  uri: previewUri,
+                                  cache: "force-cache",
+                                }}
+                                style={{
+                                  width: "100%",
+                                  height: "100%",
+                                  opacity: 0.7,
+                                }}
+                                blurRadius={3}
+                                resizeMode="contain"
+                              />
+                            ) : (
+                              <View
+                                style={{
+                                  width: 180,
+                                  height: 180,
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  borderRadius: 18,
+                                  backgroundColor: "#26344B",
+                                }}
+                              >
+                                <Ionicons
+                                  name={
+                                    entry.messageType === "video"
+                                      ? "videocam-outline"
+                                      : "image-outline"
+                                  }
+                                  size={48}
+                                  color="#FFFFFF"
+                                />
+                              </View>
+                            )}
+                            <View
+                              pointerEvents="none"
+                              style={{
+                                position: "absolute",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                paddingHorizontal: 18,
+                                paddingVertical: 14,
+                                borderRadius: 14,
+                                backgroundColor: "rgba(15,23,42,.78)",
+                              }}
+                            >
+                              {downloadingOriginal ? (
+                                <ActivityIndicator
+                                  size="large"
+                                  color="#FFFFFF"
+                                />
+                              ) : (
+                                <Ionicons
+                                  name="download-outline"
+                                  size={25}
+                                  color="#FFFFFF"
+                                />
+                              )}
+                              <Text
+                                style={{
+                                  color: "#FFFFFF",
+                                  fontSize: 12,
+                                  fontWeight: "700",
+                                  marginTop: 8,
+                                }}
+                              >
+                                {downloadingOriginal
+                                  ? "Downloading original…"
+                                  : "Preparing original…"}
+                              </Text>
+                            </View>
+                          </View>
+                        )
+                      ) : null}
+                    </View>
+                  );
+                })}
               </ScrollView>
-              {mediaAlbumViewer.items[mediaAlbumIndex] ? (
-                <TouchableOpacity activeOpacity={0.8} onPress={() => { const selected = mediaAlbumViewer.items[mediaAlbumIndex]; void downloadRoomMedia(selected).then((uri) => { if (uri) setMediaAlbumViewer((current) => current ? { ...current, items: current.items.map((entry) => entry.id === selected.id ? { ...entry, mediaUrl: uri } : entry) } : current); }); }} style={{ position: "absolute", top: Math.max(insets.top, 18) + 48, right: 18, width: 42, height: 42, borderRadius: 21, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(15,23,42,.82)" }} accessibilityRole="button" accessibilityLabel="Download this media">
-                  <Ionicons name="download-outline" size={21} color="#FFFFFF" />
-                </TouchableOpacity>
-              ) : null}
             </>
           ) : null}
         </View>
@@ -13003,12 +16363,22 @@ export default function RoomChatScreen() {
         transparent
         animationType="fade"
         statusBarTranslucent
-        onRequestClose={() => { setViewerUrl(null); setViewerIsVideo(false); setViewerVideoStartAt(0); setViewerVideoAutoPlay(false); }}
+        onRequestClose={() => {
+          setViewerUrl(null);
+          setViewerIsVideo(false);
+          setViewerVideoStartAt(0);
+          setViewerVideoAutoPlay(false);
+        }}
       >
         <View style={styles.viewer}>
           <TouchableOpacity
             activeOpacity={0.8}
-            onPress={() => { setViewerUrl(null); setViewerIsVideo(false); setViewerVideoStartAt(0); setViewerVideoAutoPlay(false); }}
+            onPress={() => {
+              setViewerUrl(null);
+              setViewerIsVideo(false);
+              setViewerVideoStartAt(0);
+              setViewerVideoAutoPlay(false);
+            }}
             style={[
               styles.viewerClose,
               {
@@ -13021,9 +16391,18 @@ export default function RoomChatScreen() {
 
           {viewerUrl ? (
             viewerIsVideo ? (
-              <FullScreenRoomVideo uri={viewerUrl} startAtSeconds={viewerVideoStartAt} autoPlay={viewerVideoAutoPlay} />
+              <FullScreenRoomVideo
+                uri={viewerUrl}
+                startAtSeconds={viewerVideoStartAt}
+                autoPlay={viewerVideoAutoPlay}
+              />
             ) : (
-              <Image source={{ uri: viewerUrl, cache: "force-cache" }} style={styles.viewerImage} resizeMode="contain" fadeDuration={0} />
+              <Image
+                source={{ uri: viewerUrl, cache: "force-cache" }}
+                style={styles.viewerImage}
+                resizeMode="contain"
+                fadeDuration={0}
+              />
             )
           ) : null}
         </View>

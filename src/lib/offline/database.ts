@@ -16,56 +16,82 @@ export function isExpoGoEnvironment(): boolean {
 
 function safeAccountDatabaseName(userId: string): string {
   const safeId = userId.replace(/[^a-zA-Z0-9_-]/g, "_");
-  if (!safeId) throw new Error("A valid account ID is required for offline storage.");
-  // Versioned filename keeps any Stage 1 plaintext prototype database untouched.
-  return `1go-offline-secure-v1-${safeId}.db`;
+  if (!safeId)
+    throw new Error("A valid account ID is required for offline storage.");
+  // New filename preserves the previously failing v1 database for diagnosis/recovery.
+  return `1go-offline-secure-v3-${safeId}.db`;
 }
 
 /** Opens one SQLCipher-encrypted SQLite database per authenticated account. */
-export async function openOfflineDatabase(userId: string): Promise<OfflineDatabase> {
-  if (!userId?.trim()) throw new Error("Cannot open offline storage without an account ID.");
+export async function openOfflineDatabase(
+  userId: string,
+): Promise<OfflineDatabase> {
+  if (!userId?.trim())
+    throw new Error("Cannot open offline storage without an account ID.");
   if (isExpoGoEnvironment()) {
     throw new Error(
       "Encrypted offline storage is unavailable in Expo Go. Continue testing online with the existing AsyncStorage fallback, then use the 1Go custom development build for SQLCipher offline storage.",
     );
   }
   if (Platform.OS !== "android" && Platform.OS !== "ios") {
-    throw new Error("The encrypted 1Go offline database is currently supported on Android and iOS only.");
+    throw new Error(
+      "The encrypted 1Go offline database is currently supported on Android and iOS only.",
+    );
   }
 
   const existing = databasePromises.get(userId);
   if (existing) return existing;
 
   const opening = (async () => {
+    let stage = "reading the account encryption key";
     const encryptionKey = await getOrCreateOfflineDatabaseKey(userId);
     const databaseName = safeAccountDatabaseName(userId);
     let db: SQLite.SQLiteDatabase | null = null;
 
     try {
+      stage = "opening the new v3 database file";
       db = await SQLite.openDatabaseAsync(databaseName);
 
-      // SQLCipher key must be set before any schema, version, or pragma reads.
-      // The key contains only validated hexadecimal characters.
-      await db.execAsync(`PRAGMA key = \"x'${encryptionKey}'\";`);
-
+      stage = "checking SQLCipher support in this installed app";
       const cipher = await db.getFirstAsync<{ cipher_version: string }>(
         "PRAGMA cipher_version;",
       );
       if (!cipher?.cipher_version) {
-        // Expo Go / a non-SQLCipher build may create an empty plaintext file
-        // when openDatabaseAsync runs. Remove that empty file before failing
-        // so a later SQLCipher-enabled build can create the encrypted DB.
+        // v3 is a new, versioned filename and has not been used for app data.
+        // Remove only this empty/unusable file if SQLCipher is missing, so a
+        // later SQLCipher-enabled build does not inherit a plaintext file.
         await db.closeAsync();
         db = null;
-        await SQLite.deleteDatabaseAsync(databaseName);
+        try {
+          await SQLite.deleteDatabaseAsync(databaseName);
+        } catch {
+          // Preserve the actionable SQLCipher error below.
+        }
         throw new Error(
-          "SQLCipher is unavailable in this app build. Install the expo-sqlite SQLCipher config and rebuild the Android/iOS development app; Expo Go does not include SQLCipher.",
+          "SQLCipher is not included in this installed app. The unused v3 database file was removed. Confirm expo-sqlite has useSQLCipher enabled and install the custom Development build.",
         );
       }
 
+      stage = "applying the account encryption key";
+      await db.execAsync(`PRAGMA key = "x'${encryptionKey}'";`);
+
+      stage = "checking whether the v3 database can be read";
+      try {
+        await db.getFirstAsync<{ table_count: number }>(
+          "SELECT COUNT(*) AS table_count FROM sqlite_master;",
+        );
+      } catch (error) {
+        throw new Error(
+          `The v3 database could not be decrypted/read with this account's SQLCipher key. The older v1 and v2 files were not changed. Original error: ${String(error)}`,
+        );
+      }
+
+      stage = "enabling SQLite journal and foreign-key settings";
       await db.execAsync(
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
       );
+
+      stage = "applying local database migrations";
       await applyOfflineMigrations(db);
       return db;
     } catch (error) {
@@ -76,7 +102,10 @@ export async function openOfflineDatabase(userId: string): Promise<OfflineDataba
           // Preserve the initialization error.
         }
       }
-      throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `[1Go Offline Database] Failed while ${stage}: ${detail}`,
+      );
     }
   })();
 

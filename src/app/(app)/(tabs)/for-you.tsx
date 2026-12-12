@@ -36,6 +36,7 @@ import {
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
+import * as Crypto from "expo-crypto";
 import * as ExpoLinking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
 import { Ionicons } from "@expo/vector-icons";
@@ -64,12 +65,15 @@ import {
 } from "@/lib/offline/network";
 import {
   getCachedRecord,
+  getCachedRecords,
   saveFeedPosition,
   getFeedPosition,
   cacheRecord,
   getOfflinePreference,
   setOfflinePreference,
 } from "@/lib/offline/cache-manager";
+import { enqueueOfflineOperation } from "@/lib/offline/sync-queue";
+import { runOfflineSyncCycle } from "@/lib/offline/sync-engine";
 import {
   getStoredMedia,
   persistMediaForOffline,
@@ -86,6 +90,31 @@ const ROOM_BUCKET = "room-media";
 const SIGNED_URL_SECONDS = 60 * 60;
 const MAX_FEED_POSTS = 60;
 const MAX_FEED_CANDIDATES = 180;
+const FEED_PREFERENCE_TIMEOUT_MS = 8_000;
+const FEED_REQUEST_TIMEOUT_MS = 20_000;
+
+function withTimeout<T>(
+  operation: PromiseLike<T>,
+  operationName: string,
+  timeoutMs = FEED_REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      reject(new Error(`${operationName} timed out. Please try again.`));
+    }, timeoutMs);
+
+    Promise.resolve(operation).then(
+      (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      },
+    );
+  });
+}
 
 // Expo Go does not include SQLCipher. A custom 1Go development/preview build
 // has appOwnership === null and can use the encrypted offline database.
@@ -383,6 +412,8 @@ type CommentItem = {
   reactionCounts?: ReactionCounts;
   myReaction?: ReactionType | null;
   mediaItems?: CommentMediaItem[];
+  deliveryStatus?: "queued" | "sending" | "sent" | "failed";
+  deliveryError?: string | null;
 };
 
 type CommentNode = CommentItem & { children: CommentNode[] };
@@ -1604,6 +1635,20 @@ function safeString(value: unknown, fallback = "") {
   return typeof value === "string" ? value.trim() : fallback;
 }
 
+function isOfflineCommentNetworkError(error: unknown): boolean {
+  const value = String(
+    (error as any)?.message || (error as any)?.details || error || "",
+  );
+  const rawStatus = (error as any)?.status ?? (error as any)?.statusCode;
+  const status = rawStatus == null ? null : Number(rawStatus);
+  return (
+    (status !== null && (status === 0 || status >= 500)) ||
+    /network request failed|failed to fetch|fetch failed|load failed|offline|timed? out|connection (?:lost|reset|closed)|econn|enetunreach|etimedout|transport failure/i.test(
+      value,
+    )
+  );
+}
+
 /**
  * Open ordinary website links in a real browser Custom Tab. On Android this
  * avoids handing https links to unrelated apps that register broken web-link
@@ -2045,9 +2090,10 @@ async function resolvePrivateUrl(
   if (/^https?:\/\//i.test(value)) return value;
   const path = normalizeStoragePath(bucket, value);
   if (!path) return null;
-  const { data, error } = await supabase.storage
-    .from(bucket)
-    .createSignedUrl(path, SIGNED_URL_SECONDS);
+  const { data, error } = await withTimeout(
+    supabase.storage.from(bucket).createSignedUrl(path, SIGNED_URL_SECONDS),
+    "Media URL resolution",
+  );
   if (error || !data?.signedUrl) return null;
   return data.signedUrl;
 }
@@ -3969,6 +4015,28 @@ function CommentNodeView({
                   Edited
                 </Text>
               ) : null}
+              {node.authorId === currentUserId &&
+              node.deliveryStatus &&
+              node.deliveryStatus !== "sent" ? (
+                <Text
+                  style={{
+                    marginLeft: 7,
+                    color:
+                      node.deliveryStatus === "failed"
+                        ? "#DC2626"
+                        : colors.textSecondary,
+                    fontSize: 10.5,
+                    lineHeight: 15,
+                    fontWeight: "700",
+                  }}
+                >
+                  {node.deliveryStatus === "failed"
+                    ? "Not sent"
+                    : node.deliveryStatus === "sending"
+                      ? "Sending…"
+                      : "Waiting to send"}
+                </Text>
+              ) : null}
             </View>
             <View style={{ flex: 1 }} />
             <View
@@ -5536,6 +5604,9 @@ export default function ForYouScreen() {
   const [actionSheet, setActionSheet] = useState<ForYouActionSheetState>(null);
   const [commentKeyboardVisible, setCommentKeyboardVisible] = useState(false);
   const commentInputRef = useRef<TextInput | null>(null);
+  const loadCommentsRef = useRef<(postId: string) => Promise<void>>(
+    async () => {},
+  );
   const blockedUserIdsRef = useRef<Set<string>>(new Set());
   const feedSessionSeedRef = useRef(String(Date.now()));
   const previouslyShownPostIdsRef = useRef<Set<string>>(new Set());
@@ -5648,18 +5719,22 @@ export default function ForYouScreen() {
       let savedFilter: FeedPostFilter = "all";
       if (!isExpoGoRuntime()) {
         try {
-          const [feedPreference, filterPreference] = await Promise.all([
-            getOfflinePreference<FeedTab>(
-              currentUserId,
-              "for_you_active_tab",
-              "forYou",
-            ),
-            getOfflinePreference<FeedPostFilter>(
-              currentUserId,
-              "for_you_post_filter",
-              "all",
-            ),
-          ]);
+          const [feedPreference, filterPreference] = await withTimeout(
+            Promise.all([
+              getOfflinePreference<FeedTab>(
+                currentUserId,
+                "for_you_active_tab",
+                "forYou",
+              ),
+              getOfflinePreference<FeedPostFilter>(
+                currentUserId,
+                "for_you_post_filter",
+                "all",
+              ),
+            ]),
+            "Saved feed preferences",
+            FEED_PREFERENCE_TIMEOUT_MS,
+          );
           if (feedPreference === "forYou" || feedPreference === "following") {
             savedFeed = feedPreference;
           }
@@ -6450,23 +6525,35 @@ ${shareUri}`,
     if (!currentUserId) {
       setPosts([]);
       setCurrentAvatarUrl(null);
+      setErrorText(null);
       setLoading(false);
       return;
     }
-    if (feedPreferencesUserId !== currentUserId) return;
+    if (feedPreferencesUserId !== currentUserId) {
+      setLoading(false);
+      return;
+    }
     let restoredFromDisk = false;
     if (!isExpoGoRuntime()) {
       try {
-        const cachedResult = await getCachedRecord<CachedFeedSnapshot>(
-          currentUserId,
-          "for_you_feed",
-          activeFeed,
+        const cachedResult = await withTimeout(
+          getCachedRecord<CachedFeedSnapshot>(
+            currentUserId,
+            "for_you_feed",
+            activeFeed,
+          ),
+          "Cached feed lookup",
+          FEED_PREFERENCE_TIMEOUT_MS,
         );
         if (cachedResult?.data?.posts?.length) {
-          const hydratedPosts = await Promise.all(
-            cachedResult.data.posts.map((post) =>
-              hydrateFeedPostFromLocalMedia(currentUserId, post),
+          const hydratedPosts = await withTimeout(
+            Promise.all(
+              cachedResult.data.posts.map((post) =>
+                hydrateFeedPostFromLocalMedia(currentUserId, post),
+              ),
             ),
+            "Cached feed media hydration",
+            FEED_PREFERENCE_TIMEOUT_MS,
           );
           setPosts(hydratedPosts);
           setFeedRestoreVersion((value) => value + 1);
@@ -6484,7 +6571,25 @@ ${shareUri}`,
       }
     }
 
-    const networkState = await getOfflineNetworkState();
+    let networkState: Awaited<ReturnType<typeof getOfflineNetworkState>>;
+    try {
+      networkState = await withTimeout(
+        getOfflineNetworkState(),
+        "Network status check",
+        FEED_PREFERENCE_TIMEOUT_MS,
+      );
+    } catch (error) {
+      console.warn("[1Go For You] Network status check failed:", error);
+      setLiveRooms([]);
+      if (!restoredFromDisk) setPosts([]);
+      setErrorText(
+        restoredFromDisk
+          ? "Your saved feed is available. We couldn't refresh it right now."
+          : "We couldn't check your connection. Pull down to try again.",
+      );
+      setLoading(false);
+      return;
+    }
     if (!networkState.isOnline) {
       setLiveRooms([]);
       liveRoomCandidatesRef.current = [];
@@ -6506,29 +6611,34 @@ ${shareUri}`,
         interestResult,
         blockResult,
         hiddenResult,
-      ] = await Promise.all([
-        supabase
-          .from("profiles")
-          .select("display_name, username, profile_photo_url, status")
-          .eq("id", currentUserId)
-          .maybeSingle(),
-        supabase
-          .from("user_follows")
-          .select("follower_id, followed_user_id, followed_organization_id")
-          .eq("follower_id", currentUserId),
-        supabase
-          .from("user_interests")
-          .select("interest_id")
-          .eq("user_id", currentUserId),
-        supabase
-          .from("user_blocks")
-          .select("blocker_id, blocked_id")
-          .or(`blocker_id.eq.${currentUserId},blocked_id.eq.${currentUserId}`),
-        supabase
-          .from("post_hides")
-          .select("post_id")
-          .eq("user_id", currentUserId),
-      ]);
+      ] = await withTimeout(
+        Promise.all([
+          supabase
+            .from("profiles")
+            .select("display_name, username, profile_photo_url, status")
+            .eq("id", currentUserId)
+            .maybeSingle(),
+          supabase
+            .from("user_follows")
+            .select("follower_id, followed_user_id, followed_organization_id")
+            .eq("follower_id", currentUserId),
+          supabase
+            .from("user_interests")
+            .select("interest_id")
+            .eq("user_id", currentUserId),
+          supabase
+            .from("user_blocks")
+            .select("blocker_id, blocked_id")
+            .or(
+              `blocker_id.eq.${currentUserId},blocked_id.eq.${currentUserId}`,
+            ),
+          supabase
+            .from("post_hides")
+            .select("post_id")
+            .eq("user_id", currentUserId),
+        ]),
+        "Feed profile and preference requests",
+      );
       if (profileResult.error) throw profileResult.error;
       if (followResult.error) throw followResult.error;
       if (interestResult.error) throw interestResult.error;
@@ -6571,30 +6681,33 @@ ${shareUri}`,
       let rawPostRows: RawPost[] = [];
       if (activeFeed === "following") {
         const [followedUsersResult, followedOrganizationsResult] =
-          await Promise.all([
-            followedUserIds.size
-              ? supabase
-                  .from("posts")
-                  .select(
-                    "id, author_user_id, author_organization_id, room_id, topic_id, body, visibility, created_at, updated_at",
-                  )
-                  .eq("visibility", "public")
-                  .in("author_user_id", [...followedUserIds])
-                  .order("created_at", { ascending: false })
-                  .limit(MAX_FEED_POSTS)
-              : Promise.resolve({ data: [], error: null }),
-            followedOrganizationIds.size
-              ? supabase
-                  .from("posts")
-                  .select(
-                    "id, author_user_id, author_organization_id, room_id, topic_id, body, visibility, created_at, updated_at",
-                  )
-                  .eq("visibility", "public")
-                  .in("author_organization_id", [...followedOrganizationIds])
-                  .order("created_at", { ascending: false })
-                  .limit(MAX_FEED_POSTS)
-              : Promise.resolve({ data: [], error: null }),
-          ]);
+          await withTimeout(
+            Promise.all([
+              followedUserIds.size
+                ? supabase
+                    .from("posts")
+                    .select(
+                      "id, author_user_id, author_organization_id, room_id, topic_id, body, visibility, created_at, updated_at",
+                    )
+                    .eq("visibility", "public")
+                    .in("author_user_id", [...followedUserIds])
+                    .order("created_at", { ascending: false })
+                    .limit(MAX_FEED_POSTS)
+                : Promise.resolve({ data: [], error: null }),
+              followedOrganizationIds.size
+                ? supabase
+                    .from("posts")
+                    .select(
+                      "id, author_user_id, author_organization_id, room_id, topic_id, body, visibility, created_at, updated_at",
+                    )
+                    .eq("visibility", "public")
+                    .in("author_organization_id", [...followedOrganizationIds])
+                    .order("created_at", { ascending: false })
+                    .limit(MAX_FEED_POSTS)
+                : Promise.resolve({ data: [], error: null }),
+            ]),
+            "Following feed posts",
+          );
         if (followedUsersResult.error) throw followedUsersResult.error;
         if (followedOrganizationsResult.error)
           throw followedOrganizationsResult.error;
@@ -6605,14 +6718,17 @@ ${shareUri}`,
         ].forEach((row) => merged.set(String(row.id), row as RawPost));
         rawPostRows = [...merged.values()];
       } else {
-        const { data, error } = await supabase
-          .from("posts")
-          .select(
-            "id, author_user_id, author_organization_id, room_id, topic_id, body, visibility, created_at, updated_at",
-          )
-          .eq("visibility", "public")
-          .order("created_at", { ascending: false })
-          .limit(MAX_FEED_CANDIDATES);
+        const { data, error } = await withTimeout(
+          supabase
+            .from("posts")
+            .select(
+              "id, author_user_id, author_organization_id, room_id, topic_id, body, visibility, created_at, updated_at",
+            )
+            .eq("visibility", "public")
+            .order("created_at", { ascending: false })
+            .limit(MAX_FEED_CANDIDATES),
+          "For You posts",
+        );
         if (error) throw error;
         rawPostRows = (data ?? []) as RawPost[];
       }
@@ -6621,13 +6737,16 @@ ${shareUri}`,
         !rawPostRows.some((row) => String(row.id) === requestedPostId)
       ) {
         const { data: notificationPost, error: notificationPostError } =
-          await supabase
-            .from("posts")
-            .select(
-              "id, author_user_id, author_organization_id, room_id, topic_id, body, visibility, created_at, updated_at",
-            )
-            .eq("id", requestedPostId)
-            .maybeSingle();
+          await withTimeout(
+            supabase
+              .from("posts")
+              .select(
+                "id, author_user_id, author_organization_id, room_id, topic_id, body, visibility, created_at, updated_at",
+              )
+              .eq("id", requestedPostId)
+              .maybeSingle(),
+            "Notification post",
+          );
         if (notificationPostError) {
           console.warn(
             "[1Go For You] Notification post could not be loaded:",
@@ -6649,10 +6768,16 @@ ${shareUri}`,
         return;
       }
       const postIds = rawPostRows.map((row) => String(row.id));
-      const postResharesResult = await (supabase as any)
-        .from("post_reshares")
-        .select("post_id,original_post_id")
-        .in("post_id", postIds);
+      const postResharesResult = (await withTimeout(
+        (supabase as any)
+          .from("post_reshares")
+          .select("post_id,original_post_id")
+          .in("post_id", postIds),
+        "Post reshare details",
+      )) as {
+        data: Array<{ post_id: string; original_post_id: string }> | null;
+        error: { message: string } | null;
+      };
       if (postResharesResult.error) {
         console.warn(
           "[1Go For You] Original-post reshares are unavailable. Apply the post_reshares migration:",
@@ -6667,13 +6792,16 @@ ${shareUri}`,
         ...new Set(postReshareRows.map((row) => String(row.original_post_id))),
       ];
       const originalPostsResult = originalPostIds.length
-        ? await supabase
-            .from("posts")
-            .select(
-              "id,author_user_id,author_organization_id,room_id,topic_id,body,visibility,created_at",
-            )
-            .in("id", originalPostIds)
-            .eq("visibility", "public")
+        ? await withTimeout(
+            supabase
+              .from("posts")
+              .select(
+                "id,author_user_id,author_organization_id,room_id,topic_id,body,visibility,created_at",
+              )
+              .in("id", originalPostIds)
+              .eq("visibility", "public"),
+            "Original reshare posts",
+          )
         : { data: [], error: null };
       if (originalPostsResult.error) throw originalPostsResult.error;
       const originalPostRows = (originalPostsResult.data ?? []) as RawPost[];
@@ -6688,11 +6816,17 @@ ${shareUri}`,
       );
       const allMediaPostIds = [...new Set([...postIds, ...originalPostIds])];
       let savedPostIds = new Set<string>();
-      const savedPostsResult = await (supabase as any)
-        .from("saved_posts")
-        .select("post_id")
-        .eq("user_id", currentUserId)
-        .in("post_id", postIds);
+      const savedPostsResult = (await withTimeout(
+        (supabase as any)
+          .from("saved_posts")
+          .select("post_id")
+          .eq("user_id", currentUserId)
+          .in("post_id", postIds),
+        "Saved post states",
+      )) as {
+        data: Array<{ post_id: string }> | null;
+        error: { message: string } | null;
+      };
       if (savedPostsResult.error) {
         console.warn(
           "[1Go For You] Saved-post state unavailable:",
@@ -6704,12 +6838,18 @@ ${shareUri}`,
         );
       }
       const viewCountMap = new Map<string, number>();
-      const viewCountResult = await (supabase as any).rpc(
-        "get_post_view_counts",
-        {
+      const viewCountResult = (await withTimeout(
+        (supabase as any).rpc("get_post_view_counts", {
           p_post_ids: postIds,
-        },
-      );
+        }),
+        "Post view counts",
+      )) as {
+        data: Array<{
+          post_id: string;
+          view_count: number | string | null;
+        }> | null;
+        error: { message: string } | null;
+      };
       if (viewCountResult.error) {
         console.warn(
           "[1Go For You] View counts unavailable:",
@@ -6758,64 +6898,69 @@ ${shareUri}`,
         sharesResult,
         interestsResult,
         tagSummariesResult,
-      ] = await Promise.all([
-        authorUserIds.length
-          ? (supabase as any)
-              .from("profiles")
-              .select(
-                "id, display_name, username, profile_photo_url, status, allow_video_downloads",
-              )
-              .in("id", authorUserIds)
-          : Promise.resolve({ data: [], error: null }),
-        authorOrganizationIds.length
-          ? (supabase as any)
-              .from("organizations")
-              .select(
-                "id, name, username, logo_url, is_verified, status, allow_video_downloads",
-              )
-              .in("id", authorOrganizationIds)
-          : Promise.resolve({ data: [], error: null }),
-        roomIds.length
-          ? supabase
-              .from("rooms")
-              .select(
-                "id, name, description, image_url, status, visibility, start_time, expires_at, current_participants",
-              )
-              .in("id", roomIds)
-          : Promise.resolve({ data: [], error: null }),
-        roomIds.length
-          ? supabase
-              .from("room_members")
-              .select("room_id")
-              .eq("user_id", currentUserId)
-              .eq("status", "active")
-              .in("room_id", roomIds)
-          : Promise.resolve({ data: [], error: null }),
-        supabase
-          .from("post_media")
-          .select("id, post_id, media_url, media_type, sort_order, duration_ms")
-          .in("post_id", allMediaPostIds)
-          .order("sort_order", { ascending: true }),
-        (supabase as any).rpc("get_post_reaction_summaries_v2", {
-          p_post_ids: postIds,
-        }),
-        supabase
-          .from("post_reactions")
-          .select("post_id, reaction_type")
-          .eq("user_id", currentUserId)
-          .in("post_id", postIds),
-        supabase.from("comments").select("post_id").in("post_id", postIds),
-        supabase
-          .from("post_shares")
-          .select("post_id,user_id")
-          .in("post_id", postIds),
-        topicIds.length
-          ? supabase.from("interests").select("id, name").in("id", topicIds)
-          : Promise.resolve({ data: [], error: null }),
-        (supabase as any).rpc("get_post_tag_summaries", {
-          p_post_ids: allFeedPostIds,
-        }),
-      ]);
+      ] = await withTimeout(
+        Promise.all([
+          authorUserIds.length
+            ? (supabase as any)
+                .from("profiles")
+                .select(
+                  "id, display_name, username, profile_photo_url, status, allow_video_downloads",
+                )
+                .in("id", authorUserIds)
+            : Promise.resolve({ data: [], error: null }),
+          authorOrganizationIds.length
+            ? (supabase as any)
+                .from("organizations")
+                .select(
+                  "id, name, username, logo_url, is_verified, status, allow_video_downloads",
+                )
+                .in("id", authorOrganizationIds)
+            : Promise.resolve({ data: [], error: null }),
+          roomIds.length
+            ? supabase
+                .from("rooms")
+                .select(
+                  "id, name, description, image_url, status, visibility, start_time, expires_at, current_participants",
+                )
+                .in("id", roomIds)
+            : Promise.resolve({ data: [], error: null }),
+          roomIds.length
+            ? supabase
+                .from("room_members")
+                .select("room_id")
+                .eq("user_id", currentUserId)
+                .eq("status", "active")
+                .in("room_id", roomIds)
+            : Promise.resolve({ data: [], error: null }),
+          supabase
+            .from("post_media")
+            .select(
+              "id, post_id, media_url, media_type, sort_order, duration_ms",
+            )
+            .in("post_id", allMediaPostIds)
+            .order("sort_order", { ascending: true }),
+          (supabase as any).rpc("get_post_reaction_summaries_v2", {
+            p_post_ids: postIds,
+          }),
+          supabase
+            .from("post_reactions")
+            .select("post_id, reaction_type")
+            .eq("user_id", currentUserId)
+            .in("post_id", postIds),
+          supabase.from("comments").select("post_id").in("post_id", postIds),
+          supabase
+            .from("post_shares")
+            .select("post_id,user_id")
+            .in("post_id", postIds),
+          topicIds.length
+            ? supabase.from("interests").select("id, name").in("id", topicIds)
+            : Promise.resolve({ data: [], error: null }),
+          (supabase as any).rpc("get_post_tag_summaries", {
+            p_post_ids: allFeedPostIds,
+          }),
+        ]),
+        "Feed post details",
+      );
       if (profilesResult.error) throw profilesResult.error;
       if (organizationsResult.error) throw organizationsResult.error;
       if (roomsResult.error) throw roomsResult.error;
@@ -6864,7 +7009,10 @@ ${shareUri}`,
           row,
         ]),
       );
-      const roomPeopleCountMap = await loadRoomPeopleCounts(roomIds);
+      const roomPeopleCountMap = await withTimeout(
+        loadRoomPeopleCounts(roomIds),
+        "Room participant counts",
+      );
       const joinedRoomIds = new Set<string>(
         ((roomMembershipsResult.data ?? []) as any[]).map((row) =>
           String(row.room_id),
@@ -6908,279 +7056,287 @@ ${shareUri}`,
         existing.push(share);
         shareRowsByPost.set(postId, existing);
       });
-      const prepared = await Promise.all(
-        rawPostRows.map(async (row) => {
-          const id = String(row.id);
-          const authorUserId = safeString(row.author_user_id);
-          const authorOrganizationId = safeString(row.author_organization_id);
-          const authorProfile = authorUserId
-            ? profileMap.get(authorUserId)
-            : null;
-          const authorOrganization = authorOrganizationId
-            ? organizationMap.get(authorOrganizationId)
-            : null;
-          if (!authorProfile && !authorOrganization) return null;
-          const authorType: Post["authorType"] = authorOrganizationId
-            ? "organization"
-            : "person";
-          const authorId = authorOrganizationId || authorUserId;
-          const avatarUrl = await resolvePrivateUrl(
-            PROFILE_BUCKET,
-            authorType === "organization"
-              ? safeString(authorOrganization?.logo_url) || null
-              : safeString(authorProfile?.profile_photo_url) || null,
-          );
-          const postMediaRows = mediaMap.get(id) ?? [];
-          const mediaItems = await Promise.all(
-            postMediaRows.map(async (media, index) => ({
-              id: safeString(media.id) || `${id}-media-${index}`,
-              url:
-                (await resolvePrivateUrl(
-                  PROFILE_BUCKET,
-                  safeString(media.media_url) || null,
-                )) || "",
-              path: safeString(media.media_url) || null,
-              mediaType: safeString(media.media_type) || null,
-              sortOrder: Number(media.sort_order ?? index),
-              durationMs:
-                media.duration_ms == null ? null : Number(media.duration_ms),
-            })),
-          );
-          const usableMediaItems = mediaItems.filter((item) =>
-            Boolean(item.url),
-          );
-          const primaryMedia = usableMediaItems[0] ?? null;
-          const mediaUrl = primaryMedia?.url ?? null;
-          const rawRoom = roomMap.get(safeString(row.room_id));
-          const roomImageUrl = await resolvePrivateUrl(
-            ROOM_BUCKET,
-            safeString(rawRoom?.image_url) || null,
-          );
-          const room = roomFromRow(rawRoom, roomImageUrl);
-          if (room) {
-            const people = roomPeopleCountMap.get(room.id);
-            if (people !== undefined) room.people = people;
-            room.isMember = joinedRoomIds.has(room.id);
-            const startsAt = parseDate(rawRoom?.start_time);
-            const expiresAt = parseDate(rawRoom?.expires_at);
-            const now = Date.now();
-            if (startsAt && startsAt > now) room.status = "upcoming";
-            else if (expiresAt && expiresAt <= now) room.status = "active";
-            else room.status = safeString(rawRoom?.status, "active");
-          }
-          const createdAt =
-            safeString(row.created_at) || new Date().toISOString();
-          const reactionCounts =
-            reactionCountsMap.get(id) ?? emptyReactionCounts();
-          const likes = totalReactionCount(reactionCounts);
-          const myReaction = myReactionMap.get(id) ?? null;
-          const commentCount = commentCountMap.get(id) ?? 0;
-          const postShareRows = shareRowsByPost.get(id) ?? [];
-          const isReshared = postShareRows.some(
-            (share) => String(share.user_id) === authorUserId,
-          );
-          const shares = postShareRows.filter(
-            (share) => String(share.user_id) !== authorUserId,
-          ).length;
-          const topicId = safeString(row.topic_id);
-          const ageHours = Math.max(
-            0,
-            (Date.now() - parseDate(createdAt)) / 3_600_000,
-          );
-          const recencyScore = Math.max(0, 18 - Math.min(18, ageHours));
-          const engagementScore =
-            likes * 0.35 + commentCount * 1.25 + shares * 0.9;
-          const followScore =
-            authorUserId && followedUserIds.has(authorUserId)
-              ? 30
-              : authorOrganizationId &&
-                  followedOrganizationIds.has(authorOrganizationId)
-                ? 28
-                : 0;
-          const interestScore = topicId && interestIds.has(topicId) ? 12 : 0;
-          const liveRoomScore = room?.status === "active" ? 16 : 0;
-          const authorPenalty =
-            activeFeed === "forYou" && authorUserId === currentUserId ? 1 : 0;
-          const score =
-            recencyScore +
-            engagementScore +
-            followScore +
-            interestScore +
-            liveRoomScore -
-            authorPenalty;
-          const originalPostId = reshareByPostId.get(id);
-          const originalPostRow = originalPostId
-            ? originalPostRowMap.get(originalPostId)
-            : null;
-          let embeddedOriginalPost: EmbeddedOriginalPost | null = null;
-          if (originalPostRow) {
-            const originalAuthorUserId = safeString(
-              originalPostRow.author_user_id,
+      const prepared = await withTimeout(
+        Promise.all(
+          rawPostRows.map(async (row) => {
+            const id = String(row.id);
+            const authorUserId = safeString(row.author_user_id);
+            const authorOrganizationId = safeString(row.author_organization_id);
+            const authorProfile = authorUserId
+              ? profileMap.get(authorUserId)
+              : null;
+            const authorOrganization = authorOrganizationId
+              ? organizationMap.get(authorOrganizationId)
+              : null;
+            if (!authorProfile && !authorOrganization) return null;
+            const authorType: Post["authorType"] = authorOrganizationId
+              ? "organization"
+              : "person";
+            const authorId = authorOrganizationId || authorUserId;
+            const avatarUrl = await resolvePrivateUrl(
+              PROFILE_BUCKET,
+              authorType === "organization"
+                ? safeString(authorOrganization?.logo_url) || null
+                : safeString(authorProfile?.profile_photo_url) || null,
             );
-            const originalAuthorOrganizationId = safeString(
-              originalPostRow.author_organization_id,
+            const postMediaRows = mediaMap.get(id) ?? [];
+            const mediaItems = await Promise.all(
+              postMediaRows.map(async (media, index) => ({
+                id: safeString(media.id) || `${id}-media-${index}`,
+                url:
+                  (await resolvePrivateUrl(
+                    PROFILE_BUCKET,
+                    safeString(media.media_url) || null,
+                  )) || "",
+                path: safeString(media.media_url) || null,
+                mediaType: safeString(media.media_type) || null,
+                sortOrder: Number(media.sort_order ?? index),
+                durationMs:
+                  media.duration_ms == null ? null : Number(media.duration_ms),
+              })),
             );
-            if (
-              originalAuthorUserId &&
-              blockedUserIds.has(originalAuthorUserId)
-            ) {
-              return null;
+            const usableMediaItems = mediaItems.filter((item) =>
+              Boolean(item.url),
+            );
+            const primaryMedia = usableMediaItems[0] ?? null;
+            const mediaUrl = primaryMedia?.url ?? null;
+            const rawRoom = roomMap.get(safeString(row.room_id));
+            const roomImageUrl = await resolvePrivateUrl(
+              ROOM_BUCKET,
+              safeString(rawRoom?.image_url) || null,
+            );
+            const room = roomFromRow(rawRoom, roomImageUrl);
+            if (room) {
+              const people = roomPeopleCountMap.get(room.id);
+              if (people !== undefined) room.people = people;
+              room.isMember = joinedRoomIds.has(room.id);
+              const startsAt = parseDate(rawRoom?.start_time);
+              const expiresAt = parseDate(rawRoom?.expires_at);
+              const now = Date.now();
+              if (startsAt && startsAt > now) room.status = "upcoming";
+              else if (expiresAt && expiresAt <= now) room.status = "active";
+              else room.status = safeString(rawRoom?.status, "active");
             }
-            const originalAuthorProfile = originalAuthorUserId
-              ? profileMap.get(originalAuthorUserId)
+            const createdAt =
+              safeString(row.created_at) || new Date().toISOString();
+            const reactionCounts =
+              reactionCountsMap.get(id) ?? emptyReactionCounts();
+            const likes = totalReactionCount(reactionCounts);
+            const myReaction = myReactionMap.get(id) ?? null;
+            const commentCount = commentCountMap.get(id) ?? 0;
+            const postShareRows = shareRowsByPost.get(id) ?? [];
+            const isReshared = postShareRows.some(
+              (share) => String(share.user_id) === authorUserId,
+            );
+            const shares = postShareRows.filter(
+              (share) => String(share.user_id) !== authorUserId,
+            ).length;
+            const topicId = safeString(row.topic_id);
+            const ageHours = Math.max(
+              0,
+              (Date.now() - parseDate(createdAt)) / 3_600_000,
+            );
+            const recencyScore = Math.max(0, 18 - Math.min(18, ageHours));
+            const engagementScore =
+              likes * 0.35 + commentCount * 1.25 + shares * 0.9;
+            const followScore =
+              authorUserId && followedUserIds.has(authorUserId)
+                ? 30
+                : authorOrganizationId &&
+                    followedOrganizationIds.has(authorOrganizationId)
+                  ? 28
+                  : 0;
+            const interestScore = topicId && interestIds.has(topicId) ? 12 : 0;
+            const liveRoomScore = room?.status === "active" ? 16 : 0;
+            const authorPenalty =
+              activeFeed === "forYou" && authorUserId === currentUserId ? 1 : 0;
+            const score =
+              recencyScore +
+              engagementScore +
+              followScore +
+              interestScore +
+              liveRoomScore -
+              authorPenalty;
+            const originalPostId = reshareByPostId.get(id);
+            const originalPostRow = originalPostId
+              ? originalPostRowMap.get(originalPostId)
               : null;
-            const originalAuthorOrganization = originalAuthorOrganizationId
-              ? organizationMap.get(originalAuthorOrganizationId)
-              : null;
-            if (originalAuthorProfile || originalAuthorOrganization) {
-              const originalAuthorType: EmbeddedOriginalPost["authorType"] =
-                originalAuthorOrganizationId ? "organization" : "person";
-              const originalAuthorId =
-                originalAuthorOrganizationId || originalAuthorUserId;
-              const originalAvatarUrl = await resolvePrivateUrl(
-                PROFILE_BUCKET,
-                originalAuthorType === "organization"
-                  ? safeString(originalAuthorOrganization?.logo_url) || null
-                  : safeString(originalAuthorProfile?.profile_photo_url) ||
-                      null,
+            let embeddedOriginalPost: EmbeddedOriginalPost | null = null;
+            if (originalPostRow) {
+              const originalAuthorUserId = safeString(
+                originalPostRow.author_user_id,
               );
-              const originalMediaRows = mediaMap.get(originalPostId!) ?? [];
-              const originalMediaItems = await Promise.all(
-                originalMediaRows.map(async (media, index) => ({
-                  id:
-                    safeString(media.id) || `${originalPostId}-media-${index}`,
-                  url:
-                    (await resolvePrivateUrl(
-                      PROFILE_BUCKET,
-                      safeString(media.media_url) || null,
-                    )) || "",
-                  path: safeString(media.media_url) || null,
-                  mediaType: safeString(media.media_type) || null,
-                  sortOrder: Number(media.sort_order ?? index),
-                  durationMs:
-                    media.duration_ms == null
-                      ? null
-                      : Number(media.duration_ms),
-                })),
+              const originalAuthorOrganizationId = safeString(
+                originalPostRow.author_organization_id,
               );
-              const originalRawRoom = roomMap.get(
-                safeString(originalPostRow.room_id),
-              );
-              const originalRoomImageUrl = await resolvePrivateUrl(
-                ROOM_BUCKET,
-                safeString(originalRawRoom?.image_url) || null,
-              );
-              const originalRoom = roomFromRow(
-                originalRawRoom,
-                originalRoomImageUrl,
-              );
-              if (originalRoom && originalRawRoom) {
-                const people = roomPeopleCountMap.get(originalRoom.id);
-                if (people !== undefined) originalRoom.people = people;
-                originalRoom.isMember = joinedRoomIds.has(originalRoom.id);
-                const originalStartsAt = parseDate(originalRawRoom.start_time);
-                const originalExpiresAt = parseDate(originalRawRoom.expires_at);
-                const now = Date.now();
-                if (originalStartsAt && originalStartsAt > now)
-                  originalRoom.status = "upcoming";
-                else if (originalExpiresAt && originalExpiresAt <= now)
-                  originalRoom.status = "active";
-                else
-                  originalRoom.status = safeString(
-                    originalRawRoom.status,
-                    "active",
-                  );
+              if (
+                originalAuthorUserId &&
+                blockedUserIds.has(originalAuthorUserId)
+              ) {
+                return null;
               }
-              const originalTopicId = safeString(originalPostRow.topic_id);
-              embeddedOriginalPost = {
-                id: originalPostId!,
-                authorType: originalAuthorType,
-                authorId: originalAuthorId,
-                name:
+              const originalAuthorProfile = originalAuthorUserId
+                ? profileMap.get(originalAuthorUserId)
+                : null;
+              const originalAuthorOrganization = originalAuthorOrganizationId
+                ? organizationMap.get(originalAuthorOrganizationId)
+                : null;
+              if (originalAuthorProfile || originalAuthorOrganization) {
+                const originalAuthorType: EmbeddedOriginalPost["authorType"] =
+                  originalAuthorOrganizationId ? "organization" : "person";
+                const originalAuthorId =
+                  originalAuthorOrganizationId || originalAuthorUserId;
+                const originalAvatarUrl = await resolvePrivateUrl(
+                  PROFILE_BUCKET,
                   originalAuthorType === "organization"
-                    ? safeString(
-                        originalAuthorOrganization?.name,
-                        "Organization",
-                      )
-                    : getProfileName(originalAuthorProfile),
-                username:
-                  originalAuthorType === "organization"
-                    ? getUsername(originalAuthorOrganization?.username)
-                    : getUsername(originalAuthorProfile?.username),
-                avatarUrl: originalAvatarUrl,
-                verified:
-                  originalAuthorType === "organization"
-                    ? Boolean(originalAuthorOrganization?.is_verified)
-                    : false,
-                allowVideoDownloads:
-                  originalAuthorType === "organization"
-                    ? originalAuthorOrganization?.allow_video_downloads !==
-                      false
-                    : originalAuthorProfile?.allow_video_downloads !== false,
-                time: formatRelativeTime(
-                  safeString(originalPostRow.created_at) ||
-                    new Date().toISOString(),
-                ),
-                updatedAt: safeString(originalPostRow.updated_at) || null,
-                text: safeString(originalPostRow.body),
-                mediaItems: originalMediaItems.filter((item) =>
-                  Boolean(item.url),
-                ),
-                taggedPeople: taggedPeopleMap.get(originalPostId!) ?? [],
-                room: originalRoom,
-                topicName: topicNameMap.get(originalTopicId) || null,
-              };
+                    ? safeString(originalAuthorOrganization?.logo_url) || null
+                    : safeString(originalAuthorProfile?.profile_photo_url) ||
+                        null,
+                );
+                const originalMediaRows = mediaMap.get(originalPostId!) ?? [];
+                const originalMediaItems = await Promise.all(
+                  originalMediaRows.map(async (media, index) => ({
+                    id:
+                      safeString(media.id) ||
+                      `${originalPostId}-media-${index}`,
+                    url:
+                      (await resolvePrivateUrl(
+                        PROFILE_BUCKET,
+                        safeString(media.media_url) || null,
+                      )) || "",
+                    path: safeString(media.media_url) || null,
+                    mediaType: safeString(media.media_type) || null,
+                    sortOrder: Number(media.sort_order ?? index),
+                    durationMs:
+                      media.duration_ms == null
+                        ? null
+                        : Number(media.duration_ms),
+                  })),
+                );
+                const originalRawRoom = roomMap.get(
+                  safeString(originalPostRow.room_id),
+                );
+                const originalRoomImageUrl = await resolvePrivateUrl(
+                  ROOM_BUCKET,
+                  safeString(originalRawRoom?.image_url) || null,
+                );
+                const originalRoom = roomFromRow(
+                  originalRawRoom,
+                  originalRoomImageUrl,
+                );
+                if (originalRoom && originalRawRoom) {
+                  const people = roomPeopleCountMap.get(originalRoom.id);
+                  if (people !== undefined) originalRoom.people = people;
+                  originalRoom.isMember = joinedRoomIds.has(originalRoom.id);
+                  const originalStartsAt = parseDate(
+                    originalRawRoom.start_time,
+                  );
+                  const originalExpiresAt = parseDate(
+                    originalRawRoom.expires_at,
+                  );
+                  const now = Date.now();
+                  if (originalStartsAt && originalStartsAt > now)
+                    originalRoom.status = "upcoming";
+                  else if (originalExpiresAt && originalExpiresAt <= now)
+                    originalRoom.status = "active";
+                  else
+                    originalRoom.status = safeString(
+                      originalRawRoom.status,
+                      "active",
+                    );
+                }
+                const originalTopicId = safeString(originalPostRow.topic_id);
+                embeddedOriginalPost = {
+                  id: originalPostId!,
+                  authorType: originalAuthorType,
+                  authorId: originalAuthorId,
+                  name:
+                    originalAuthorType === "organization"
+                      ? safeString(
+                          originalAuthorOrganization?.name,
+                          "Organization",
+                        )
+                      : getProfileName(originalAuthorProfile),
+                  username:
+                    originalAuthorType === "organization"
+                      ? getUsername(originalAuthorOrganization?.username)
+                      : getUsername(originalAuthorProfile?.username),
+                  avatarUrl: originalAvatarUrl,
+                  verified:
+                    originalAuthorType === "organization"
+                      ? Boolean(originalAuthorOrganization?.is_verified)
+                      : false,
+                  allowVideoDownloads:
+                    originalAuthorType === "organization"
+                      ? originalAuthorOrganization?.allow_video_downloads !==
+                        false
+                      : originalAuthorProfile?.allow_video_downloads !== false,
+                  time: formatRelativeTime(
+                    safeString(originalPostRow.created_at) ||
+                      new Date().toISOString(),
+                  ),
+                  updatedAt: safeString(originalPostRow.updated_at) || null,
+                  text: safeString(originalPostRow.body),
+                  mediaItems: originalMediaItems.filter((item) =>
+                    Boolean(item.url),
+                  ),
+                  taggedPeople: taggedPeopleMap.get(originalPostId!) ?? [],
+                  room: originalRoom,
+                  topicName: topicNameMap.get(originalTopicId) || null,
+                };
+              }
             }
-          }
-          const displayName =
-            authorType === "organization"
-              ? safeString(authorOrganization?.name, "Organization")
-              : getProfileName(authorProfile);
-          const username =
-            authorType === "organization"
-              ? getUsername(authorOrganization?.username)
-              : getUsername(authorProfile?.username);
-          return {
-            id,
-            authorType,
-            authorId,
-            name: displayName,
-            username,
-            avatarUrl,
-            verified:
+            const displayName =
               authorType === "organization"
-                ? Boolean(authorOrganization?.is_verified)
-                : false,
-            allowVideoDownloads:
+                ? safeString(authorOrganization?.name, "Organization")
+                : getProfileName(authorProfile);
+            const username =
               authorType === "organization"
-                ? authorOrganization?.allow_video_downloads !== false
-                : authorProfile?.allow_video_downloads !== false,
-            time: formatRelativeTime(createdAt),
-            createdAt,
-            updatedAt: safeString(row.updated_at) || null,
-            text: safeString(row.body),
-            mediaUrl,
-            mediaPath: primaryMedia?.path ?? null,
-            mediaType: primaryMedia?.mediaType ?? null,
-            mediaItems: usableMediaItems,
-            taggedPeople: taggedPeopleMap.get(id) ?? [],
-            isReshared: isReshared || Boolean(embeddedOriginalPost),
-            originalPost: embeddedOriginalPost,
-            viewCount: viewCountMap.get(id) ?? 0,
-            savedByMe: savedPostIds.has(id),
-            likes,
-            comments: commentCount,
-            shares,
-            likedByMe: myReaction !== null,
-            myReaction,
-            reactionCounts,
-            room,
-            roomId: safeString(row.room_id) || null,
-            topicId: topicId || null,
-            score,
-            topicName: topicNameMap.get(topicId) || null,
-          } as Post & { topicName: string | null };
-        }),
+                ? getUsername(authorOrganization?.username)
+                : getUsername(authorProfile?.username);
+            return {
+              id,
+              authorType,
+              authorId,
+              name: displayName,
+              username,
+              avatarUrl,
+              verified:
+                authorType === "organization"
+                  ? Boolean(authorOrganization?.is_verified)
+                  : false,
+              allowVideoDownloads:
+                authorType === "organization"
+                  ? authorOrganization?.allow_video_downloads !== false
+                  : authorProfile?.allow_video_downloads !== false,
+              time: formatRelativeTime(createdAt),
+              createdAt,
+              updatedAt: safeString(row.updated_at) || null,
+              text: safeString(row.body),
+              mediaUrl,
+              mediaPath: primaryMedia?.path ?? null,
+              mediaType: primaryMedia?.mediaType ?? null,
+              mediaItems: usableMediaItems,
+              taggedPeople: taggedPeopleMap.get(id) ?? [],
+              isReshared: isReshared || Boolean(embeddedOriginalPost),
+              originalPost: embeddedOriginalPost,
+              viewCount: viewCountMap.get(id) ?? 0,
+              savedByMe: savedPostIds.has(id),
+              likes,
+              comments: commentCount,
+              shares,
+              likedByMe: myReaction !== null,
+              myReaction,
+              reactionCounts,
+              room,
+              roomId: safeString(row.room_id) || null,
+              topicId: topicId || null,
+              score,
+              topicName: topicNameMap.get(topicId) || null,
+            } as Post & { topicName: string | null };
+          }),
+        ),
+        "Feed media and post preparation",
       );
       const rankedPosts = prepared
         .filter((post): post is Post & { topicName: string | null } =>
@@ -7238,6 +7394,8 @@ ${shareUri}`,
           : "We couldn't load your feed right now.",
       );
       if (!restoredFromDisk) setPosts([]);
+    } finally {
+      setLoading(false);
     }
   }, [
     activeFeed,
@@ -7283,6 +7441,19 @@ ${shareUri}`,
     const unsubscribeNetwork = subscribeToOfflineNetwork((state) => {
       if (state.isOnline && feedScreenFocusedRef.current) {
         void Promise.all([loadFeed(), loadLiveRooms()]);
+        if (currentUserId) {
+          void runOfflineSyncCycle(currentUserId)
+            .catch((syncError) =>
+              console.warn(
+                "[1Go Offline] Comment outbox retry deferred:",
+                syncError,
+              ),
+            )
+            .finally(() => {
+              if (commentModalPostId)
+                void loadCommentsRef.current(commentModalPostId);
+            });
+        }
       }
     });
     const appStateSubscription = AppState.addEventListener(
@@ -7292,6 +7463,19 @@ ${shareUri}`,
           void getOfflineNetworkState().then((network) => {
             if (network.isOnline) {
               void Promise.all([loadFeed(), loadLiveRooms()]);
+              if (currentUserId) {
+                void runOfflineSyncCycle(currentUserId)
+                  .catch((syncError) =>
+                    console.warn(
+                      "[1Go Offline] Comment foreground sync deferred:",
+                      syncError,
+                    ),
+                  )
+                  .finally(() => {
+                    if (commentModalPostId)
+                      void loadCommentsRef.current(commentModalPostId);
+                  });
+              }
             }
           });
         }
@@ -7301,7 +7485,7 @@ ${shareUri}`,
       unsubscribeNetwork();
       appStateSubscription.remove();
     };
-  }, [loadFeed, loadLiveRooms]);
+  }, [commentModalPostId, currentUserId, loadFeed, loadLiveRooms]);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -7319,7 +7503,7 @@ ${shareUri}`,
   useEffect(() => {
     let cancelled = false;
     if (!currentUserId || feedPreferencesUserId !== currentUserId) {
-      if (!currentUserId) setLoading(false);
+      setLoading(false);
       return () => {
         cancelled = true;
       };
@@ -7336,8 +7520,18 @@ ${shareUri}`,
         return;
       }
       setLoading(true);
-      await Promise.all([loadFeed(), loadLiveRooms()]);
-      if (!cancelled) setLoading(false);
+      try {
+        await Promise.all([loadFeed(), loadLiveRooms()]);
+      } catch (error) {
+        console.warn("[1Go For You] Feed refresh did not complete:", error);
+        if (!cancelled) {
+          setErrorText(
+            "We couldn't refresh your feed. Pull down to try again.",
+          );
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     };
     void run();
     return () => {
@@ -7443,6 +7637,46 @@ ${shareUri}`,
     async (postId: string) => {
       if (!currentUserId) return;
       setCommentLoading(true);
+      const cacheNamespace = `post_comments:${postId}`;
+      let cachedComments: CommentItem[] = [];
+      if (!isExpoGoRuntime()) {
+        try {
+          cachedComments = (
+            await getCachedRecords<CommentItem>(
+              currentUserId,
+              cacheNamespace,
+              250,
+            )
+          )
+            .map((entry) => entry.data)
+            .filter((item): item is CommentItem =>
+              Boolean(item?.id && item.postId === postId),
+            )
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        } catch (cacheError) {
+          console.warn(
+            "[1Go Offline] Comment cache restore skipped:",
+            cacheError,
+          );
+        }
+      }
+
+      let isOnline = false;
+      try {
+        isOnline = (await getOfflineNetworkState()).isOnline;
+      } catch {
+        isOnline = false;
+      }
+      if (!isOnline) {
+        setComments(cachedComments);
+        updatePost(postId, (current) => ({
+          ...current,
+          comments: cachedComments.length || current.comments,
+        }));
+        setCommentLoading(false);
+        return;
+      }
+
       try {
         const { data: commentRows, error: commentsError } = await supabase
           .from("comments")
@@ -7564,6 +7798,7 @@ ${shareUri}`,
                   emptyReactionCounts(),
               ),
               likedByMe: commentMyReactionMap.has(String(row.id)),
+              deliveryStatus: "sent" as const,
               mediaItems: (
                 await Promise.all(
                   (commentMediaMap.get(String(row.id)) ?? []).map(
@@ -7592,23 +7827,69 @@ ${shareUri}`,
             } satisfies CommentItem;
           }),
         );
-        setComments(prepared);
+
+        const serverIds = new Set(prepared.map((item) => item.id));
+        const queuedLocalComments = cachedComments.filter(
+          (item) =>
+            item.authorId === currentUserId &&
+            item.deliveryStatus &&
+            item.deliveryStatus !== "sent" &&
+            !serverIds.has(item.id),
+        );
+        const merged = [...prepared, ...queuedLocalComments].sort((a, b) =>
+          a.createdAt.localeCompare(b.createdAt),
+        );
+        setComments(merged);
         updatePost(postId, (current) => ({
           ...current,
-          comments: prepared.length,
+          comments: merged.length,
         }));
+
+        if (!isExpoGoRuntime()) {
+          for (const item of merged) {
+            const cacheSafeItem = { ...item, mediaItems: [] };
+            void cacheRecord(
+              currentUserId,
+              cacheNamespace,
+              item.id,
+              cacheSafeItem,
+              {
+                serverUpdatedAt: item.createdAt,
+                syncState:
+                  item.deliveryStatus && item.deliveryStatus !== "sent"
+                    ? "pending"
+                    : "synced",
+              },
+            ).catch((cacheError) =>
+              console.warn(
+                "[1Go Offline] Comment cache write skipped:",
+                cacheError,
+              ),
+            );
+          }
+        }
       } catch (error) {
         console.error("[1Go For You] Comments load failed:", error);
-        Alert.alert(
-          "Could not load comments",
-          error instanceof Error ? error.message : "Please try again.",
-        );
+        if (cachedComments.length) {
+          setComments(cachedComments);
+          updatePost(postId, (current) => ({
+            ...current,
+            comments: cachedComments.length,
+          }));
+        } else {
+          Alert.alert(
+            "Could not load comments",
+            error instanceof Error ? error.message : "Please try again.",
+          );
+        }
       } finally {
         setCommentLoading(false);
       }
     },
     [currentUserId, updatePost],
   );
+
+  loadCommentsRef.current = loadComments;
 
   const openComments = useCallback(
     (post: Post, targetCommentId?: string | null) => {
@@ -7663,7 +7944,21 @@ ${shareUri}`,
       if (!body && !mediaDrafts.length) return false;
       setCommentSubmitting(true);
       try {
+        let networkOnline = false;
+        try {
+          networkOnline = (await getOfflineNetworkState()).isOnline;
+        } catch {
+          networkOnline = false;
+        }
+
         if (editingCommentId) {
+          if (!networkOnline) {
+            Alert.alert(
+              "Internet connection required",
+              "You need to be online to edit an existing comment.",
+            );
+            return false;
+          }
           const { error } = await supabase
             .from("comments")
             .update({ body })
@@ -7682,36 +7977,119 @@ ${shareUri}`,
           await loadComments(commentModalPostId);
           return true;
         }
-        const insertPayload: Record<string, string> = {
+
+        // Comment photos and voice notes still upload directly. Only plain-text
+        // comments/replies are queued while offline; never silently drop drafts.
+        if (!networkOnline && mediaDrafts.length) {
+          Alert.alert(
+            "Internet connection required",
+            "Text comments can wait to send offline. Comment photos and voice notes need an internet connection.",
+          );
+          return false;
+        }
+
+        const commentId = Crypto.randomUUID();
+        const createdAt = new Date().toISOString();
+        const row: Record<string, string> = {
+          id: commentId,
           post_id: commentModalPostId,
           author_id: currentUserId,
           body,
+          created_at: createdAt,
         };
-        if (replyTarget?.id) insertPayload.parent_comment_id = replyTarget.id;
-        // Comment/reply notifications are created by the Supabase database trigger on comments.
-        const { data: insertedComment, error } = await supabase
-          .from("comments")
-          .insert(insertPayload)
-          .select("id")
-          .single();
-        if (error) throw error;
-        const newCommentId = String((insertedComment as any)?.id ?? "");
-        if (mediaDrafts.length) {
-          if (!newCommentId)
-            throw new Error(
-              "The new comment ID was not returned, so its attachments could not be saved.",
+        if (replyTarget?.id) row.parent_comment_id = replyTarget.id;
+
+        const queuedComment: CommentItem = {
+          id: commentId,
+          postId: commentModalPostId,
+          authorId: currentUserId,
+          authorName: "You",
+          authorUsername: null,
+          avatarUrl: currentAvatarUrl,
+          body,
+          createdAt,
+          parentCommentId: replyTarget?.id ?? null,
+          likes: 0,
+          likedByMe: false,
+          reactionCounts: emptyReactionCounts(),
+          myReaction: null,
+          mediaItems: [],
+          deliveryStatus: "queued",
+          deliveryError: null,
+        };
+
+        const queueTextComment = async () => {
+          await enqueueOfflineOperation(currentUserId, {
+            operation: "post_comment.send",
+            entityType: "post_comment",
+            entityId: commentId,
+            idempotencyId: commentId,
+            payload: { row, cachedComment: queuedComment },
+          });
+          if (!isExpoGoRuntime()) {
+            await cacheRecord(
+              currentUserId,
+              `post_comments:${commentModalPostId}`,
+              commentId,
+              queuedComment,
+              { serverUpdatedAt: createdAt, syncState: "pending" },
+            ).catch((cacheError) =>
+              console.warn(
+                "[1Go Offline] Queued comment cache write skipped:",
+                cacheError,
+              ),
             );
-          await uploadCommentMediaAttachments(
-            PROFILE_BUCKET,
-            newCommentId,
-            currentUserId,
-            mediaDrafts,
+          }
+          setComments((items) =>
+            [
+              ...items.filter((item) => item.id !== commentId),
+              queuedComment,
+            ].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
           );
+          updatePost(commentModalPostId, (current) => ({
+            ...current,
+            comments: current.comments + 1,
+          }));
+          setCommentText("");
+          setReplyTarget(null);
+        };
+
+        if (!networkOnline) {
+          await queueTextComment();
+          return true;
         }
-        setCommentText("");
-        setReplyTarget(null);
-        await loadComments(commentModalPostId);
-        return true;
+
+        try {
+          const { data: insertedComment, error } = await (supabase as any)
+            .from("comments")
+            .insert(row)
+            .select("id")
+            .single();
+          if (error) throw error;
+          const newCommentId = String(insertedComment?.id ?? commentId);
+          if (mediaDrafts.length) {
+            if (!newCommentId)
+              throw new Error(
+                "The new comment ID was not returned, so its attachments could not be saved.",
+              );
+            await uploadCommentMediaAttachments(
+              PROFILE_BUCKET,
+              newCommentId,
+              currentUserId,
+              mediaDrafts,
+            );
+          }
+          setCommentText("");
+          setReplyTarget(null);
+          await loadComments(commentModalPostId);
+          return true;
+        } catch (error) {
+          if (!mediaDrafts.length && isOfflineCommentNetworkError(error)) {
+            await queueTextComment();
+            return true;
+          }
+          throw error;
+        }
       } catch (error) {
         Alert.alert(
           "Could not save comment",
@@ -7726,10 +8104,12 @@ ${shareUri}`,
       commentModalPostId,
       commentSubmitting,
       commentText,
+      currentAvatarUrl,
       currentUserId,
       editingCommentId,
       loadComments,
       replyTarget,
+      updatePost,
     ],
   );
 

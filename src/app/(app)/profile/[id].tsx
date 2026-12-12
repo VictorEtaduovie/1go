@@ -45,6 +45,7 @@ import {
 import { useVideoPlayer, VideoView } from "expo-video";
 import * as ImagePicker from "expo-image-picker";
 import * as ImageManipulator from "expo-image-manipulator";
+import * as Crypto from "expo-crypto";
 import { File, Paths } from "expo-file-system";
 import {
   AudioModule,
@@ -62,6 +63,7 @@ import { supabase } from "@/lib/supabase";
 import {
   cacheRecord,
   getCachedRecord,
+  getCachedRecords,
   getFeedPosition,
   removeCachedRecord,
   saveFeedPosition,
@@ -74,6 +76,8 @@ import {
   getOfflineNetworkState,
   subscribeToOfflineNetwork,
 } from "@/lib/offline/network";
+import { enqueueOfflineOperation } from "@/lib/offline/sync-queue";
+import { runOfflineSyncCycle } from "@/lib/offline/sync-engine";
 
 type ProfileRecord = Record<string, any>;
 
@@ -194,6 +198,8 @@ type CommentItem = {
   reactionCounts?: ReactionCounts;
   myReaction?: ReactionType | null;
   mediaItems?: CommentMediaItem[];
+  deliveryStatus?: "queued" | "sending" | "sent" | "failed";
+  deliveryError?: string | null;
 };
 
 type CommentNode = CommentItem & {
@@ -294,6 +300,20 @@ type OtherProfileOfflineSnapshot = {
 
 function isExpoGoRuntime(): boolean {
   return Constants.appOwnership === "expo";
+}
+
+function isOfflineCommentNetworkError(error: unknown): boolean {
+  const value = String(
+    (error as any)?.message || (error as any)?.details || error || "",
+  );
+  const rawStatus = (error as any)?.status ?? (error as any)?.statusCode;
+  const status = rawStatus == null ? null : Number(rawStatus);
+  return (
+    (status !== null && (status === 0 || status >= 500)) ||
+    /network request failed|failed to fetch|fetch failed|load failed|offline|timed? out|connection (?:lost|reset|closed)|econn|enetunreach|etimedout|transport failure/i.test(
+      value,
+    )
+  );
 }
 
 function otherProfileCacheRecordId(targetParam: string): string {
@@ -2605,6 +2625,10 @@ export default function OtherUserProfileScreen() {
   const [commentModalPostId, setCommentModalPostId] = useState<string | null>(
     null,
   );
+  const activeCommentPostIdRef = useRef<string | null>(null);
+  const loadPostCommentsRef = useRef<
+    ((postId: string) => Promise<void>) | null
+  >(null);
   const [commentText, setCommentText] = useState("");
   const [commentLoading, setCommentLoading] = useState(false);
   const [commentSubmitting, setCommentSubmitting] = useState(false);
@@ -4109,7 +4133,20 @@ export default function OtherUserProfileScreen() {
     const unsubscribe = subscribeToOfflineNetwork((state) => {
       if (state.isOnline && !wasOnline) {
         wasOnline = true;
-        void loadProfile(false);
+        void runOfflineSyncCycle(currentUserId)
+          .catch((syncError) =>
+            console.warn(
+              "[1Go Offline] Other-profile sync cycle skipped:",
+              syncError,
+            ),
+          )
+          .finally(() => {
+            void loadProfile(false);
+            const activePostId = activeCommentPostIdRef.current;
+            if (activePostId) {
+              void loadPostCommentsRef.current?.(activePostId);
+            }
+          });
       } else if (!state.isOnline) {
         wasOnline = false;
       }
@@ -4587,6 +4624,46 @@ ${sourceUri}`,
     async (postId: string) => {
       if (!currentUserId) return;
       setCommentLoading(true);
+      const cacheNamespace = `post_comments:${postId}`;
+      let cachedComments: CommentItem[] = [];
+      if (!isExpoGoRuntime()) {
+        try {
+          cachedComments = (
+            await getCachedRecords<CommentItem>(
+              currentUserId,
+              cacheNamespace,
+              250,
+            )
+          )
+            .map((entry) => entry.data)
+            .filter((item): item is CommentItem =>
+              Boolean(item?.id && item.postId === postId),
+            )
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        } catch (cacheError) {
+          console.warn(
+            "[1Go Offline] Other-profile comment cache restore skipped:",
+            cacheError,
+          );
+        }
+      }
+
+      let networkOnline = false;
+      try {
+        networkOnline = (await getOfflineNetworkState()).isOnline;
+      } catch {
+        networkOnline = false;
+      }
+      if (!networkOnline) {
+        setPostComments(
+          cachedComments.filter(
+            (comment) => !blockedUserIdsRef.current.has(comment.authorId),
+          ),
+        );
+        setCommentLoading(false);
+        return;
+      }
+
       try {
         const { data: commentRows, error: commentError } = await supabase
           .from("comments")
@@ -4764,22 +4841,121 @@ ${sourceUri}`,
             } satisfies CommentItem;
           }),
         );
-        setPostComments(prepared);
+        let cachedCommentMediaCount = 0;
+        let cachedCommentAvatarCount = 0;
+        const offlinePrepared: CommentItem[] = await Promise.all(
+          prepared.map(async (comment) => {
+            if (isExpoGoRuntime()) return comment;
+
+            let cachedAvatarUrl: string | null = null;
+            if (comment.avatarUrl && cachedCommentAvatarCount < 24) {
+              cachedCommentAvatarCount += 1;
+              cachedAvatarUrl = await persistOtherProfileImage(
+                currentUserId,
+                otherProfileMediaKey("comment-avatar", comment.authorId),
+                comment.avatarUrl,
+              );
+            }
+
+            const cachedMediaItems = await Promise.all(
+              (comment.mediaItems ?? []).map(async (media) => {
+                const mediaKey = `other-profile:comment:${comment.id}:media:${media.id}`;
+                try {
+                  const existing = await getStoredMedia(
+                    currentUserId,
+                    mediaKey,
+                  );
+                  if (existing) return { ...media, url: existing.localUri };
+                  if (!media.url || cachedCommentMediaCount >= 36) return media;
+                  cachedCommentMediaCount += 1;
+                  const stored = await persistMediaForOffline(currentUserId, {
+                    mediaKey,
+                    uri: media.url,
+                    mimeType:
+                      media.mimeType ||
+                      (media.mediaType === "audio"
+                        ? "audio/mp4"
+                        : "image/jpeg"),
+                    pinned: false,
+                  });
+                  return { ...media, url: stored.localUri };
+                } catch (mediaCacheError) {
+                  console.warn(
+                    "[1Go Offline] Other-profile comment media cache skipped:",
+                    mediaCacheError,
+                  );
+                  return media;
+                }
+              }),
+            );
+
+            return {
+              ...comment,
+              avatarUrl: cachedAvatarUrl || comment.avatarUrl,
+              mediaItems: cachedMediaItems,
+              deliveryStatus: comment.deliveryStatus || "sent",
+              deliveryError: null,
+            };
+          }),
+        );
+
+        const serverCommentIds = new Set(
+          offlinePrepared.map((item) => item.id),
+        );
+        const pendingLocalComments = cachedComments.filter(
+          (comment) =>
+            comment.deliveryStatus &&
+            comment.deliveryStatus !== "sent" &&
+            !serverCommentIds.has(comment.id) &&
+            !blockedUserIdsRef.current.has(comment.authorId),
+        );
+        const visibleComments = [
+          ...offlinePrepared,
+          ...pendingLocalComments,
+        ].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        setPostComments(visibleComments);
+
+        if (!isExpoGoRuntime()) {
+          await Promise.all(
+            offlinePrepared.map((comment) =>
+              cacheRecord(currentUserId, cacheNamespace, comment.id, comment, {
+                serverUpdatedAt: comment.createdAt,
+                syncState:
+                  comment.deliveryStatus === "sent" ? "synced" : "pending",
+              }).catch((cacheError) =>
+                console.warn(
+                  "[1Go Offline] Other-profile comment cache write skipped:",
+                  cacheError,
+                ),
+              ),
+            ),
+          );
+        }
       } catch (error) {
         console.error("[1Go Other Profile] Comments load failed:", error);
-        showInAppDialog(
-          "Could not load comments",
-          error instanceof Error ? error.message : "Please try again.",
-        );
+        if (cachedComments.length) {
+          setPostComments(
+            cachedComments.filter(
+              (comment) => !blockedUserIdsRef.current.has(comment.authorId),
+            ),
+          );
+        } else {
+          showInAppDialog(
+            "Could not load comments",
+            error instanceof Error ? error.message : "Please try again.",
+          );
+        }
       } finally {
         setCommentLoading(false);
       }
     },
     [currentUserId, showInAppDialog],
   );
+  loadPostCommentsRef.current = loadPostComments;
 
   const openComments = useCallback(
     (postId: string) => {
+      activeCommentPostIdRef.current = postId;
       setCommentModalPostId(postId);
       setCommentText("");
       setReplyTarget(null);
@@ -4793,6 +4969,7 @@ ${sourceUri}`,
 
   const closeComments = useCallback(() => {
     Keyboard.dismiss();
+    activeCommentPostIdRef.current = null;
     setCommentModalPostId(null);
     setCommentText("");
     setReplyTarget(null);
@@ -4809,7 +4986,21 @@ ${sourceUri}`,
       if (!body && !mediaDrafts.length) return false;
       setCommentSubmitting(true);
       try {
+        let networkOnline = false;
+        try {
+          networkOnline = (await getOfflineNetworkState()).isOnline;
+        } catch {
+          networkOnline = false;
+        }
+
         if (editingCommentId) {
+          if (!networkOnline) {
+            showInAppDialog(
+              "Internet connection required",
+              "You need to be online to edit an existing comment.",
+            );
+            return false;
+          }
           const { error } = await supabase
             .from("comments")
             .update({ body, updated_at: new Date().toISOString() })
@@ -4832,41 +5023,146 @@ ${sourceUri}`,
           return true;
         }
 
+        if (!networkOnline && mediaDrafts.length) {
+          showInAppDialog(
+            "Internet connection required",
+            "Text comments and replies can wait to send offline. Comment photos and voice notes need an internet connection.",
+          );
+          return false;
+        }
+
+        const commentId = Crypto.randomUUID();
+        const createdAt = new Date().toISOString();
         const insertPayload: Record<string, string> = {
+          id: commentId,
           post_id: commentModalPostId,
           author_id: currentUserId,
           body,
+          created_at: createdAt,
         };
         if (replyTarget?.id) insertPayload.parent_comment_id = replyTarget.id;
-        const { data: insertedComment, error } = await supabase
-          .from("comments")
-          .insert(insertPayload)
-          .select("id")
-          .single();
-        if (error) throw error;
-        const newCommentId = String((insertedComment as any)?.id ?? "");
-        if (mediaDrafts.length) {
-          if (!newCommentId) {
-            throw new Error(
-              "The new comment ID was not returned, so its attachments could not be saved.",
+
+        const queuedComment: CommentItem = {
+          id: commentId,
+          postId: commentModalPostId,
+          authorId: currentUserId,
+          body,
+          createdAt,
+          updatedAt: null,
+          isEdited: false,
+          authorName: "You",
+          authorUsername: null,
+          avatarUrl: null,
+          parentCommentId: replyTarget?.id ?? null,
+          likes: 0,
+          likedByMe: false,
+          reactionCounts: emptyReactionCounts(),
+          myReaction: null,
+          mediaItems: [],
+          deliveryStatus: "queued",
+          deliveryError: null,
+        };
+
+        const queueTextComment = async (): Promise<boolean> => {
+          if (isExpoGoRuntime()) {
+            showInAppDialog(
+              "Development build required",
+              "Offline comment sending requires the 1Go development build with encrypted offline storage.",
+            );
+            return false;
+          }
+          await enqueueOfflineOperation(currentUserId, {
+            operation: "post_comment.send",
+            entityType: "post_comment",
+            entityId: commentId,
+            idempotencyId: commentId,
+            payload: { row: insertPayload, cachedComment: queuedComment },
+          });
+          await cacheRecord(
+            currentUserId,
+            `post_comments:${commentModalPostId}`,
+            commentId,
+            queuedComment,
+            { serverUpdatedAt: createdAt, syncState: "pending" },
+          ).catch((cacheError) =>
+            console.warn(
+              "[1Go Offline] Other-profile queued comment cache skipped:",
+              cacheError,
+            ),
+          );
+          setPostComments((items) =>
+            [
+              ...items.filter((item) => item.id !== commentId),
+              queuedComment,
+            ].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+          );
+          updatePost(commentModalPostId, (current) => ({
+            ...current,
+            comments: current.comments + 1,
+          }));
+          setCommentText("");
+          setReplyTarget(null);
+          setCommentAttachmentDrafts([]);
+          return true;
+        };
+
+        if (!networkOnline) return await queueTextComment();
+
+        try {
+          const { error } = await (supabase as any)
+            .from("comments")
+            .insert(insertPayload)
+            .select("id")
+            .single();
+          if (error) throw error;
+          if (mediaDrafts.length) {
+            await uploadCommentMediaAttachments(
+              PROFILE_BUCKET,
+              commentId,
+              currentUserId,
+              mediaDrafts,
             );
           }
-          await uploadCommentMediaAttachments(
-            PROFILE_BUCKET,
-            newCommentId,
-            currentUserId,
-            mediaDrafts,
+          const sentComment: CommentItem = {
+            ...queuedComment,
+            deliveryStatus: "sent",
+            deliveryError: null,
+          };
+          setPostComments((items) =>
+            [
+              ...items.filter((item) => item.id !== commentId),
+              sentComment,
+            ].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
           );
+          updatePost(commentModalPostId, (current) => ({
+            ...current,
+            comments: current.comments + 1,
+          }));
+          if (!isExpoGoRuntime()) {
+            await cacheRecord(
+              currentUserId,
+              `post_comments:${commentModalPostId}`,
+              commentId,
+              sentComment,
+              { serverUpdatedAt: createdAt, syncState: "synced" },
+            ).catch((cacheError) =>
+              console.warn(
+                "[1Go Offline] Other-profile sent comment cache skipped:",
+                cacheError,
+              ),
+            );
+          }
+          setCommentText("");
+          setReplyTarget(null);
+          setCommentAttachmentDrafts([]);
+          await loadPostComments(commentModalPostId);
+          return true;
+        } catch (error) {
+          if (!mediaDrafts.length && isOfflineCommentNetworkError(error)) {
+            return await queueTextComment();
+          }
+          throw error;
         }
-        setCommentText("");
-        setReplyTarget(null);
-        setCommentAttachmentDrafts([]);
-        updatePost(commentModalPostId, (current) => ({
-          ...current,
-          comments: current.comments + 1,
-        }));
-        await loadPostComments(commentModalPostId);
-        return true;
       } catch (error) {
         console.error("[1Go Other Profile] Comment save failed:", error);
         showInAppDialog(
@@ -9184,6 +9480,26 @@ function CommentNodeView({
                   }}
                 >
                   Edited
+                </Text>
+              ) : null}
+              {node.authorId === currentUserId &&
+              node.deliveryStatus &&
+              node.deliveryStatus !== "sent" ? (
+                <Text
+                  style={{
+                    color:
+                      node.deliveryStatus === "failed"
+                        ? "#DC2626"
+                        : colors.textSecondary,
+                    fontSize: 10,
+                    fontWeight: "700",
+                  }}
+                >
+                  {node.deliveryStatus === "failed"
+                    ? "Not sent"
+                    : node.deliveryStatus === "sending"
+                      ? "Sending…"
+                      : "Waiting to send"}
                 </Text>
               ) : null}
             </View>

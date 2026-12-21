@@ -23,7 +23,10 @@ export interface OfflineSyncContext {
 export type OfflineSyncHandler = (context: OfflineSyncContext) => Promise<void>;
 
 const handlers = new Map<string, OfflineSyncHandler>();
-const activeCycles = new Map<string, Promise<{ processed: number; remaining: number }>>();
+const activeCycles = new Map<
+  string,
+  Promise<{ processed: number; remaining: number }>
+>();
 
 /** Register an operation processor from the relevant feature module. */
 export function registerOfflineSyncHandler(
@@ -63,9 +66,18 @@ export async function runOfflineSyncCycle(
         processed += 1;
       } catch (error) {
         if (error instanceof OfflineSyncPermanentError) {
-          await markOfflineOperationTerminalFailure(userId, operation.id, error);
+          await markOfflineOperationTerminalFailure(
+            userId,
+            operation.id,
+            error,
+          );
         } else {
-          await markOfflineOperationFailed(userId, operation.id, error, attempts);
+          await markOfflineOperationFailed(
+            userId,
+            operation.id,
+            error,
+            attempts,
+          );
         }
         // Preserve ordering for message-like operations: stop on first failure.
         break;

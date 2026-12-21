@@ -78,6 +78,7 @@ import {
 } from "@/lib/offline/network";
 import { enqueueOfflineOperation } from "@/lib/offline/sync-queue";
 import { runOfflineSyncCycle } from "@/lib/offline/sync-engine";
+import { savePrivateChatLocalMessage } from "@/lib/offline/private-chat-sequence";
 
 type ProfileRecord = Record<string, any>;
 
@@ -258,6 +259,7 @@ type ProfileActionSheetState =
 
 type DirectShareTarget = {
   chatId: string;
+  chatCreatedAt: string | null;
   userId: string;
   name: string;
   username: string | null;
@@ -2666,6 +2668,8 @@ export default function OtherUserProfileScreen() {
   const [shareSubmitting, setShareSubmitting] = useState(false);
   const [blockedByMe, setBlockedByMe] = useState(false);
   const [blockedAccess, setBlockedAccess] = useState(false);
+  const [canMessageProfile, setCanMessageProfile] = useState(false);
+  const [messageRestrictedByMe, setMessageRestrictedByMe] = useState(false);
   const [offlineUnavailable, setOfflineUnavailable] = useState(false);
   const blockedUserIdsRef = useRef<Set<string>>(new Set());
 
@@ -3245,6 +3249,42 @@ export default function OtherUserProfileScreen() {
           return;
         }
         setBlockedAccess(false);
+        setCanMessageProfile(false);
+        setMessageRestrictedByMe(false);
+
+        // Message-only restrictions are separate from blocking. The server
+        // decides whether the viewer can send a DM; public profile/follow/post
+        // access remains unchanged.
+        const [messagePermissionResult, myRestrictionResult] =
+          await Promise.all([
+            (supabase as any).rpc("can_open_private_message_action", {
+              p_recipient_id: targetId,
+            }),
+            (supabase as any)
+              .from("private_message_restrictions")
+              .select("restricted_user_id")
+              .eq("restrictor_id", currentUserId)
+              .eq("restricted_user_id", targetId)
+              .maybeSingle(),
+          ]);
+        if (messagePermissionResult.error) {
+          console.warn(
+            "[1Go Other Profile] Message permission check failed:",
+            messagePermissionResult.error,
+          );
+          setCanMessageProfile(false);
+        } else {
+          setCanMessageProfile(messagePermissionResult.data === true);
+        }
+        if (myRestrictionResult.error) {
+          console.warn(
+            "[1Go Other Profile] Own message restriction lookup failed:",
+            myRestrictionResult.error,
+          );
+          setMessageRestrictedByMe(false);
+        } else {
+          setMessageRestrictedByMe(Boolean(myRestrictionResult.data));
+        }
 
         const { data: targetProfile, error: targetProfileError } =
           await supabase
@@ -3316,10 +3356,9 @@ export default function OtherUserProfileScreen() {
             .order("created_at", { ascending: false })
             .limit(60),
 
-          supabase
-            .from("room_members")
-            .select("room_id, status")
-            .eq("user_id", targetId),
+          (supabase as any).rpc("get_common_rooms_for_profile", {
+            p_target_user_id: targetId,
+          }),
 
           supabase.from("user_interests").select("*").eq("user_id", targetId),
 
@@ -3977,49 +4016,21 @@ export default function OtherUserProfileScreen() {
         setOrganizations(organizationsList);
 
         let roomItemsForOfflineCache: RoomItem[] = [];
-        const targetRoomIds = (roomMembershipResult.data ?? [])
-          .map((item: any) => item.room_id)
-          .filter(
-            (value: unknown): value is string => typeof value === "string",
-          );
+        const roomRows = (roomMembershipResult.data ?? []) as ProfileRecord[];
+        const targetRoomIds = roomRows
+          .map((room: any) => String(room.id ?? ""))
+          .filter(Boolean);
 
         if (targetRoomIds.length) {
-          const [roomResult, viewerMembershipResult] = await Promise.all([
-            supabase
-              .from("rooms")
-              .select(
-                "id, name, description, image_url, status, visibility, room_type, current_participants, start_time, expires_at, updated_at, created_at",
-              )
-              .in("id", targetRoomIds)
-              .order("updated_at", { ascending: false }),
-            supabase
-              .from("room_members")
-              .select("room_id, status")
-              .eq("user_id", currentUserId)
-              .in("room_id", targetRoomIds),
-          ]);
-
-          if (roomResult.error) throw roomResult.error;
-          if (viewerMembershipResult.error) throw viewerMembershipResult.error;
-
-          const viewerMemberRoomIds = new Set(
-            (viewerMembershipResult.data ?? [])
-              .filter(
-                (membership: any) =>
-                  String(membership.status ?? "active") === "active",
-              )
-              .map((membership: any) => String(membership.room_id)),
-          );
-
-          const roomRows = (roomResult.data ?? []) as ProfileRecord[];
           const eligibleRoomIds = roomRows
             .filter(isEligibleForDiscoverLive)
             .map((room) => String(room.id ?? ""))
             .filter(Boolean);
 
-          // Keep the other profile's existing joined-room list and ordering.
-          // Only enrich its participant counts and strict Live Now status using
-          // the same RPCs and eligibility rules as Discover.
+          // The RPC returns only rooms where both accounts are active members
+          // and applies the profile owner's Everyone/Followers/Nobody choice.
+          // Because the viewer is confirmed as a member server-side, every
+          // returned card is an actual shared room, including invite-only rooms.
           const [discoverParticipantCounts, strictLiveRoomIds] =
             await Promise.all([
               getDiscoverRoomParticipantCounts(),
@@ -4039,23 +4050,20 @@ export default function OtherUserProfileScreen() {
                     Number.isFinite(canonicalCount)
                   ? canonicalCount
                   : 0;
-
               return {
                 id: roomId,
                 name: firstString(room, ["name", "title", "room_name"], "Room"),
                 description:
                   firstString(room, ["description", "summary"]) || null,
-                // Room images must come from the room record / room-media bucket only.
                 imageUrl: await resolveRoomImage(
                   getRoomImageValue(room) || null,
                 ),
                 people: participantCount,
                 status: discoverRoomStatus(room, strictLiveRoomIds),
-                isMember: viewerMemberRoomIds.has(roomId),
+                isMember: true,
               } satisfies RoomItem;
             }),
           );
-
           roomItemsForOfflineCache = roomItems;
           setRooms(roomItems);
         } else {
@@ -4103,21 +4111,19 @@ export default function OtherUserProfileScreen() {
           }
         }
       } catch (error) {
-        console.error("[1Go Other Profile] Failed to load:", error);
-        if (!hasCachedProfile) {
-          showInAppDialog(
-            "Unable to load profile",
-            error instanceof Error
-              ? error.message
-              : "We couldn't load this profile right now.",
-          );
-        }
+        // Keep the profile screen in place with its loading placeholders.
+        // A transient lookup/network failure must not replace the route with
+        // a misleading "Profile not found" screen or a blocking dialog.
+        console.warn(
+          "[1Go Other Profile] Profile details are still unavailable:",
+          error,
+        );
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [currentUserId, targetParam, showInAppDialog],
+    [currentUserId, targetParam],
   );
 
   useFocusEffect(
@@ -4357,12 +4363,58 @@ export default function OtherUserProfileScreen() {
     }
   };
 
+  const toggleMessageRestriction = useCallback(async () => {
+    if (!currentUserId || !profileId || blockedAccess) return;
+    const wasRestricted = messageRestrictedByMe;
+    setMessageRestrictedByMe(!wasRestricted);
+    try {
+      if (wasRestricted) {
+        const { error } = await (supabase as any)
+          .from("private_message_restrictions")
+          .delete()
+          .eq("restrictor_id", currentUserId)
+          .eq("restricted_user_id", profileId);
+        if (error) throw error;
+        showInAppDialog(
+          "Messages allowed",
+          "This person can send you private messages again. Your profile, follows and posts were never blocked.",
+        );
+      } else {
+        const { error } = await (supabase as any)
+          .from("private_message_restrictions")
+          .insert({
+            restrictor_id: currentUserId,
+            restricted_user_id: profileId,
+          });
+        if (error && error.code !== "23505") throw error;
+        showInAppDialog(
+          "Messages restricted",
+          "This person can no longer start or send private messages to you. They can still view your public profile and follow you.",
+        );
+      }
+      setMoreVisible(false);
+    } catch (error) {
+      setMessageRestrictedByMe(wasRestricted);
+      showInAppDialog(
+        "Could not update message restriction",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    }
+  }, [
+    blockedAccess,
+    currentUserId,
+    messageRestrictedByMe,
+    profileId,
+    showInAppDialog,
+  ]);
+
   const handleMessage = async () => {
     if (
       !profileId ||
       !currentUserId ||
       messageLoading ||
       blockedAccess ||
+      !canMessageProfile ||
       blockedUserIdsRef.current.has(profileId)
     )
       return;
@@ -4772,7 +4824,7 @@ ${sourceUri}`,
           authorRows.map((row) => [String(row.id), row]),
         );
 
-        const prepared = await Promise.all(
+        const prepared: CommentItem[] = await Promise.all(
           rows.map(async (row: any) => {
             const id = String(row.id);
             const author = authorMap.get(String(row.author_id));
@@ -5631,7 +5683,7 @@ ${sourceUri}`,
       const [chatResult, membersResult] = await Promise.all([
         supabase
           .from("private_chats")
-          .select("id, chat_type")
+          .select("id, chat_type, created_at")
           .in("id", chatIds)
           .eq("chat_type", "direct"),
         supabase
@@ -5644,6 +5696,12 @@ ${sourceUri}`,
 
       const directChatIds = new Set(
         (chatResult.data ?? []).map((chat: any) => String(chat.id)),
+      );
+      const directChatCreatedAt = new Map(
+        (chatResult.data ?? []).map((chat: any) => [
+          String(chat.id),
+          chat.created_at ? String(chat.created_at) : null,
+        ]),
       );
       const otherUserIds = [
         ...new Set(
@@ -5680,6 +5738,7 @@ ${sourceUri}`,
         if (!profileRow) return;
         targetsByUser.set(userId, {
           chatId,
+          chatCreatedAt: directChatCreatedAt.get(chatId) ?? null,
           userId,
           name: firstString(
             profileRow,
@@ -5774,27 +5833,61 @@ ${sourceUri}`,
         return;
       setShareSubmitting(true);
       try {
-        const { error } = await supabase.from("private_messages").insert({
+        // Use one stable client-generated ID for the server row and its local
+        // SQLite copy. The destination can therefore render the shared post
+        // immediately without waiting for the realtime channel to catch up.
+        const sharedMessageRow = {
+          id: Crypto.randomUUID(),
           chat_id: target.chatId,
           sender_id: currentUserId,
           message_type: "text",
           message_body: "Shared a post",
           media_url: buildSharedPostMessageBody(post),
-        });
+          created_at: new Date().toISOString(),
+          view_once: false,
+        };
+        const { error } = await supabase
+          .from("private_messages")
+          .insert(sharedMessageRow);
         if (error) throw error;
         try {
-          await recordPostShare(post.id);
-        } catch (countError) {
+          await savePrivateChatLocalMessage(
+            currentUserId,
+            target.chatId,
+            sharedMessageRow,
+          );
+        } catch (localWriteError) {
+          // Expo Go has no SQLCipher DB; online delivery and navigation still
+          // continue, and the chat screen will reconcile the server event.
+          console.warn(
+            "[1Go Other Profile] Shared post local-first write skipped:",
+            localWriteError,
+          );
+        }
+        // Open the destination immediately after the message insert succeeds.
+        // Share-count analytics must not hold the conversation screen behind
+        // an unrelated request.
+        closeShareModal();
+        router.push({
+          pathname: "/(app)/chat/[id]",
+          params: {
+            id: target.chatId,
+            userId: currentUserId,
+            peerId: target.userId,
+            peerName: target.name || "1Go User",
+            peerUsername: target.username || "",
+            peerPhoto: target.avatarUrl || "",
+            chatName: "",
+            chatCreatedAt: target.chatCreatedAt || "",
+            hasMessages: "1",
+          },
+        } as never);
+        void recordPostShare(post.id).catch((countError) => {
           console.warn(
             "[1Go Other Profile] Private share was delivered but its share count could not be updated:",
             countError,
           );
-        }
-        closeShareModal();
-        router.push({
-          pathname: "/(app)/chat/[id]",
-          params: { id: target.chatId },
-        } as never);
+        });
       } catch (error) {
         console.error("[1Go Other Profile] Share to message failed:", error);
         showInAppDialog(
@@ -6175,22 +6268,6 @@ ${sourceUri}`,
   const joinedAt = firstString(profile, ["created_at"]);
   const verified = firstBoolean(profile, ["is_verified", "verified"]);
 
-  if (loading && !profile) {
-    return (
-      <SafeAreaView
-        style={[styles.safeArea, { backgroundColor: colors.background }]}
-        edges={["top", "bottom"]}
-      >
-        <View style={styles.loadingScreen}>
-          <ActivityIndicator size="large" color={colors.primary} />
-          <Text style={[styles.loadingTitle, { color: colors.textPrimary }]}>
-            Loading profile
-          </Text>
-        </View>
-      </SafeAreaView>
-    );
-  }
-
   if (offlineUnavailable && !profile) {
     return (
       <SafeAreaView
@@ -6275,27 +6352,239 @@ ${sourceUri}`,
   }
 
   if (!profile || !profileId) {
+    const skeletonColor = colors.disabledBackground;
     return (
       <SafeAreaView
         style={[styles.safeArea, { backgroundColor: colors.background }]}
         edges={["top", "bottom"]}
       >
-        <View style={styles.loadingScreen}>
-          <Ionicons
-            name="person-circle-outline"
-            size={54}
-            color={colors.textSecondary}
-          />
-          <Text style={[styles.loadingTitle, { color: colors.textPrimary }]}>
-            Profile not found
-          </Text>
-          <Pressable
-            onPress={handleBack}
-            style={[styles.primaryButton, { backgroundColor: colors.primary }]}
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={{ paddingBottom: 28 }}
+        >
+          <View style={styles.coverContainer}>
+            <View
+              style={[
+                styles.coverContent,
+                styles.coverPlaceholder,
+                {
+                  backgroundColor: isDark
+                    ? colors.surface
+                    : colors.disabledBackground,
+                },
+              ]}
+            >
+              <Ionicons
+                name="person-outline"
+                size={30}
+                color={colors.textSecondary}
+              />
+            </View>
+            <Pressable
+              onPress={handleBack}
+              hitSlop={10}
+              style={[
+                styles.overlayButton,
+                styles.backButton,
+                {
+                  backgroundColor: isDark
+                    ? "rgba(20,26,45,0.88)"
+                    : "rgba(255,255,255,0.92)",
+                },
+              ]}
+            >
+              <Ionicons
+                name="chevron-back"
+                size={25}
+                color={colors.textPrimary}
+              />
+            </Pressable>
+          </View>
+
+          <View
+            style={[styles.summary, { paddingHorizontal: horizontalPadding }]}
           >
-            <Text style={styles.primaryButtonText}>Back</Text>
-          </Pressable>
-        </View>
+            <View
+              style={[
+                styles.avatarRing,
+                { backgroundColor: colors.background },
+              ]}
+            >
+              <View
+                style={[
+                  styles.avatar,
+                  {
+                    backgroundColor: skeletonColor,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  },
+                ]}
+              >
+                <Ionicons
+                  name="person-outline"
+                  size={42}
+                  color={colors.textSecondary}
+                />
+              </View>
+            </View>
+            <View style={[styles.identity, { flex: 1 }]}>
+              <View
+                style={{
+                  width: "58%",
+                  height: 17,
+                  borderRadius: 6,
+                  backgroundColor: skeletonColor,
+                }}
+              />
+              <View
+                style={{
+                  width: "38%",
+                  height: 11,
+                  borderRadius: 5,
+                  backgroundColor: skeletonColor,
+                  marginTop: 9,
+                }}
+              />
+            </View>
+          </View>
+
+          <View
+            style={{
+              flexDirection: "row",
+              justifyContent: "space-around",
+              paddingHorizontal: horizontalPadding,
+              paddingVertical: 18,
+            }}
+          >
+            {[0, 1, 2].map((item) => (
+              <View key={item} style={{ alignItems: "center", gap: 7 }}>
+                <View
+                  style={{
+                    width: 34,
+                    height: 15,
+                    borderRadius: 5,
+                    backgroundColor: skeletonColor,
+                  }}
+                />
+                <View
+                  style={{
+                    width: 54,
+                    height: 10,
+                    borderRadius: 5,
+                    backgroundColor: skeletonColor,
+                  }}
+                />
+              </View>
+            ))}
+          </View>
+
+          <View
+            style={{
+              flexDirection: "row",
+              gap: 10,
+              paddingHorizontal: horizontalPadding,
+              paddingBottom: 20,
+            }}
+          >
+            <View
+              style={{
+                flex: 1,
+                height: 42,
+                borderRadius: 12,
+                backgroundColor: skeletonColor,
+              }}
+            />
+            <View
+              style={{
+                flex: 1,
+                height: 42,
+                borderRadius: 12,
+                backgroundColor: skeletonColor,
+              }}
+            />
+          </View>
+
+          <View style={[styles.tabs, { borderBottomColor: colors.divider }]}>
+            {(["Posts", "Rooms", "About"] as const).map((tab) => (
+              <View key={tab} style={[styles.tab, { alignItems: "center" }]}>
+                <View
+                  style={{
+                    width: tab === "Posts" ? 38 : 34,
+                    height: 11,
+                    borderRadius: 5,
+                    backgroundColor: skeletonColor,
+                  }}
+                />
+              </View>
+            ))}
+          </View>
+
+          <View
+            style={{
+              paddingHorizontal: horizontalPadding,
+              paddingTop: 22,
+              gap: 14,
+            }}
+          >
+            {[0, 1, 2].map((item) => (
+              <View
+                key={item}
+                style={{
+                  height: 108,
+                  borderRadius: 14,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface,
+                  padding: 14,
+                  justifyContent: "space-between",
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 10,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 34,
+                      height: 34,
+                      borderRadius: 17,
+                      backgroundColor: skeletonColor,
+                    }}
+                  />
+                  <View style={{ flex: 1, gap: 7 }}>
+                    <View
+                      style={{
+                        width: "42%",
+                        height: 10,
+                        borderRadius: 5,
+                        backgroundColor: skeletonColor,
+                      }}
+                    />
+                    <View
+                      style={{
+                        width: "26%",
+                        height: 8,
+                        borderRadius: 4,
+                        backgroundColor: skeletonColor,
+                      }}
+                    />
+                  </View>
+                </View>
+                <View
+                  style={{
+                    width: "82%",
+                    height: 9,
+                    borderRadius: 4,
+                    backgroundColor: skeletonColor,
+                  }}
+                />
+              </View>
+            ))}
+          </View>
+        </ScrollView>
       </SafeAreaView>
     );
   }
@@ -6533,30 +6822,34 @@ ${sourceUri}`,
               </Text>
             </Pressable>
 
-            <Pressable
-              onPress={() => void handleMessage()}
-              disabled={messageLoading}
-              style={[
-                styles.messageButton,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.primary,
-                },
-              ]}
-            >
-              {messageLoading ? (
-                <ActivityIndicator size="small" color={colors.primary} />
-              ) : (
-                <Ionicons
-                  name="chatbubble-outline"
-                  size={17}
-                  color={colors.primary}
-                />
-              )}
-              <Text style={[styles.messageText, { color: colors.textPrimary }]}>
-                Message
-              </Text>
-            </Pressable>
+            {canMessageProfile ? (
+              <Pressable
+                onPress={() => void handleMessage()}
+                disabled={messageLoading}
+                style={[
+                  styles.messageButton,
+                  {
+                    backgroundColor: colors.surface,
+                    borderColor: colors.primary,
+                  },
+                ]}
+              >
+                {messageLoading ? (
+                  <ActivityIndicator size="small" color={colors.primary} />
+                ) : (
+                  <Ionicons
+                    name="chatbubble-outline"
+                    size={17}
+                    color={colors.primary}
+                  />
+                )}
+                <Text
+                  style={[styles.messageText, { color: colors.textPrimary }]}
+                >
+                  Message
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
 
           {activeRoom ? (
@@ -6828,8 +7121,8 @@ ${sourceUri}`,
           ) : (
             <EmptyState
               icon="people-outline"
-              title="No public rooms"
-              text="Rooms this person is currently connected to are not available here."
+              title="No rooms in common"
+              text="Rooms that you and this person are both members of will appear here."
               colors={colors}
             />
           )
@@ -8659,6 +8952,23 @@ ${sourceUri}`,
                 style={[styles.moreItemText, { color: colors.textPrimary }]}
               >
                 Copy profile link
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void toggleMessageRestriction()}
+              style={styles.moreItem}
+            >
+              <Ionicons
+                name="chatbubble-ellipses-outline"
+                size={20}
+                color={
+                  messageRestrictedByMe ? colors.primary : colors.textPrimary
+                }
+              />
+              <Text
+                style={[styles.moreItemText, { color: colors.textPrimary }]}
+              >
+                {messageRestrictedByMe ? "Allow messages" : "Restrict messages"}
               </Text>
             </Pressable>
             <Pressable

@@ -1,6 +1,10 @@
-import { Ionicons } from "@expo/vector-icons";
-import { useLocalSearchParams, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -15,10 +19,12 @@ import {
   useColorScheme,
   View,
 } from "react-native";
+import { Ionicons } from "@expo/vector-icons";
 import {
   SafeAreaView,
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
+import { useLocalSearchParams, useRouter } from "expo-router";
 
 import { supabase } from "@/lib/supabase";
 import { themes, type ThemeColors } from "@/theme/colors";
@@ -185,6 +191,7 @@ export default function RoomParticipantsScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+  const [accessDenied, setAccessDenied] = useState(false);
   const [brokenAvatarIds, setBrokenAvatarIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -218,38 +225,80 @@ export default function RoomParticipantsScreen() {
       setErrorMessage("");
 
       try {
-        const [authResult, roomResult, membersResult] = await Promise.all([
-          supabase.auth.getUser(),
-          supabase.from("rooms").select("*").eq("id", roomId).maybeSingle(),
-          supabase.from("room_members").select("*").eq("room_id", roomId),
-        ]);
-        if (authResult.error) {
-          console.warn(
-            "Unable to identify current user for participant management:",
-            authResult.error.message,
-          );
-        }
+        // Verify the signed-in account and room first. Do not query the full
+        // participant list until membership (or room ownership) is confirmed.
+        const authResult = await supabase.auth.getUser();
+        if (authResult.error) throw authResult.error;
         const nextCurrentUserId = authResult.data.user?.id ?? null;
 
-        if (membersResult.error) throw membersResult.error;
+        const roomResult = await supabase
+          .from("rooms")
+          .select("*")
+          .eq("id", roomId)
+          .maybeSingle();
+        if (roomResult.error) throw roomResult.error;
+        if (!roomResult.data) throw new Error("This room could not be found.");
 
-        const room = (roomResult.data || null) as DatabaseRow | null;
+        const room = roomResult.data as DatabaseRow;
         const nextRoomName = getRoomTitle(room);
         const nextCreatorId = room?.creator_id ? String(room.creator_id) : null;
+        const isCreator = Boolean(
+          nextCurrentUserId && nextCreatorId === nextCurrentUserId,
+        );
+
+        let currentMembership: DatabaseRow | null = null;
+        if (nextCurrentUserId) {
+          const membershipResult = await supabase
+            .from("room_members")
+            .select("user_id,role,status")
+            .eq("room_id", roomId)
+            .eq("user_id", nextCurrentUserId)
+            .or("status.is.null,status.in.(active,muted)")
+            .is("left_at", null)
+            .maybeSingle();
+          if (membershipResult.error) throw membershipResult.error;
+          currentMembership = (membershipResult.data ||
+            null) as DatabaseRow | null;
+        }
+
+        const hasParticipantAccess =
+          isCreator ||
+          Boolean(currentMembership && isCurrentMember(currentMembership));
+
         setCurrentUserId(nextCurrentUserId);
         setRoomCreatorId(nextCreatorId);
-        const memberRows = ((membersResult.data || []) as DatabaseRow[]).filter(
-          isCurrentMember,
-        );
-        const currentMembership = memberRows.find(
-          (row) =>
-            String(row.user_id || "") === String(nextCurrentUserId || ""),
-        );
+        setRoomName(nextRoomName);
+
+        if (!hasParticipantAccess) {
+          // Clear any previously rendered rows before showing the restricted state.
+          setParticipants([]);
+          setSearchQuery("");
+          setIsRoomAdmin(false);
+          setAccessDenied(true);
+          setErrorMessage("Join this room to view its participants.");
+          setLoading(false);
+          setRefreshing(false);
+          return;
+        }
+
+        setAccessDenied(false);
+        setErrorMessage("");
         setIsRoomAdmin(
-          Boolean(nextCurrentUserId && nextCreatorId === nextCurrentUserId) ||
+          isCreator ||
             ["admin", "moderator", "owner"].includes(
               String(currentMembership?.role || ""),
             ),
+        );
+
+        // This query runs only after the current user has passed the membership gate.
+        const membersResult = await supabase
+          .from("room_members")
+          .select("*")
+          .eq("room_id", roomId);
+        if (membersResult.error) throw membersResult.error;
+
+        const memberRows = ((membersResult.data || []) as DatabaseRow[]).filter(
+          isCurrentMember,
         );
         const userIds = [
           ...new Set(
@@ -335,19 +384,16 @@ export default function RoomParticipantsScreen() {
             })),
           );
         });
-
-        if (roomResult.error) {
-          console.warn(
-            "Unable to load room details for the participants screen:",
-            roomResult.error.message,
-          );
-        }
       } catch (error) {
         console.warn("Unable to load room participants:", error);
         if (mountedRef.current) {
+          // Never leave a previously loaded participant list visible after an
+          // access check or refresh fails.
+          setParticipants([]);
           setErrorMessage(
             "We couldn’t load the participants. Please try again.",
           );
+          setAccessDenied(false);
           setLoading(false);
           setRefreshing(false);
         }
@@ -473,7 +519,14 @@ export default function RoomParticipantsScreen() {
         removingParticipantId
       )
         return;
-      if (!isRoleAction && (!isRoomAdmin || participant.isAdmin)) return;
+      // Ordinary room admins can manage regular members and promote members.
+      // Only the room creator/current owner can demote or remove another admin.
+      if (action === "demote" && !isRoomOwner) return;
+      if (
+        !isRoleAction &&
+        (!isRoomAdmin || (participant.isAdmin && !isRoomOwner))
+      )
+        return;
 
       setRemovingParticipantId(participant.id);
       try {
@@ -533,6 +586,7 @@ export default function RoomParticipantsScreen() {
     [
       currentUserId,
       isRoomAdmin,
+      isRoomOwner,
       removingParticipantId,
       roomId,
       selectedParticipantForActions,
@@ -542,13 +596,6 @@ export default function RoomParticipantsScreen() {
   const renderParticipant = useCallback(
     ({ item }: { item: Participant }) => {
       const avatarUri = brokenAvatarIds.has(item.id) ? null : item.avatarUrl;
-      const canRemove =
-        isRoomAdmin &&
-        !item.isAdmin &&
-        !item.isCreator &&
-        item.id !== currentUserId;
-      const canManageRoles =
-        isRoomAdmin && !item.isCreator && item.id !== currentUserId;
       const isManaging = removingParticipantId === item.id;
 
       return (
@@ -592,7 +639,9 @@ export default function RoomParticipantsScreen() {
                       size={11}
                       color="#FFFFFF"
                     />
-                    <Text style={styles.adminBadgeText}>Admin</Text>
+                    <Text style={styles.adminBadgeText}>
+                      {item.isCreator ? "Creator" : "Admin"}
+                    </Text>
                   </View>
                 ) : null}
               </View>
@@ -600,10 +649,10 @@ export default function RoomParticipantsScreen() {
                 style={[styles.username, { color: colors.textSecondary }]}
                 numberOfLines={1}
               >
-                {item.username
-                  ? `@${item.username}`
-                  : item.isCreator
-                    ? "Room creator"
+                {item.isCreator
+                  ? "Room creator · primary admin"
+                  : item.username
+                    ? `@${item.username}`
                     : item.isAdmin
                       ? "Room admin"
                       : "Participant"}
@@ -691,20 +740,26 @@ export default function RoomParticipantsScreen() {
             />
           </View>
           <Text style={[styles.stateTitle, { color: colors.textPrimary }]}>
-            Couldn’t load participants
+            {accessDenied
+              ? "Participants are for room members"
+              : "Couldn’t load participants"}
           </Text>
           <Text style={[styles.stateCaption, { color: colors.textSecondary }]}>
             {errorMessage}
           </Text>
           <Pressable
             accessibilityRole="button"
-            onPress={() => void loadParticipants(false)}
+            onPress={() =>
+              accessDenied ? router.back() : void loadParticipants(false)
+            }
             style={({ pressed }) => [
               styles.retryButton,
               { backgroundColor: colors.primary, opacity: pressed ? 0.86 : 1 },
             ]}
           >
-            <Text style={styles.retryButtonText}>Try again</Text>
+            <Text style={styles.retryButtonText}>
+              {accessDenied ? "Back to room" : "Try again"}
+            </Text>
           </Pressable>
         </View>
       );
@@ -856,6 +911,20 @@ export default function RoomParticipantsScreen() {
             : `${participants.length} ${participants.length === 1 ? "person" : "people"}`}
         </Text>
       </View>
+      {isRoomAdmin ? (
+        <Text
+          style={{
+            color: colors.textSecondary,
+            fontSize: 11,
+            lineHeight: 16,
+            marginBottom: 10,
+          }}
+        >
+          The room creator is the primary admin. Admins can promote members and
+          manage regular participants; only the creator can dismiss, remove or
+          ban another admin.
+        </Text>
+      ) : null}
 
       <FlatList
         data={filteredParticipants}
@@ -968,7 +1037,7 @@ export default function RoomParticipantsScreen() {
                     disabled={Boolean(removingParticipantId)}
                     onPress={() =>
                       Alert.alert(
-                        "Promote to admin?",
+                        "Make room admin?",
                         `Give ${selectedParticipantForActions?.name || "this participant"} admin controls for this room?`,
                         [
                           { text: "Cancel", style: "cancel" },
@@ -1009,7 +1078,7 @@ export default function RoomParticipantsScreen() {
                           { color: colors.textPrimary },
                         ]}
                       >
-                        Promote to admin
+                        Make room admin
                       </Text>
                       <Text
                         style={[
@@ -1017,7 +1086,8 @@ export default function RoomParticipantsScreen() {
                           { color: colors.textSecondary },
                         ]}
                       >
-                        Allow them to help manage this room.
+                        They can help manage members and room activity. Only the
+                        room creator can remove an admin.
                       </Text>
                     </View>
                     <Ionicons
@@ -1027,7 +1097,7 @@ export default function RoomParticipantsScreen() {
                     />
                   </Pressable>
                 ) : null}
-                {isRoomAdmin &&
+                {isRoomOwner &&
                 selectedParticipantForActions?.isAdmin &&
                 !selectedParticipantForActions?.isCreator ? (
                   <Pressable
@@ -1035,8 +1105,8 @@ export default function RoomParticipantsScreen() {
                     disabled={Boolean(removingParticipantId)}
                     onPress={() =>
                       Alert.alert(
-                        "Remove admin privileges?",
-                        `${selectedParticipantForActions?.name || "This participant"} will become a regular member.`,
+                        "Dismiss this admin?",
+                        `${selectedParticipantForActions?.name || "This participant"} will become a regular member. Only the room creator can do this.`,
                         [
                           { text: "Cancel", style: "cancel" },
                           {
@@ -1077,7 +1147,7 @@ export default function RoomParticipantsScreen() {
                           { color: colors.textPrimary },
                         ]}
                       >
-                        Remove admin privileges
+                        Dismiss as admin
                       </Text>
                       <Text
                         style={[
@@ -1085,7 +1155,7 @@ export default function RoomParticipantsScreen() {
                           { color: colors.textSecondary },
                         ]}
                       >
-                        Return this admin to member status.
+                        The room creator can return this admin to member status.
                       </Text>
                     </View>
                     <Ionicons
@@ -1189,7 +1259,7 @@ export default function RoomParticipantsScreen() {
                   </Pressable>
                 ) : null}
                 {isRoomAdmin &&
-                !selectedParticipantForActions?.isAdmin &&
+                (!selectedParticipantForActions?.isAdmin || isRoomOwner) &&
                 !selectedParticipantForActions?.isCreator ? (
                   <>
                     <Pressable
@@ -1233,7 +1303,9 @@ export default function RoomParticipantsScreen() {
                             { color: colors.textSecondary },
                           ]}
                         >
-                          They can join again later.
+                          {selectedParticipantForActions?.isAdmin
+                            ? "Only the room creator can remove another admin."
+                            : "They can join again later."}
                         </Text>
                       </View>
                       <Ionicons

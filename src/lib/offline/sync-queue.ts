@@ -17,7 +17,8 @@ function createOperationId(): string {
 
 function safeJson(value: unknown): string {
   const raw = JSON.stringify(value);
-  if (raw === undefined) throw new Error("Queued operation payload must be JSON serializable.");
+  if (raw === undefined)
+    throw new Error("Queued operation payload must be JSON serializable.");
   return raw;
 }
 
@@ -70,15 +71,17 @@ export async function getPendingOfflineOperations(
   );
   return rows.flatMap((row) => {
     try {
-      return [{
-        id: row.id,
-        operation: row.operation,
-        entityType: row.entity_type,
-        entityId: row.entity_id,
-        payload: JSON.parse(row.payload_json),
-        createdAt: row.created_at,
-        attempts: row.attempts,
-      }];
+      return [
+        {
+          id: row.id,
+          operation: row.operation,
+          entityType: row.entity_type,
+          entityId: row.entity_id,
+          payload: JSON.parse(row.payload_json),
+          createdAt: row.created_at,
+          attempts: row.attempts,
+        },
+      ];
     } catch {
       return [];
     }
@@ -131,7 +134,31 @@ export async function markOfflineOperationFailed(
   );
 }
 
-export async function countPendingOfflineOperations(userId: string): Promise<number> {
+/**
+ * Permanently stops retrying an operation that cannot succeed without user
+ * action (for example, an attachment that violates server policy). The
+ * outbox schema stores status as TEXT, so `failed` is a supported terminal
+ * state without a database migration.
+ */
+export async function markOfflineOperationTerminalFailure(
+  userId: string,
+  operationId: string,
+  error: unknown,
+): Promise<void> {
+  const db = await openOfflineDatabase(userId);
+  const message = error instanceof Error ? error.message : String(error);
+  await db.runAsync(
+    `UPDATE offline_outbox
+     SET status = 'failed', last_error = ?, next_attempt_at = 0
+     WHERE id = ?`,
+    message.slice(0, 1000),
+    operationId,
+  );
+}
+
+export async function countPendingOfflineOperations(
+  userId: string,
+): Promise<number> {
   const db = await openOfflineDatabase(userId);
   const row = await db.getFirstAsync<{ total: number }>(
     "SELECT COUNT(*) AS total FROM offline_outbox WHERE status = 'pending'",

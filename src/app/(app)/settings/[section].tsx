@@ -392,6 +392,7 @@ function titleFor(section: string) {
   const titles: Record<string, string> = {
     "profile-visibility": "Profile visibility",
     "messages-privacy": "Messages privacy",
+    "last-seen-online": "Last seen & online",
     "blocked-accounts": "Blocked accounts",
     "follow-requests": "Follow requests",
     "notification-preferences": "Notification preferences",
@@ -1728,6 +1729,8 @@ export default function SettingsDetailScreen() {
       return "Set a separate audience for each profile detail. Your username remains visible for account discovery.";
     if (section === "messages-privacy")
       return "This controls who can start a new private conversation with you. Existing conversations remain available.";
+    if (section === "last-seen-online")
+      return "Choose separately who can see your last seen and when you are currently online. Your own visibility settings also affect which status details you can see.";
     return "";
   }, [section]);
 
@@ -1787,7 +1790,9 @@ export default function SettingsDetailScreen() {
 
   const renderContent = () => {
     if (
-      (section === "profile-visibility" || section === "messages-privacy") &&
+      (section === "profile-visibility" ||
+        section === "messages-privacy" ||
+        section === "last-seen-online") &&
       !settings
     ) {
       return (
@@ -1941,6 +1946,29 @@ export default function SettingsDetailScreen() {
               />
             ))}
           </View>
+          <Text style={[styles.fieldTitle, { color: colors.textPrimary, marginTop: 18 }]}>CHAT BACKGROUND</Text>
+          <Text style={[styles.infoText, { color: colors.textSecondary, marginBottom: 8 }]}>This plain background is independent of your 1Go colour theme. Individual chats can override it.</Text>
+          <View style={styles.optionGroup}>
+            {([
+              { value: "auto", label: "Automatic neutral", description: "Soft Mist in Light mode and Deep Slate in Dark mode." },
+              { value: "#F2F4F7", label: "Soft Mist", description: "Always use the light neutral background." },
+              { value: "#202B3C", label: "Deep Slate", description: "Always use the dark neutral background." },
+            ] as const).map((option) => (
+              <OptionRow key={option.value} title={option.label} description={option.description}
+                selected={(settings?.chat_background_color ?? "auto") === option.value}
+                onPress={() => void saveSettings({ chat_background_color: option.value })} colors={colors} />
+            ))}
+          </View>
+          <Text style={[styles.fieldTitle, { color: colors.textPrimary, marginTop: 16 }]}>CHAT DOODLE COLOUR</Text>
+          <Text style={[styles.infoText, { color: colors.textSecondary, marginBottom: 8 }]}>Neutral is the default: grey line art on light backgrounds and white on dark backgrounds. Theme colour uses your active 1Go palette.</Text>
+          <View style={styles.optionGroup}>
+            <OptionRow title="Neutral grey / white" description="Subtle neutral doodles; white line art on dark backgrounds."
+              selected={(settings?.chat_doodle_mode ?? "neutral") === "neutral"}
+              onPress={() => void saveSettings({ chat_doodle_mode: "neutral" })} colors={colors} />
+            <OptionRow title="Use theme colour" description="Tint the doodles with your active 1Go theme."
+              selected={(settings?.chat_doodle_mode ?? "neutral") === "theme"}
+              onPress={() => void saveSettings({ chat_doodle_mode: "theme" })} colors={colors} />
+          </View>
         </>
       );
     }
@@ -1981,6 +2009,87 @@ export default function SettingsDetailScreen() {
       );
     }
 
+    if (section === "last-seen-online") {
+      const lastSeenOptions = [
+        {
+          value: "everyone",
+          label: "Everyone",
+          description: "Anyone on 1Go can see your last seen.",
+        },
+        {
+          value: "followers",
+          label: "Followers",
+          description: "Only people who follow you can see your last seen.",
+        },
+        {
+          value: "only_me",
+          label: "Nobody",
+          description: "Hide your last seen from everyone.",
+        },
+      ] as const;
+      const onlineOptions = [
+        {
+          value: "everyone",
+          label: "Everyone",
+          description: "Anyone who is allowed to view your status can see when you are online.",
+        },
+        {
+          value: "same_as_last_seen",
+          label: "Same as Last Seen",
+          description: "Use the same audience selected above.",
+        },
+      ] as const;
+
+      return (
+        <>
+          <InfoCard colors={colors}>
+            <Text style={[styles.infoText, { color: colors.textSecondary }]}>
+              {subtitle}
+            </Text>
+          </InfoCard>
+          <Text style={[styles.fieldTitle, { color: colors.textPrimary }]}>
+            LAST SEEN
+          </Text>
+          <View style={styles.optionGroup}>
+            {lastSeenOptions.map((option) => (
+              <OptionRow
+                key={option.value}
+                title={option.label}
+                description={option.description}
+                selected={settings?.last_seen_visibility === option.value}
+                onPress={() =>
+                  void saveSettings({ last_seen_visibility: option.value })
+                }
+                colors={colors}
+              />
+            ))}
+          </View>
+          <Text
+            style={[
+              styles.fieldTitle,
+              { color: colors.textPrimary, marginTop: 16 },
+            ]}
+          >
+            ONLINE
+          </Text>
+          <View style={styles.optionGroup}>
+            {onlineOptions.map((option) => (
+              <OptionRow
+                key={option.value}
+                title={option.label}
+                description={option.description}
+                selected={settings?.online_visibility === option.value}
+                onPress={() =>
+                  void saveSettings({ online_visibility: option.value })
+                }
+                colors={colors}
+              />
+            ))}
+          </View>
+        </>
+      );
+    }
+
     if (section === "profile-visibility") {
       return (
         <>
@@ -1995,6 +2104,21 @@ export default function SettingsDetailScreen() {
           {renderVisibility("Phone number", "phone_visibility")}
           {renderVisibility("Location", "location_visibility")}
           {renderVisibility("Interests", "interests_visibility")}
+          <View style={styles.settingBlock}>
+            <Text style={[styles.fieldTitle, { color: colors.textPrimary }]}>Groups in common</Text>
+            <Text style={[styles.infoText, { color: colors.textSecondary, marginBottom: 6 }]}>Choose who can see rooms you share with them. A room is shown only when both accounts are active members.</Text>
+            <View style={styles.optionGroup}>
+              {([
+                { value: "everyone", label: "Everyone", description: "Anyone who can view your profile may see rooms you share." },
+                { value: "followers", label: "Followers", description: "Only people who follow you may see rooms you share." },
+                { value: "nobody", label: "Nobody", description: "Keep your shared-room list private." },
+              ] as const).map((option) => (
+                <OptionRow key={option.value} title={option.label} description={option.description}
+                  selected={(settings?.common_rooms_visibility ?? "everyone") === option.value}
+                  onPress={() => void saveSettings({ common_rooms_visibility: option.value })} colors={colors} />
+              ))}
+            </View>
+          </View>
           <Text
             style={[
               styles.fieldTitle,
@@ -2111,6 +2235,34 @@ export default function SettingsDetailScreen() {
                 colors={colors}
               />
             ))}
+          </View>
+
+          <View style={[styles.settingBlock, { marginTop: 22 }]}>
+            <Text style={[styles.fieldTitle, { color: colors.textPrimary }]}>
+              DISAPPEARING MESSAGES DEFAULT
+            </Text>
+            <Text
+              style={[styles.infoText, { color: colors.textSecondary, marginBottom: 10 }]}
+            >
+              This is your default for new private messages across conversations. A timer selected inside a specific chat overrides this default for both people in that chat. Changing your default does not change the other person’s default or any chat-specific timer. Rooms are not affected.
+            </Text>
+            <View style={styles.optionGroup}>
+              {[
+                { value: 0, label: "Off", description: "Your new private messages will not have a timer by default." },
+                { value: 86400, label: "24 hours", description: "Your new private messages expire after 24 hours." },
+                { value: 604800, label: "7 days", description: "Your new private messages expire after 7 days." },
+                { value: 2592000, label: "30 days", description: "Your new private messages expire after 30 days." },
+              ].map((option) => (
+                <OptionRow
+                  key={option.value}
+                  title={option.label}
+                  description={option.description}
+                  selected={Number(settings?.disappearing_messages_duration_seconds ?? 0) === option.value}
+                  onPress={() => void saveSettings({ disappearing_messages_duration_seconds: option.value })}
+                  colors={colors}
+                />
+              ))}
+            </View>
           </View>
         </>
       );

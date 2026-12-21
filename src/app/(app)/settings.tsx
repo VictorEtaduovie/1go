@@ -594,6 +594,13 @@ export default function SettingsScreen() {
               />
             ) : null}
             <SettingRow
+              icon="time-outline"
+              title="Last seen & online"
+              subtitle="Control who can see when you were last active."
+              onPress={() => openSection("last-seen-online")}
+              colors={colors}
+            />
+            <SettingRow
               icon="chatbubble-ellipses-outline"
               title="Messages privacy"
               subtitle="Choose who can start a private conversation with you."

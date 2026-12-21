@@ -440,6 +440,17 @@ export default function CreateRoomScreen() {
       },
     );
     if (settingsError) throw settingsError;
+
+    // Null represents Unlimited. Keep this write explicit so a JSON null is not
+    // replaced by a default inside the legacy moderation-settings RPC.
+    const { error: rateLimitError } = await (supabase as any).rpc(
+      "set_room_message_rate_limit",
+      {
+        p_room_id: roomId,
+        p_messages_per_minute: roomSettings.messagesPerMinute,
+      },
+    );
+    if (rateLimitError) throw rateLimitError;
   };
 
   const createRoom = async () => {
@@ -791,6 +802,22 @@ export default function CreateRoomScreen() {
                 </View>
               )}
             </Pressable>
+            {roomImageUri ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Remove selected room image"
+                onPress={() => {
+                  setRoomImageUri(null);
+                  setRoomImageMimeType(null);
+                }}
+                style={styles.removeImageAction}
+              >
+                <Ionicons name="trash-outline" size={16} color="#B42318" />
+                <Text style={[styles.removeImageActionText, { color: "#B42318" }]}>
+                  Remove image
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
 
           <View style={styles.section}>
@@ -1317,6 +1344,16 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   imagePreview: { width: "100%", height: 180 },
+  removeImageAction: {
+    alignSelf: "flex-start",
+    minHeight: 38,
+    marginTop: 8,
+    paddingHorizontal: 4,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  removeImageActionText: { fontSize: 13, fontWeight: "700" },
   imageOverlay: {
     position: "absolute",
     top: 0,

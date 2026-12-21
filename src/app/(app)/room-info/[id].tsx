@@ -20,12 +20,16 @@ import * as ImagePicker from "expo-image-picker";
 
 import { themes, type ThemeColors } from "@/theme/colors";
 import { supabase } from "@/lib/supabase";
+import { RoomMessageRateLimitField } from "@/components/rooms/RoomCreationSettingsFields";
 
 const ROOM_BUCKET = "room-media";
 const SIGNED_URL_SECONDS = 60 * 60;
 const FALLBACK_ROOM_IMAGE = require("@/assets/images/icon.png");
 
 type RawRecord = Record<string, unknown>;
+
+type HistoryVisibility = "full" | "last_30_days" | "none";
+type TransferCandidate = { id: string; name: string; username: string | null };
 
 type Room = {
   id: string;
@@ -36,11 +40,12 @@ type Room = {
   imagePath: string | null;
   status: string;
   participants: number;
+  onlineParticipants: number;
+  historyVisibility: HistoryVisibility;
   maxParticipants: number;
   creatorId: string | null;
   roomOrigin: "general" | "individual";
   joinApprovalRequired: boolean;
-  showHistoryToNewMembers: boolean;
   adminsOnlyMessaging: boolean;
   allowLinks: boolean;
   allowVoiceCalls: boolean;
@@ -52,9 +57,10 @@ type Room = {
   allowDocuments: boolean;
   allowLocations: boolean;
   allowVoiceMessages: boolean;
-  messagesPerMinute: number;
+  messagesPerMinute: number | null;
   spamWarningsBeforeRemoval: number;
   spamWindowMinutes: number;
+  disappearingMessagesDurationSeconds: number;
 };
 
 function isRecord(value: unknown): value is RawRecord {
@@ -81,11 +87,11 @@ function getNumber(record: RawRecord, keys: string[]): number {
   return 0;
 }
 
-function normalizeRoomImagePath(value: string): {
+function normalizeRoomImagePath(value: string | null | undefined): {
   path: string;
   isRoomStorageUrl: boolean;
 } {
-  const rawValue = value.trim();
+  const rawValue = value?.trim() ?? "";
   let path = rawValue;
   let isRoomStorageUrl = false;
 
@@ -139,6 +145,44 @@ async function resolveRoomImage(value: string | null | undefined) {
   return data.signedUrl;
 }
 
+async function removeRoomMediaFolder(roomId: string) {
+  const bucket = supabase.storage.from(ROOM_BUCKET);
+  const pageSize = 500;
+
+  // Read every page before removing files, then recurse into nested folders.
+  // This avoids leaving older objects behind when a room has many uploads.
+  const collectPaths = async (folder: string): Promise<string[]> => {
+    const entries: any[] = [];
+    let offset = 0;
+    while (true) {
+      const { data, error } = await bucket.list(folder, {
+        limit: pageSize,
+        offset,
+        sortBy: { column: "name", order: "asc" },
+      } as any);
+      if (error) throw error;
+      const page = data ?? [];
+      entries.push(...page);
+      if (page.length < pageSize) break;
+      offset += page.length;
+    }
+
+    const paths: string[] = [];
+    for (const item of entries) {
+      const itemPath = `${folder}/${item.name}`;
+      if (item.id || item.metadata) paths.push(itemPath);
+      else paths.push(...(await collectPaths(itemPath)));
+    }
+    return paths;
+  };
+
+  const paths = await collectPaths(roomId);
+  for (let index = 0; index < paths.length; index += 100) {
+    const { error } = await bucket.remove(paths.slice(index, index + 100));
+    if (error) throw error;
+  }
+}
+
 function base64ToArrayBuffer(base64: string): ArrayBuffer {
   const alphabet =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -168,6 +212,14 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+function disappearingDurationLabel(seconds: number | null | undefined): string {
+  const value = Number(seconds ?? 0);
+  if (value === 86400) return "24 hours";
+  if (value === 604800) return "7 days";
+  if (value === 2592000) return "30 days";
+  return "Off";
+}
+
 function imageExtension(mimeType?: string | null, fileName?: string | null) {
   const fileExtension = fileName?.split(".").pop()?.toLowerCase();
   if (fileExtension && /^[a-z0-9]{2,5}$/.test(fileExtension)) {
@@ -195,12 +247,14 @@ export default function RoomInfoScreen() {
   const [isRoomAdmin, setIsRoomAdmin] = useState(false);
   const [isGlobalAdmin, setIsGlobalAdmin] = useState(false);
   const [joinRequestPending, setJoinRequestPending] = useState(false);
+  const [joinRequestRejected, setJoinRequestRejected] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [notificationsMuted, setNotificationsMuted] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [deletingRoom, setDeletingRoom] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
   const [editModalVisible, setEditModalVisible] = useState(false);
   const [editName, setEditName] = useState("");
@@ -210,6 +264,19 @@ export default function RoomInfoScreen() {
     "confirm" | "error" | null
   >(null);
   const [leaveErrorMessage, setLeaveErrorMessage] = useState("");
+  const [transferModalVisible, setTransferModalVisible] = useState(false);
+  const [transferCandidates, setTransferCandidates] = useState<
+    TransferCandidate[]
+  >([]);
+  const [transferLoading, setTransferLoading] = useState(false);
+  const [transferSaving, setTransferSaving] = useState(false);
+  const [disappearingDefaultSaving, setDisappearingDefaultSaving] =
+    useState(false);
+  const [myDisappearingSaving, setMyDisappearingSaving] = useState(false);
+  const [myDisappearingSetting, setMyDisappearingSetting] = useState<{
+    isOverridden: boolean;
+    durationSeconds: number | null;
+  }>({ isOverridden: false, durationSeconds: null });
 
   const isOwner = Boolean(
     room?.creatorId && currentUserId && room.creatorId === currentUserId,
@@ -278,33 +345,47 @@ export default function RoomInfoScreen() {
         "room_image",
       ]);
 
-      const [resolvedImage, membershipResult, participantResult] =
+      const [resolvedImage, membershipResult, participantMetricsResult] =
         await Promise.all([
           resolveRoomImage(storedImage),
           userId
             ? supabase
                 .from("room_members")
-                .select("user_id,status,role")
+                .select(
+                  "user_id,status,role,joined_at,left_at,history_access_mode",
+                )
                 .eq("room_id", roomId)
                 .eq("user_id", userId)
                 .or("status.is.null,status.in.(active,muted)")
+                .is("left_at", null)
                 .maybeSingle()
             : Promise.resolve({ data: null, error: null }),
-          (supabase as any).rpc("get_room_participant_count", {
-            p_room_id: roomId,
+          (supabase as any).rpc("get_room_participant_metrics", {
+            p_room_ids: [roomId],
           }),
         ]);
 
       if (membershipResult.error) throw membershipResult.error;
-      if (participantResult.error) {
+      const metricsRows = Array.isArray(participantMetricsResult.data)
+        ? participantMetricsResult.data
+        : [];
+      const metricsRow =
+        metricsRows.find(
+          (row: any) => String(row?.room_id) === String(roomId),
+        ) ?? metricsRows[0];
+      const participantCountValue = participantMetricsResult.error
+        ? Number.NaN
+        : Number(metricsRow?.member_count ?? Number.NaN);
+      const onlineParticipantCount = Math.max(
+        0,
+        Number(metricsRow?.online_count ?? 0),
+      );
+      if (participantMetricsResult.error) {
         console.warn(
-          "[1Go] Unable to count room members:",
-          participantResult.error.message,
+          "[1Go] Aggregate room metrics unavailable:",
+          participantMetricsResult.error.message,
         );
       }
-      const participantCountValue = participantResult.error
-        ? Number.NaN
-        : Number(participantResult.data ?? Number.NaN);
 
       setImageFailed(false);
       setSettingsDirty(false);
@@ -328,6 +409,20 @@ export default function RoomInfoScreen() {
               "participant_count",
               "participants",
             ]),
+        onlineParticipants: onlineParticipantCount,
+        historyVisibility: (String(
+          data.new_member_history_visibility ||
+            (data.show_history_to_new_members === false ? "none" : "full"),
+        ) === "last_30_days" ||
+        String(
+          data.new_member_history_visibility ||
+            (data.show_history_to_new_members === false ? "none" : "full"),
+        ) === "none"
+          ? String(
+              data.new_member_history_visibility ||
+                (data.show_history_to_new_members === false ? "none" : "full"),
+            )
+          : "full") as HistoryVisibility,
         maxParticipants: getNumber(data, [
           "max_participants",
           "participant_limit",
@@ -339,7 +434,6 @@ export default function RoomInfoScreen() {
             ? "general"
             : "individual",
         joinApprovalRequired: Boolean(data.join_approval_required),
-        showHistoryToNewMembers: data.show_history_to_new_members !== false,
         adminsOnlyMessaging: Boolean(data.admins_only_messaging),
         allowLinks: data.allow_links !== false,
         allowVoiceCalls: data.allow_voice_calls !== false,
@@ -351,10 +445,21 @@ export default function RoomInfoScreen() {
         allowDocuments: data.allow_documents !== false,
         allowLocations: data.allow_locations !== false,
         allowVoiceMessages: data.allow_voice_messages !== false,
-        messagesPerMinute: getNumber(data, ["messages_per_minute"]) || 20,
+        messagesPerMinute:
+          data.messages_per_minute == null
+            ? null
+            : Math.max(
+                1,
+                Math.min(120, getNumber(data, ["messages_per_minute"]) || 20),
+              ),
         spamWarningsBeforeRemoval:
           getNumber(data, ["spam_warnings_before_removal"]) || 2,
         spamWindowMinutes: getNumber(data, ["spam_window_minutes"]) || 10,
+        disappearingMessagesDurationSeconds: [
+          0, 86400, 604800, 2592000,
+        ].includes(getNumber(data, ["disappearing_messages_duration_seconds"]))
+          ? getNumber(data, ["disappearing_messages_duration_seconds"])
+          : 0,
       });
       const membershipIsAdmin = ["admin", "moderator", "owner"].includes(
         String((membershipResult.data as any)?.role || ""),
@@ -367,23 +472,51 @@ export default function RoomInfoScreen() {
           String(data.creator_id ?? "") === userId,
       );
       if (userId) {
-        const [requestResult, preferenceResult] = await Promise.all([
-          (supabase as any)
-            .from("room_join_requests")
-            .select("id")
-            .eq("room_id", roomId)
-            .eq("user_id", userId)
-            .eq("status", "pending")
-            .maybeSingle(),
-          (supabase as any)
-            .from("room_notification_preferences")
-            .select("is_muted")
-            .eq("room_id", roomId)
-            .eq("user_id", userId)
-            .maybeSingle(),
-        ]);
-        setJoinRequestPending(Boolean(requestResult.data));
+        const [requestResult, preferenceResult, disappearingSettingResult] =
+          await Promise.all([
+            (supabase as any)
+              .from("room_join_requests")
+              .select("id,status")
+              .eq("room_id", roomId)
+              .eq("user_id", userId)
+              .order("requested_at", { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+            (supabase as any)
+              .from("room_notification_preferences")
+              .select("is_muted")
+              .eq("room_id", roomId)
+              .eq("user_id", userId)
+              .maybeSingle(),
+            (supabase as any)
+              .from("room_member_disappearing_settings")
+              .select("is_overridden,duration_seconds")
+              .eq("room_id", roomId)
+              .eq("user_id", userId)
+              .maybeSingle(),
+          ]);
+        setJoinRequestPending(requestResult.data?.status === "pending");
+        setJoinRequestRejected(requestResult.data?.status === "rejected");
         setNotificationsMuted(Boolean(preferenceResult.data?.is_muted));
+        if (disappearingSettingResult.error) {
+          console.warn(
+            "[1Go Room Info] Personal disappearing-message setting unavailable:",
+            disappearingSettingResult.error.message,
+          );
+          setMyDisappearingSetting({
+            isOverridden: false,
+            durationSeconds: null,
+          });
+        } else {
+          setMyDisappearingSetting({
+            isOverridden: Boolean(
+              disappearingSettingResult.data?.is_overridden,
+            ),
+            durationSeconds: disappearingSettingResult.data?.is_overridden
+              ? Number(disappearingSettingResult.data?.duration_seconds ?? 0)
+              : null,
+          });
+        }
       }
     } catch (error) {
       console.error("[1Go] Failed to load room info:", error);
@@ -564,11 +697,32 @@ export default function RoomInfoScreen() {
         );
       }
 
+      const previousImagePath = room.imagePath;
       const imageUrl = await resolveRoomImage(storagePath);
       setImageFailed(false);
       setRoom((current) =>
         current ? { ...current, imageUrl, imagePath: storagePath } : current,
       );
+
+      // The room row now references the new image. Clean up only the previous
+      // object when it belongs to this room's own room-media folder.
+      if (previousImagePath) {
+        const previousStored = normalizeRoomImagePath(previousImagePath);
+        if (
+          previousStored.path.startsWith(`${roomId}/`) &&
+          previousStored.path !== storagePath
+        ) {
+          const { error: cleanupError } = await supabase.storage
+            .from(ROOM_BUCKET)
+            .remove([previousStored.path]);
+          if (cleanupError) {
+            console.warn(
+              "[1Go Room Info] New room picture saved, but the previous image could not be cleaned up:",
+              cleanupError.message,
+            );
+          }
+        }
+      }
     } catch (error) {
       Alert.alert(
         "Could not change room picture",
@@ -578,6 +732,129 @@ export default function RoomInfoScreen() {
       setUploadingImage(false);
     }
   }, [currentUserId, isOwner, room, roomId, uploadingImage]);
+
+  const removeRoomPhoto = useCallback(() => {
+    if (
+      !room ||
+      !roomId ||
+      !currentUserId ||
+      !isOwner ||
+      uploadingImage ||
+      !room.imagePath
+    )
+      return;
+
+    Alert.alert(
+      "Remove room picture?",
+      "The room will return to its default picture. You can add another picture later.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Remove picture",
+          style: "destructive",
+          onPress: async () => {
+            setUploadingImage(true);
+            try {
+              const { data: updatedRoom, error } = await supabase
+                .from("rooms")
+                .update({ image_url: null })
+                .eq("id", roomId)
+                .eq("creator_id", currentUserId)
+                .select("id")
+                .maybeSingle();
+              if (error) throw error;
+              if (!updatedRoom) {
+                throw new Error(
+                  "Room picture could not be removed. Check the room update permissions.",
+                );
+              }
+
+              // Delete only this room's own stored image object. Never delete an
+              // external URL or an object outside this room's storage folder.
+              const stored = normalizeRoomImagePath(room.imagePath);
+              if (stored.path.startsWith(`${roomId}/`)) {
+                const { error: storageError } = await supabase.storage
+                  .from(ROOM_BUCKET)
+                  .remove([stored.path]);
+                if (storageError) {
+                  console.warn(
+                    "[1Go Room Info] Room image reference cleared, but storage cleanup failed:",
+                    storageError.message,
+                  );
+                }
+              }
+
+              setImageFailed(false);
+              setRoom((current) =>
+                current
+                  ? { ...current, imageUrl: null, imagePath: null }
+                  : current,
+              );
+            } catch (error) {
+              Alert.alert(
+                "Could not remove room picture",
+                error instanceof Error ? error.message : "Please try again.",
+              );
+            } finally {
+              setUploadingImage(false);
+            }
+          },
+        },
+      ],
+    );
+  }, [currentUserId, isOwner, room, roomId, uploadingImage]);
+
+  const deleteRoomPermanently = useCallback(() => {
+    if (!roomId || !isOwner || deletingRoom) return;
+    Alert.alert(
+      "Delete room permanently?",
+      `This permanently deletes ${room?.name || "this room"} and its shared room data. This cannot be undone.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete room",
+          style: "destructive",
+          onPress: async () => {
+            setDeletingRoom(true);
+            try {
+              const { error } = await (supabase as any).rpc("delete_room", {
+                p_room_id: roomId,
+              });
+              if (error) throw error;
+
+              // Use the Storage API (not direct SQL deletion from storage.objects)
+              // for media cleanup. Database deletion succeeds independently; a
+              // cleanup failure is logged so it does not misreport room deletion.
+              try {
+                await removeRoomMediaFolder(roomId);
+                const { error: authorizationError } = await (
+                  supabase as any
+                ).rpc("complete_room_media_cleanup", { p_room_id: roomId });
+                if (authorizationError) throw authorizationError;
+              } catch (storageError) {
+                // The database deletion is already complete. Leave the
+                // short-lived authorization in place so the creator can retry
+                // cleanup during its validity window rather than falsely
+                // reporting that the room deletion itself failed.
+                console.warn(
+                  "[1Go Room Info] Room deleted, but some room media cleanup remains pending:",
+                  storageError,
+                );
+              }
+              router.replace("/(app)/(tabs)/messages" as any);
+            } catch (error) {
+              Alert.alert(
+                "Could not delete room",
+                error instanceof Error ? error.message : "Please try again.",
+              );
+            } finally {
+              setDeletingRoom(false);
+            }
+          },
+        },
+      ],
+    );
+  }, [deletingRoom, isOwner, room?.name, roomId]);
 
   const openParticipants = useCallback(() => {
     if (!roomId) return;
@@ -612,46 +889,84 @@ export default function RoomInfoScreen() {
       if (error) throw error;
       if (data === "request_pending") {
         setJoinRequestPending(true);
+        setJoinRequestRejected(false);
         Alert.alert(
           "Request sent",
           "An admin must approve your request before you can participate.",
         );
       } else if (data === "already_member") {
         setIsMember(true);
+        setJoinRequestPending(false);
+        setJoinRequestRejected(false);
       } else {
         setIsMember(true);
-        setRoom((current) =>
-          current
-            ? { ...current, participants: current.participants + 1 }
-            : current,
-        );
-        // Room join activity is visible to existing members only. Room Chat
-        // filters the joining sender's own system row from their timeline.
-        try {
-          const { error: joinNoticeError } = await (supabase as any)
-            .from("room_messages")
-            .insert({
-              room_id: roomId,
-              sender_id: currentUserId,
-              message_type: "text",
-              message_body: "",
-              attachment_metadata: { systemEvent: "member_joined" },
-              is_anonymous: false,
-              view_once: false,
-            });
-          if (joinNoticeError) {
-            console.warn(
-              "[1Go Room Info] Could not publish room join notice:",
-              joinNoticeError.message || joinNoticeError,
-            );
-          }
-        } catch (joinNoticeError: any) {
+        setJoinRequestPending(false);
+        setJoinRequestRejected(false);
+        // The database publishes the join event atomically with membership
+        // activation. This also covers approvals and prevents duplicate rows.
+        Alert.alert("Joined room", `You joined ${room?.name ?? "the room"}.`);
+      }
+      if (data !== "request_pending") {
+        // Refresh from the lifecycle trigger so rejoining restores the actual
+        // membership role, join-history snapshot and aggregate member/online
+        // counts without requiring a message to be sent.
+        const [membershipRefresh, metricsRefresh] = await Promise.all([
+          (supabase as any)
+            .from("room_members")
+            .select("user_id,status,role,left_at,joined_at,history_access_mode")
+            .eq("room_id", roomId)
+            .eq("user_id", currentUserId)
+            .or("status.is.null,status.in.(active,muted)")
+            .is("left_at", null)
+            .maybeSingle(),
+          (supabase as any).rpc("get_room_participant_metrics", {
+            p_room_ids: [roomId],
+          }),
+        ]);
+        if (membershipRefresh.error) {
           console.warn(
-            "[1Go Room Info] Room join notice failed:",
-            joinNoticeError?.message || joinNoticeError,
+            "[1Go Room Info] Joined membership refresh failed:",
+            membershipRefresh.error.message,
+          );
+        } else {
+          const memberRow = membershipRefresh.data as any;
+          const currentIsOwner =
+            String(room?.creatorId || "") === currentUserId;
+          setIsMember(Boolean(memberRow) || currentIsOwner);
+          setIsRoomAdmin(
+            currentIsOwner ||
+              ["owner", "admin", "moderator"].includes(
+                String(memberRow?.role || "").toLowerCase(),
+              ),
           );
         }
-        Alert.alert("Joined room", `You joined ${room?.name ?? "the room"}.`);
+        if (!metricsRefresh.error && Array.isArray(metricsRefresh.data)) {
+          const metricsRow = metricsRefresh.data.find(
+            (row: any) => String(row?.room_id) === String(roomId),
+          );
+          if (metricsRow) {
+            setRoom((current) =>
+              current
+                ? {
+                    ...current,
+                    participants: Math.max(
+                      0,
+                      Number(metricsRow.member_count) || 0,
+                    ),
+                    onlineParticipants: Math.max(
+                      0,
+                      Number(metricsRow.online_count) || 0,
+                    ),
+                  }
+                : current,
+            );
+          }
+        } else if (metricsRefresh.error) {
+          console.warn(
+            "[1Go Room Info] Joined room metrics refresh failed:",
+            metricsRefresh.error.message,
+          );
+        }
       }
     } catch (error) {
       Alert.alert(
@@ -661,7 +976,205 @@ export default function RoomInfoScreen() {
     } finally {
       setSaving(false);
     }
-  }, [currentUserId, room?.name, roomId, saving]);
+  }, [currentUserId, room?.creatorId, room?.name, roomId, saving]);
+
+  const openTransferOwnership = useCallback(async () => {
+    if (!roomId || !isOwner || transferLoading) return;
+    setTransferLoading(true);
+    try {
+      const { data: members, error } = await (supabase as any)
+        .from("room_members")
+        .select("user_id,role,status,left_at")
+        .eq("room_id", roomId)
+        .or("status.is.null,status.in.(active,muted)")
+        .is("left_at", null);
+      if (error) throw error;
+      const candidateIds: string[] = Array.from(
+        new Set<string>(
+          (members || [])
+            .map((row: any): string => String(row.user_id || ""))
+            .filter((id: string) => Boolean(id) && id !== currentUserId),
+        ),
+      );
+      if (!candidateIds.length) {
+        Alert.alert(
+          "No eligible members",
+          "There are no other active room members to transfer ownership to.",
+        );
+        return;
+      }
+      const { data: profiles, error: profileError } = await supabase
+        .from("profiles")
+        .select("*")
+        .in("id", candidateIds);
+      if (profileError) throw profileError;
+      const profileMap = new Map<string, any>(
+        (profiles || []).map((profile: any): [string, any] => [
+          String(profile.id),
+          profile,
+        ]),
+      );
+      setTransferCandidates(
+        candidateIds.map((candidateId) => {
+          const profile = profileMap.get(candidateId) as any;
+          return {
+            id: candidateId,
+            name: String(
+              profile?.display_name ||
+                profile?.name ||
+                profile?.username ||
+                "Room member",
+            ),
+            username: profile?.username ? String(profile.username) : null,
+          };
+        }),
+      );
+      setTransferModalVisible(true);
+    } catch (error) {
+      Alert.alert(
+        "Could not load members",
+        error instanceof Error ? error.message : "Please try again.",
+      );
+    } finally {
+      setTransferLoading(false);
+    }
+  }, [currentUserId, isOwner, roomId, transferLoading]);
+
+  const transferOwnership = useCallback(
+    (candidate: TransferCandidate) => {
+      if (!roomId || !isOwner || transferSaving) return;
+      Alert.alert(
+        "Transfer room ownership?",
+        `${candidate.name} will become the room owner. You will remain a room admin.`,
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Transfer ownership",
+            onPress: () => {
+              void (async () => {
+                setTransferSaving(true);
+                try {
+                  const { error } = await (supabase as any).rpc(
+                    "transfer_room_ownership",
+                    {
+                      p_room_id: roomId,
+                      p_new_owner_id: candidate.id,
+                    },
+                  );
+                  if (error) throw error;
+                  setTransferModalVisible(false);
+                  await loadRoomInfo();
+                  Alert.alert(
+                    "Ownership transferred",
+                    `${candidate.name} is now the room owner. You remain a room admin.`,
+                  );
+                } catch (error) {
+                  Alert.alert(
+                    "Could not transfer ownership",
+                    error instanceof Error
+                      ? error.message
+                      : "Please try again.",
+                  );
+                } finally {
+                  setTransferSaving(false);
+                }
+              })();
+            },
+          },
+        ],
+      );
+    },
+    [isOwner, loadRoomInfo, roomId, transferSaving],
+  );
+
+  const updateRoomDisappearingDefault = useCallback(
+    async (durationSeconds: number) => {
+      if (!roomId || !room || !canManageRoom || disappearingDefaultSaving)
+        return;
+      if (![0, 86400, 604800, 2592000].includes(durationSeconds)) return;
+      setDisappearingDefaultSaving(true);
+      try {
+        const { error } = await (supabase as any).rpc(
+          "set_room_disappearing_default",
+          {
+            p_room_id: roomId,
+            p_duration_seconds: durationSeconds,
+          },
+        );
+        if (error) throw error;
+        setRoom((current) =>
+          current
+            ? {
+                ...current,
+                disappearingMessagesDurationSeconds: durationSeconds,
+              }
+            : current,
+        );
+        // The RPC writes the visible system activity in the same transaction.
+        await loadRoomInfo();
+      } catch (error) {
+        Alert.alert(
+          "Could not update room timer",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+        await loadRoomInfo();
+      } finally {
+        setDisappearingDefaultSaving(false);
+      }
+    },
+    [canManageRoom, disappearingDefaultSaving, loadRoomInfo, room, roomId],
+  );
+
+  const updateMyDisappearingSetting = useCallback(
+    async (next: { isOverridden: boolean; durationSeconds: number | null }) => {
+      if (!roomId || !currentUserId || !isMember || myDisappearingSaving)
+        return;
+      if (
+        next.isOverridden &&
+        ![0, 86400, 604800, 2592000].includes(Number(next.durationSeconds))
+      )
+        return;
+      setMyDisappearingSaving(true);
+      const previous = myDisappearingSetting;
+      setMyDisappearingSetting(next);
+      try {
+        const { data, error } = await (supabase as any).rpc(
+          "set_room_member_disappearing_setting",
+          {
+            p_room_id: roomId,
+            p_is_overridden: next.isOverridden,
+            p_duration_seconds: next.isOverridden
+              ? Number(next.durationSeconds ?? 0)
+              : null,
+          },
+        );
+        if (error) throw error;
+        setMyDisappearingSetting({
+          isOverridden: Boolean(data?.is_overridden),
+          durationSeconds: data?.is_overridden
+            ? Number(data?.duration_seconds ?? 0)
+            : null,
+        });
+        // Personal changes are announced in the room only when the room-wide
+        // disappearing timer is enabled. The server enforces that visibility rule.
+      } catch (error) {
+        setMyDisappearingSetting(previous);
+        Alert.alert(
+          "Could not update your timer",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      } finally {
+        setMyDisappearingSaving(false);
+      }
+    },
+    [
+      currentUserId,
+      isMember,
+      myDisappearingSaving,
+      myDisappearingSetting,
+      roomId,
+    ],
+  );
 
   const saveModerationSettings = useCallback(async () => {
     if (!roomId || !room || !canManageRoom || settingsSaving) return;
@@ -694,12 +1207,22 @@ export default function RoomInfoScreen() {
       );
       if (error) throw error;
 
-      const { error: historySettingError } = await (supabase as any)
-        .from("rooms")
-        .update({
-          show_history_to_new_members: room.showHistoryToNewMembers,
-        })
-        .eq("id", roomId);
+      const { error: rateLimitError } = await (supabase as any).rpc(
+        "set_room_message_rate_limit",
+        {
+          p_room_id: roomId,
+          p_messages_per_minute: room.messagesPerMinute,
+        },
+      );
+      if (rateLimitError) throw rateLimitError;
+
+      const { error: historySettingError } = await (supabase as any).rpc(
+        "set_room_history_visibility",
+        {
+          p_room_id: roomId,
+          p_visibility: room.historyVisibility,
+        },
+      );
       if (historySettingError) throw historySettingError;
 
       setSettingsDirty(false);
@@ -834,13 +1357,12 @@ export default function RoomInfoScreen() {
         p_room_id: roomId,
       });
       if (error) throw error;
-      setIsMember(false);
-      setRoom((current) =>
-        current
-          ? { ...current, participants: Math.max(0, current.participants - 1) }
-          : current,
-      );
       setLeaveModalMode(null);
+      await loadRoomInfo();
+      Alert.alert(
+        "You left the room",
+        "The room remains in your Messages list. You can rejoin unless you have been banned.",
+      );
     } catch (error) {
       setLeaveErrorMessage(
         error instanceof Error ? error.message : "Please try again.",
@@ -849,7 +1371,7 @@ export default function RoomInfoScreen() {
     } finally {
       setSaving(false);
     }
-  }, [currentUserId, isOwner, room, roomId, router, saving]);
+  }, [currentUserId, isOwner, loadRoomInfo, room, roomId, saving]);
 
   const showFallbackImage = !room?.imageUrl || imageFailed;
 
@@ -931,22 +1453,38 @@ export default function RoomInfoScreen() {
               />
             )}
             {isOwner ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Change room picture"
-                disabled={uploadingImage}
-                onPress={() => void changeRoomPhoto()}
-                style={[
-                  styles.editPhotoButton,
-                  { backgroundColor: colors.primary },
-                ]}
-              >
-                {uploadingImage ? (
-                  <ActivityIndicator size="small" color="#FFFFFF" />
-                ) : (
-                  <Ionicons name="camera-outline" size={18} color="#FFFFFF" />
-                )}
-              </Pressable>
+              <>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Change room picture"
+                  disabled={uploadingImage}
+                  onPress={() => void changeRoomPhoto()}
+                  style={[
+                    styles.editPhotoButton,
+                    { backgroundColor: colors.primary },
+                  ]}
+                >
+                  {uploadingImage ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Ionicons name="camera-outline" size={18} color="#FFFFFF" />
+                  )}
+                </Pressable>
+                {room.imagePath || room.imageUrl ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Remove room picture"
+                    disabled={uploadingImage}
+                    onPress={removeRoomPhoto}
+                    style={[
+                      styles.removePhotoButton,
+                      { opacity: uploadingImage ? 0.65 : 1 },
+                    ]}
+                  >
+                    <Ionicons name="trash-outline" size={16} color="#FFFFFF" />
+                  </Pressable>
+                ) : null}
+              </>
             ) : null}
           </View>
 
@@ -1046,9 +1584,13 @@ export default function RoomInfoScreen() {
                   lineHeight: 19,
                 }}
               >
-                You're not currently a participant of this room. The room and
-                its messages remain available to its members. Use Join room
-                below to participate again.
+                {joinRequestPending
+                  ? "Your request is pending. A room admin must approve it before you can participate."
+                  : joinRequestRejected
+                    ? "Your previous request was declined. You can send another request to join this room."
+                    : room.joinApprovalRequired
+                      ? "This room requires admin approval. Send a request and wait for an admin to approve it."
+                      : "You're not currently a participant of this room. Join to participate."}
               </Text>
             </View>
           ) : null}
@@ -1065,6 +1607,17 @@ export default function RoomInfoScreen() {
               </Text>
               <Text style={[styles.statLabel, { color: colors.textSecondary }]}>
                 Members
+              </Text>
+            </View>
+            <View
+              style={[styles.statDivider, { backgroundColor: colors.divider }]}
+            />
+            <View style={styles.stat}>
+              <Text style={[styles.statValue, { color: colors.online }]}>
+                {room.onlineParticipants}
+              </Text>
+              <Text style={[styles.statLabel, { color: colors.textSecondary }]}>
+                Online now
               </Text>
             </View>
             <View
@@ -1197,6 +1750,27 @@ export default function RoomInfoScreen() {
                 subtitle="Review reports, join requests and admin action history"
                 onPress={openModeration}
               />
+              {isOwner ? (
+                <ManagementRow
+                  colors={colors}
+                  icon="swap-horizontal-outline"
+                  title="Transfer room ownership"
+                  subtitle="Make an active room member the new owner"
+                  loading={transferLoading || transferSaving}
+                  onPress={() => void openTransferOwnership()}
+                />
+              ) : null}
+              {isOwner ? (
+                <ManagementRow
+                  colors={colors}
+                  icon="trash-outline"
+                  title="Delete room"
+                  subtitle="Permanently delete this room and its shared data"
+                  loading={deletingRoom}
+                  danger
+                  onPress={deleteRoomPermanently}
+                />
+              ) : null}
               {isGlobalAdmin ? (
                 <ManagementRow
                   colors={colors}
@@ -1230,25 +1804,276 @@ export default function RoomInfoScreen() {
                   setSettingsDirty(true);
                 }}
               />
-              <RoomSettingRow
-                colors={colors}
-                title="Show message history to new members"
-                description={
-                  room.showHistoryToNewMembers
-                    ? "People who join can read messages sent before they joined."
-                    : "People who join can only see messages sent from the time they join."
-                }
-                value={room.showHistoryToNewMembers}
-                disabled={settingsSaving}
-                onValueChange={(value) => {
-                  setRoom((current) =>
-                    current
-                      ? { ...current, showHistoryToNewMembers: value }
-                      : current,
-                  );
-                  setSettingsDirty(true);
+              <View
+                style={{
+                  paddingTop: 14,
+                  marginTop: 4,
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: colors.divider,
                 }}
-              />
+              >
+                <Text
+                  style={[
+                    styles.sectionTitle,
+                    { color: colors.textPrimary, fontSize: 13 },
+                  ]}
+                >
+                  New-member chat history
+                </Text>
+                <Text
+                  style={[
+                    styles.helperText,
+                    { color: colors.textSecondary, marginBottom: 10 },
+                  ]}
+                >
+                  Choose what people can read when they join. Existing members
+                  keep their saved history access.
+                </Text>
+                <View style={{ flexDirection: "row", gap: 7 }}>
+                  {(
+                    [
+                      ["full", "All history"],
+                      ["last_30_days", "Last 30 days"],
+                      ["none", "From joining"],
+                    ] as const
+                  ).map(([value, label]) => {
+                    const active = room.historyVisibility === value;
+                    return (
+                      <Pressable
+                        key={value}
+                        disabled={settingsSaving}
+                        onPress={() => {
+                          setRoom((current) =>
+                            current
+                              ? { ...current, historyVisibility: value }
+                              : current,
+                          );
+                          setSettingsDirty(true);
+                        }}
+                        style={{
+                          flex: 1,
+                          minHeight: 40,
+                          paddingHorizontal: 7,
+                          borderRadius: 10,
+                          borderWidth: 1,
+                          borderColor: active ? colors.primary : colors.border,
+                          backgroundColor: active
+                            ? colors.primary + "14"
+                            : colors.background,
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            lineHeight: 15,
+                            fontWeight: "700",
+                            textAlign: "center",
+                            color: active
+                              ? colors.primary
+                              : colors.textSecondary,
+                          }}
+                        >
+                          {label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+              <View
+                style={{
+                  paddingTop: 14,
+                  marginTop: 4,
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: colors.divider,
+                }}
+              >
+                <Text
+                  style={[
+                    styles.sectionTitle,
+                    { color: colors.textPrimary, fontSize: 13 },
+                  ]}
+                >
+                  Disappearing messages
+                </Text>
+                <Text
+                  style={[
+                    styles.helperText,
+                    { color: colors.textSecondary, marginBottom: 10 },
+                  ]}
+                >
+                  The room timer sets the default for new messages. Each member
+                  can choose a personal timer for their own copy.
+                </Text>
+                {isRoomAdmin ? (
+                  <View style={{ marginBottom: 12 }}>
+                    <Text
+                      style={{
+                        color: colors.textPrimary,
+                        fontSize: 12,
+                        fontWeight: "700",
+                        marginBottom: 7,
+                      }}
+                    >
+                      Room default · all members
+                    </Text>
+                    <View
+                      style={{ flexDirection: "row", flexWrap: "wrap", gap: 7 }}
+                    >
+                      {(
+                        [
+                          [0, "Off"],
+                          [86400, "24 hours"],
+                          [604800, "7 days"],
+                          [2592000, "30 days"],
+                        ] as const
+                      ).map(([value, label]) => {
+                        const active =
+                          room.disappearingMessagesDurationSeconds === value;
+                        return (
+                          <Pressable
+                            key={`room-timer-${value}`}
+                            disabled={disappearingDefaultSaving}
+                            onPress={() =>
+                              void updateRoomDisappearingDefault(value)
+                            }
+                            style={{
+                              minWidth: 68,
+                              flexGrow: 1,
+                              minHeight: 38,
+                              paddingHorizontal: 11,
+                              borderRadius: 10,
+                              borderWidth: 1,
+                              borderColor: active
+                                ? colors.primary
+                                : colors.border,
+                              backgroundColor: active
+                                ? colors.primary + "14"
+                                : colors.background,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              opacity: disappearingDefaultSaving ? 0.6 : 1,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                fontWeight: "700",
+                                color: active
+                                  ? colors.primary
+                                  : colors.textSecondary,
+                              }}
+                            >
+                              {label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    <Text
+                      style={[
+                        styles.helperText,
+                        { color: colors.textSecondary, marginTop: 6 },
+                      ]}
+                    >
+                      Changes to the room default appear as a system notice in
+                      the conversation.
+                    </Text>
+                  </View>
+                ) : null}
+                {isMember ? (
+                  <View>
+                    <Text
+                      style={{
+                        color: colors.textPrimary,
+                        fontSize: 12,
+                        fontWeight: "700",
+                        marginBottom: 7,
+                      }}
+                    >
+                      Your timer
+                    </Text>
+                    <View
+                      style={{ flexDirection: "row", flexWrap: "wrap", gap: 7 }}
+                    >
+                      {(
+                        [
+                          ["default", "Use room default", false, null],
+                          ["off", "Off", true, 0],
+                          ["24h", "24 hours", true, 86400],
+                          ["7d", "7 days", true, 604800],
+                          ["30d", "30 days", true, 2592000],
+                        ] as const
+                      ).map(([key, label, isOverridden, duration]) => {
+                        const active =
+                          myDisappearingSetting.isOverridden === isOverridden &&
+                          (isOverridden
+                            ? Number(
+                                myDisappearingSetting.durationSeconds ?? 0,
+                              ) === Number(duration)
+                            : true);
+                        return (
+                          <Pressable
+                            key={`my-timer-${key}`}
+                            disabled={myDisappearingSaving}
+                            onPress={() =>
+                              void updateMyDisappearingSetting({
+                                isOverridden,
+                                durationSeconds: isOverridden
+                                  ? Number(duration)
+                                  : null,
+                              })
+                            }
+                            style={{
+                              minWidth: 68,
+                              flexGrow: 1,
+                              minHeight: 38,
+                              paddingHorizontal: 10,
+                              borderRadius: 10,
+                              borderWidth: 1,
+                              borderColor: active
+                                ? colors.primary
+                                : colors.border,
+                              backgroundColor: active
+                                ? colors.primary + "14"
+                                : colors.background,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              opacity: myDisappearingSaving ? 0.6 : 1,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                fontWeight: "700",
+                                textAlign: "center",
+                                color: active
+                                  ? colors.primary
+                                  : colors.textSecondary,
+                              }}
+                            >
+                              {label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    <Text
+                      style={[
+                        styles.helperText,
+                        { color: colors.textSecondary, marginTop: 6 },
+                      ]}
+                    >
+                      Your choice affects only your copy of new messages. When
+                      the room timer is on, other members see that you changed
+                      your personal timer. When the room timer is off, your
+                      change stays private.
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
               <RoomSettingRow
                 colors={colors}
                 title="Admins only can send messages"
@@ -1423,45 +2248,25 @@ export default function RoomInfoScreen() {
                   setSettingsDirty(true);
                 }}
               />
-              <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
-                Message limit per minute
-              </Text>
-              <TextInput
-                keyboardType="number-pad"
-                value={String(room.messagesPerMinute)}
-                onChangeText={(value) => {
+              <RoomMessageRateLimitField
+                colors={colors}
+                value={room.messagesPerMinute}
+                onChange={(value) => {
                   setSettingsDirty(true);
                   setRoom((current) =>
                     current
-                      ? {
-                          ...current,
-                          messagesPerMinute: Math.max(
-                            1,
-                            Math.min(
-                              120,
-                              Number(value.replace(/[^0-9]/g, "")) || 1,
-                            ),
-                          ),
-                        }
+                      ? { ...current, messagesPerMinute: value }
                       : current,
                   );
                 }}
-                style={[
-                  styles.editInput,
-                  {
-                    backgroundColor: colors.background,
-                    borderColor: colors.border,
-                    color: colors.textPrimary,
-                  },
-                ]}
               />
               <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
-                Duplicate-spam warnings before automatic room removal
+                Repeated-message warnings before removal
               </Text>
               <TextInput
                 keyboardType="number-pad"
                 value={String(room.spamWarningsBeforeRemoval)}
-                onChangeText={(value) => {
+                onChangeText={(value: string) => {
                   setSettingsDirty(true);
                   setRoom((current) =>
                     current
@@ -1488,7 +2293,7 @@ export default function RoomInfoScreen() {
                 ]}
               />
               <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
-                Spam detection window (minutes)
+                Repeated-message detection window (minutes)
               </Text>
               <TextInput
                 keyboardType="number-pad"
@@ -1739,7 +2544,13 @@ export default function RoomInfoScreen() {
                     />
                   )}
                   <Text style={styles.primaryButtonText}>
-                    {joinRequestPending ? "Request pending" : "Join room"}
+                    {joinRequestPending
+                      ? "Request Pending"
+                      : room.joinApprovalRequired
+                        ? joinRequestRejected
+                          ? "Request to Join Again"
+                          : "Request to Join"
+                        : "Join Room"}
                   </Text>
                 </Pressable>
               )}
@@ -1900,6 +2711,152 @@ export default function RoomInfoScreen() {
                 <Text style={styles.saveButtonText}>Save changes</Text>
               </Pressable>
             </View>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={transferModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (!transferSaving) setTransferModalVisible(false);
+        }}
+      >
+        <View style={styles.modalRoot}>
+          <Pressable
+            style={styles.modalBackdrop}
+            onPress={() => {
+              if (!transferSaving) setTransferModalVisible(false);
+            }}
+          />
+          <View
+            style={[
+              styles.editSheet,
+              { backgroundColor: colors.surface, maxHeight: "78%" },
+            ]}
+          >
+            <View
+              style={[styles.sheetHandle, { backgroundColor: colors.border }]}
+            />
+            <View
+              style={[
+                styles.sheetHeader,
+                { borderBottomColor: colors.divider },
+              ]}
+            >
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[styles.sheetTitle, { color: colors.textPrimary }]}
+                >
+                  Transfer room ownership
+                </Text>
+                <Text
+                  style={[
+                    styles.sheetSubtitle,
+                    { color: colors.textSecondary },
+                  ]}
+                >
+                  Choose an active room member to become the new owner.
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setTransferModalVisible(false)}
+                disabled={transferSaving}
+                hitSlop={9}
+              >
+                <Ionicons name="close" size={22} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {transferCandidates.map((candidate) => (
+                <Pressable
+                  key={candidate.id}
+                  disabled={transferSaving}
+                  onPress={() => transferOwnership(candidate)}
+                  style={{
+                    minHeight: 62,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                    borderBottomColor: colors.divider,
+                    paddingVertical: 10,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 40,
+                      height: 40,
+                      borderRadius: 20,
+                      backgroundColor: colors.background,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      marginRight: 11,
+                    }}
+                  >
+                    <Ionicons
+                      name="person-outline"
+                      size={19}
+                      color={colors.textSecondary}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={{
+                        color: colors.textPrimary,
+                        fontSize: 13,
+                        fontWeight: "700",
+                      }}
+                    >
+                      {candidate.name}
+                    </Text>
+                    {candidate.username ? (
+                      <Text
+                        style={{
+                          color: colors.textSecondary,
+                          fontSize: 11,
+                          marginTop: 2,
+                        }}
+                      >
+                        @{candidate.username}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <Ionicons
+                    name="chevron-forward"
+                    size={17}
+                    color={colors.textSecondary}
+                  />
+                </Pressable>
+              ))}
+              {transferCandidates.length === 0 ? (
+                <Text
+                  style={{
+                    color: colors.textSecondary,
+                    textAlign: "center",
+                    padding: 25,
+                  }}
+                >
+                  No other active members are available.
+                </Text>
+              ) : null}
+            </ScrollView>
+            {transferSaving ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  paddingVertical: 12,
+                  gap: 8,
+                }}
+              >
+                <ActivityIndicator color={colors.primary} />
+                <Text style={{ color: colors.textSecondary, fontSize: 12 }}>
+                  Transferring ownership…
+                </Text>
+              </View>
+            ) : null}
           </View>
         </View>
       </Modal>
@@ -2071,6 +3028,7 @@ function ManagementRow({
   onPress,
   loading = false,
   last = false,
+  danger = false,
 }: {
   colors: ThemeColors;
   icon: React.ComponentProps<typeof Ionicons>["name"];
@@ -2079,6 +3037,7 @@ function ManagementRow({
   onPress: () => void;
   loading?: boolean;
   last?: boolean;
+  danger?: boolean;
 }) {
   return (
     <Pressable
@@ -2100,11 +3059,20 @@ function ManagementRow({
         {loading ? (
           <ActivityIndicator color={colors.primary} size="small" />
         ) : (
-          <Ionicons name={icon} size={20} color={colors.primary} />
+          <Ionicons
+            name={icon}
+            size={20}
+            color={danger ? "#B42318" : colors.primary}
+          />
         )}
       </View>
       <View style={styles.managementTextWrap}>
-        <Text style={[styles.managementTitle, { color: colors.textPrimary }]}>
+        <Text
+          style={[
+            styles.managementTitle,
+            { color: danger ? "#B42318" : colors.textPrimary },
+          ]}
+        >
           {title}
         </Text>
         <Text
@@ -2164,6 +3132,19 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     borderWidth: 3,
     borderColor: "#FFFFFF",
+  },
+  removePhotoButton: {
+    position: "absolute",
+    left: -5,
+    bottom: -5,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 3,
+    borderColor: "#FFFFFF",
+    backgroundColor: "#B42318",
   },
   titleRow: { width: "100%", marginTop: 17, alignItems: "center" },
   roomName: {

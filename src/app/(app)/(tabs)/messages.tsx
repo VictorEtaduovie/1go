@@ -8,11 +8,14 @@ import React, {
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import {
+  ActivityIndicator,
   Alert,
+  AppState,
   Animated,
   BackHandler,
   Image,
   LayoutAnimation,
+  Modal,
   PanResponder,
   Pressable,
   RefreshControl,
@@ -38,6 +41,8 @@ import Constants from "expo-constants";
 import {
   cacheRecord,
   getCachedRecord,
+  getCachedRecords,
+  removeCachedRecord,
   getFeedPosition,
   saveFeedPosition,
 } from "@/lib/offline/cache-manager";
@@ -59,7 +64,6 @@ let activeConversationTimeFormat: TimeFormatPreference = "12h";
 const STORAGE_BUCKET = "room-media";
 const MESSAGE_META_MARKER = "\u20631GO_META:";
 const MESSAGE_META_SEPARATOR = "\u2063";
-const CENTER_CACHE_TTL = 30 * 1000;
 
 const CONVERSATION_PREFERENCES_TABLE = "conversation_preferences";
 const PRIVATE_DRAFT_STORAGE_PREFIX = "1GO_PRIVATE_DRAFT:";
@@ -91,6 +95,7 @@ type ConversationPreference = {
   isArchived: boolean;
   isFavorite: boolean;
   isDeleted: boolean;
+  updatedAt?: number;
 };
 
 type SelectionKey = `${ConversationKind}:${string}`;
@@ -102,9 +107,9 @@ const DEFAULT_CONVERSATION_PREFERENCE: ConversationPreference = {
 };
 
 /**
- * In-memory cache keeps the Messages screen immediately available when the
- * user leaves a room and comes back. Supabase remains the source of truth;
- * the cache only prevents an unnecessary full-screen loading state.
+ * Warm in-memory layer for immediate same-session rendering. Durable inbox
+ * records live in account-scoped SQLCipher SQLite; the server change log only
+ * reconciles changes made on other devices or while this app was offline.
  */
 const messagesCenterCache = new Map<
   string,
@@ -112,6 +117,8 @@ const messagesCenterCache = new Map<
     rooms: RoomConversation[];
     privateMessages: PrivateConversation[];
     suggestedRooms: SuggestedRoom[];
+    preferences: Record<SelectionKey, ConversationPreference>;
+    privateInboxSequence: number;
     cachedAt: number;
   }
 >();
@@ -138,6 +145,18 @@ const roomReadAtCache = new Map<string, number>();
 const privateReadAtCache = new Map<string, number>();
 
 type ConversationFilter = "all" | "unread" | "favorite" | "archived";
+type MessagesScreenUiSnapshot = {
+  activeTab: "all" | "rooms" | "messages";
+  conversationFilter: ConversationFilter;
+  searchQuery: string;
+  scrollY: number;
+  filterHidden: boolean;
+};
+
+// Preserve the Messages screen as a live screen when a private chat is pushed
+// above it. This is presentation state only; conversation data remains in the
+// existing inbox cache/SQLite rows.
+const messagesScreenUiCache = new Map<string, MessagesScreenUiSnapshot>();
 type ConversationKind = "room" | "message";
 type MessageStatus = "sent" | "delivered" | "read" | null;
 
@@ -156,8 +175,13 @@ type RoomConversation = {
   preview: string;
   time: string;
   lastActivity: number;
+  joinedAt?: number;
+  membershipJoinedAt: number;
+  membershipStatus: "active" | "muted" | "left";
+  isMember: boolean;
   unread: number;
   people: number;
+  onlinePeople: number;
   maxParticipants: number | null;
   messageCount: number;
   status: "Live now" | "Upcoming" | "Active";
@@ -189,6 +213,12 @@ type PrivateConversation = {
   name: string;
   username: string | null;
   profilePhotoUrl: string | null;
+  /** Peer identity and chat metadata travel with the inbox row so navigation
+   * never has to ask Supabase who the conversation belongs to. */
+  otherUserId?: string | null;
+  chatCreatedAt?: string | null;
+  chatName?: string | null;
+  hasLatestMessage?: boolean;
   preview: string;
   time: string;
   unread: number;
@@ -248,11 +278,32 @@ type MessagesCenterOfflineSnapshot = {
   privateMessages: PrivateConversation[];
   suggestedRooms: SuggestedRoom[];
   preferences: Record<SelectionKey, ConversationPreference>;
+  privateInboxSequence?: number;
   cachedAt: number;
 };
 
+type PrivateInboxChange = {
+  sequence: number | string;
+  chat_id: string | null;
+  change_type: string;
+  entity_id: string | null;
+  payload?: DynamicRecord | null;
+};
+
+// The old aggregate snapshot remains a migration fallback. New inbox data is
+// stored as one SQLite record per conversation so one changed item never
+// requires rewriting the entire Messages screen snapshot.
 const MESSAGES_OFFLINE_NAMESPACE = "messages_center";
 const MESSAGES_OFFLINE_RECORD_ID = "main";
+const MESSAGES_ROOMS_NAMESPACE = "messages_center_rooms";
+const MESSAGES_PRIVATE_NAMESPACE = "messages_center_private";
+const MESSAGES_SUGGESTED_NAMESPACE = "messages_center_suggested";
+const MESSAGES_PREFERENCES_NAMESPACE = "messages_center_preferences";
+const MESSAGES_META_NAMESPACE = "messages_center_meta";
+const MESSAGES_META_RECORD_ID = "inbox_sync";
+const PRIVATE_INBOX_CHANGE_TABLE = "private_inbox_changes";
+const PRIVATE_INBOX_STATE_TABLE = "private_inbox_sync_state";
+const PRIVATE_INBOX_CHANGE_PAGE_SIZE = 250;
 const MESSAGES_OFFLINE_MAX_ROOM_IMAGES = 12;
 const MESSAGES_OFFLINE_MAX_PRIVATE_AVATARS = 12;
 const MESSAGES_OFFLINE_MAX_SUGGESTED_IMAGES = 8;
@@ -299,66 +350,6 @@ async function persistMessagesImage(
     );
     return null;
   }
-}
-
-/**
- * Store a durable Messages list snapshot. Live/presenting states are
- * deliberately cleared because they cannot be trusted after a disconnect.
- * A bounded set of thumbnails is copied to app-private persistent storage;
- * uncached remote URLs are removed from the offline snapshot.
- */
-async function buildMessagesCenterOfflineSnapshot(
-  userId: string,
-  source: Omit<MessagesCenterOfflineSnapshot, "cachedAt">,
-): Promise<MessagesCenterOfflineSnapshot> {
-  const rooms = await Promise.all(
-    source.rooms.map(async (room, index) => ({
-      ...room,
-      imageUrl:
-        index < MESSAGES_OFFLINE_MAX_ROOM_IMAGES
-          ? await persistMessagesImage(userId, "room", room.id, room.imageUrl)
-          : null,
-      isLive: false,
-      isPresenting: false,
-      status: (room.status === "Upcoming"
-        ? "Upcoming"
-        : "Active") as RoomConversation["status"],
-    })),
-  );
-
-  const privateMessages = await Promise.all(
-    source.privateMessages.map(async (conversation, index) => ({
-      ...conversation,
-      profilePhotoUrl:
-        index < MESSAGES_OFFLINE_MAX_PRIVATE_AVATARS
-          ? await persistMessagesImage(
-              userId,
-              "private",
-              conversation.id,
-              conversation.profilePhotoUrl,
-            )
-          : null,
-    })),
-  );
-
-  const suggestedRooms = await Promise.all(
-    source.suggestedRooms.map(async (room, index) => ({
-      ...room,
-      imageUrl:
-        index < MESSAGES_OFFLINE_MAX_SUGGESTED_IMAGES
-          ? await persistMessagesImage(userId, "room", room.id, room.imageUrl)
-          : null,
-      status: "Active" as const,
-    })),
-  );
-
-  return {
-    rooms,
-    privateMessages,
-    suggestedRooms,
-    preferences: source.preferences,
-    cachedAt: Date.now(),
-  };
 }
 
 function decodeShareRoomPayload(
@@ -534,6 +525,61 @@ function getDateValue(record: DynamicRecord, keys: string[]): number {
   return Number.isNaN(timestamp) ? 0 : timestamp;
 }
 
+/**
+ * The unread boundary must match the history window the member is actually
+ * allowed to see. In particular, "last 30 days" means the later of the
+ * membership join time and now minus 30 days (not joined_at minus 30 days).
+ */
+function getRoomHistoryUnreadStartAt(
+  membership: DynamicRecord | null | undefined,
+  room: DynamicRecord | null | undefined,
+  now = Date.now(),
+  currentUserId?: string,
+): number {
+  if (
+    currentUserId &&
+    getString(room ?? {}, ["creator_id", "owner_id"]) === currentUserId
+  ) {
+    return 0;
+  }
+
+  const joinedAt = getDateValue(membership ?? {}, ["joined_at", "created_at"]);
+  const memberMode = getString(membership ?? {}, [
+    "history_access_mode",
+  ])?.toLowerCase();
+  const roomMode = getString(room ?? {}, [
+    "new_member_history_visibility",
+  ])?.toLowerCase();
+  const legacyShowHistory = getBoolean(room ?? {}, [
+    "show_history_to_new_members",
+  ]);
+  const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+
+  const mode = memberMode || roomMode;
+  if (
+    ["none", "from_joining", "since_joining", "from_join"].includes(mode || "")
+  ) {
+    // If an old membership has no timestamp, do not suddenly count hidden
+    // pre-join history as unread.
+    return joinedAt || now;
+  }
+  if (["last_30_days", "last30days", "30_days"].includes(mode || "")) {
+    // The member's history-access mode is a join-time snapshot. Keep its
+    // 30-day window anchored to that join, instead of moving the boundary
+    // forward every time Messages refreshes.
+    return joinedAt
+      ? Math.max(0, joinedAt - 30 * 24 * 60 * 60 * 1000)
+      : thirtyDaysAgo;
+  }
+  if (["full", "all", "all_history"].includes(mode || "")) {
+    return 0;
+  }
+  if (legacyShowHistory === false) {
+    return joinedAt || now;
+  }
+  return 0;
+}
+
 function getOptionalImageUrl(record: DynamicRecord): string | null {
   return getString(record, [
     "image_url",
@@ -607,6 +653,16 @@ function getMessageBody(record: DynamicRecord): string {
 
 const SHARED_POST_MESSAGE_PREFIX = "\u20631GO_SHARED_POST:";
 const SHARED_ROOM_MESSAGE_PREFIX = "\u20631GO_SHARED_ROOM:";
+
+function isSharedPostForwardPayload(
+  payload: ForwardPayload | null | undefined,
+): boolean {
+  return Boolean(
+    payload &&
+    (payload.messageType === "post" ||
+      payload.messageBody?.startsWith(SHARED_POST_MESSAGE_PREFIX)),
+  );
+}
 
 function decodeMessageBody(value: string | null): {
   body: string | null;
@@ -1012,6 +1068,63 @@ async function loadRoomLiveMetrics(
   return result;
 }
 
+type RoomParticipantMetrics = { memberCount: number; onlineCount: number };
+
+async function loadRoomParticipantMetrics(
+  roomIds: string[],
+): Promise<Map<string, RoomParticipantMetrics>> {
+  const metrics = new Map<string, RoomParticipantMetrics>();
+  const uniqueIds = Array.from(new Set(roomIds.filter(Boolean)));
+  if (!uniqueIds.length) return metrics;
+
+  const { data, error } = await (supabase as any).rpc(
+    "get_room_participant_metrics",
+    { p_room_ids: uniqueIds },
+  );
+
+  if (!error && Array.isArray(data)) {
+    for (const row of data as DynamicRecord[]) {
+      const id = getString(row, ["room_id"]);
+      if (!id) continue;
+      metrics.set(id, {
+        memberCount: Math.max(0, getNumber(row, ["member_count", "people"])),
+        onlineCount: Math.max(
+          0,
+          getNumber(row, ["online_count", "online_people"]),
+        ),
+      });
+    }
+    return metrics;
+  }
+
+  console.warn(
+    "[1Go Messages] Aggregate room metrics unavailable:",
+    error?.message,
+  );
+  await Promise.all(
+    uniqueIds.map(async (roomId) => {
+      const { data: count, error: countError } = await (supabase as any).rpc(
+        "get_room_participant_count",
+        { p_room_id: roomId },
+      );
+      if (!countError && Number.isFinite(Number(count))) {
+        metrics.set(roomId, {
+          memberCount: Math.max(0, Number(count)),
+          onlineCount: 0,
+        });
+      }
+    }),
+  );
+  return metrics;
+}
+
+function isActiveMembershipStatus(value: unknown): boolean {
+  const status = String(value ?? "")
+    .trim()
+    .toLowerCase();
+  return status === "active" || status === "muted";
+}
+
 function getRoomStatus(
   room: DynamicRecord,
 ): "Live now" | "Upcoming" | "Active" {
@@ -1144,6 +1257,13 @@ function truncatePreview(value: string, maxLength = 52): string {
   return `${normalized.slice(0, Math.max(1, maxLength - 3)).trim()}...`;
 }
 
+function toLocalDateInputValue(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 async function loadConversationPreferences(
   userId: string,
 ): Promise<Record<SelectionKey, ConversationPreference> | null> {
@@ -1153,7 +1273,7 @@ async function loadConversationPreferences(
     const { data, error } = await (supabase as any)
       .from(CONVERSATION_PREFERENCES_TABLE)
       .select(
-        "conversation_type, conversation_id, is_archived, is_favorite, is_deleted",
+        "conversation_type, conversation_id, is_archived, is_favorite, is_deleted, updated_at",
       )
       .eq("user_id", userId);
 
@@ -1176,6 +1296,7 @@ async function loadConversationPreferences(
         isArchived: getBoolean(row, ["is_archived"]) ?? false,
         isFavorite: getBoolean(row, ["is_favorite"]) ?? false,
         isDeleted: getBoolean(row, ["is_deleted"]) ?? false,
+        updatedAt: getDateValue(row, ["updated_at"]) || undefined,
       };
     }
   } catch (error) {
@@ -1209,7 +1330,7 @@ async function upsertConversationPreference(
     .upsert(payload, {
       onConflict: "user_id,conversation_type,conversation_id",
     })
-    .select("is_archived, is_favorite, is_deleted")
+    .select("is_archived, is_favorite, is_deleted, updated_at")
     .single();
 
   if (error) throw error;
@@ -1218,6 +1339,8 @@ async function upsertConversationPreference(
     isArchived: Boolean(data?.is_archived),
     isFavorite: Boolean(data?.is_favorite),
     isDeleted: Boolean(data?.is_deleted),
+    updatedAt:
+      getDateValue((data ?? {}) as DynamicRecord, ["updated_at"]) || undefined,
   };
 }
 
@@ -1234,6 +1357,13 @@ export default function MessagesScreen() {
       : themes.electricAzure.light;
   const isDark = colorScheme === "dark";
   const { session } = useAuth();
+  const currentUserId = session?.userId ?? null;
+  const warmMessagesCenter = currentUserId
+    ? messagesCenterCache.get(currentUserId)
+    : undefined;
+  const initialMessagesUi = currentUserId
+    ? messagesScreenUiCache.get(currentUserId)
+    : undefined;
   const [, setTimeFormatPreference] = useState<TimeFormatPreference>("12h");
   const params = useLocalSearchParams<{
     tab?: string | string[];
@@ -1243,37 +1373,68 @@ export default function MessagesScreen() {
   }>();
 
   const [activeTab, setActiveTab] = useState<"all" | "rooms" | "messages">(
-    "all",
+    initialMessagesUi?.activeTab ?? "all",
   );
-  const activeTabRef = useRef<"all" | "rooms" | "messages">("all");
+  const activeTabRef = useRef<"all" | "rooms" | "messages">(
+    initialMessagesUi?.activeTab ?? "all",
+  );
   const [conversationFilter, setConversationFilter] =
-    useState<ConversationFilter>("all");
+    useState<ConversationFilter>(
+      initialMessagesUi?.conversationFilter ?? "all",
+    );
   const [conversationPreferences, setConversationPreferences] = useState<
     Record<SelectionKey, ConversationPreference>
-  >({});
+  >(() => warmMessagesCenter?.preferences ?? {});
   const [selectedConversations, setSelectedConversations] = useState<
     Set<SelectionKey>
   >(new Set());
   const [selectionBusy, setSelectionBusy] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
+  const [clearChatVisible, setClearChatVisible] = useState(false);
+  const [clearChatMode, setClearChatMode] = useState<"all" | "before">("all");
+  const [clearBeforeDate, setClearBeforeDate] = useState(() =>
+    toLocalDateInputValue(),
+  );
+  const [clearChatBusy, setClearChatBusy] = useState(false);
+  const [searchQuery, setSearchQuery] = useState(
+    initialMessagesUi?.searchQuery ?? "",
+  );
+  const [isSearchExpanded, setIsSearchExpanded] = useState(() =>
+    Boolean(initialMessagesUi?.searchQuery?.trim()),
+  );
+  const searchInputRef = useRef<TextInput>(null);
 
-  const [joinedRooms, setJoinedRooms] = useState<RoomConversation[]>([]);
+  const [joinedRooms, setJoinedRooms] = useState<RoomConversation[]>(
+    () => warmMessagesCenter?.rooms ?? [],
+  );
   const loadJoinedRoomsRef = useRef<
     ((userId: string) => Promise<RoomConversation[]>) | null
   >(null);
-  const [suggestedRooms, setSuggestedRooms] = useState<SuggestedRoom[]>([]);
+  const [suggestedRooms, setSuggestedRooms] = useState<SuggestedRoom[]>(
+    () => warmMessagesCenter?.suggestedRooms ?? [],
+  );
   const [privateMessages, setPrivateMessages] = useState<PrivateConversation[]>(
-    [],
+    () => warmMessagesCenter?.privateMessages ?? [],
   );
   const [draftPreviews, setDraftPreviews] = useState<Record<string, string>>(
     {},
   );
+  const [isMessagesFocused, setIsMessagesFocused] = useState(false);
+  const [typingPreviews, setTypingPreviews] = useState<Record<string, string>>(
+    {},
+  );
+  const typingTimeoutsRef = useRef(
+    new Map<string, ReturnType<typeof setTimeout>>(),
+  );
+  const roomTypingPeersRef = useRef(new Map<string, Map<string, string>>());
 
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(!warmMessagesCenter);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isRefreshingSuggestedRooms, setIsRefreshingSuggestedRooms] =
     useState(false);
   const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
+  const [messagesStateUserId, setMessagesStateUserId] = useState<string | null>(
+    currentUserId,
+  );
 
   const [forwardPayload, setForwardPayload] = useState<ForwardPayload | null>(
     null,
@@ -1283,10 +1444,9 @@ export default function MessagesScreen() {
   const [selectedForwardDestination, setSelectedForwardDestination] =
     useState<ForwardDestination | null>(null);
   const [forwarding, setForwarding] = useState(false);
+  const [forwardCommentary, setForwardCommentary] = useState("");
 
   const horizontalPadding = Math.max(18, Math.min(26, width * 0.06));
-
-  const currentUserId = session?.userId ?? null;
 
   const refreshDraftPreviews = useCallback(async () => {
     if (!currentUserId) {
@@ -1322,26 +1482,91 @@ export default function MessagesScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      setIsMessagesFocused(true);
       void refreshDraftPreviews();
-      return undefined;
+      return () => setIsMessagesFocused(false);
     }, [refreshDraftPreviews]),
   );
   const userIdRef = useRef<string | null>(currentUserId);
   const suggestedRoomRequestVersionRef = useRef(0);
   const joinedRoomIdsRef = useRef<Set<string>>(new Set());
+  // Joined-at is the durable signal that distinguishes a real rejoin from
+  // ordinary room_members updates such as last_read_at writes. Realtime UPDATE
+  // payloads do not always include OLD non-primary-key columns.
+  const membershipJoinedAtByRoomRef = useRef<Map<string, number>>(new Map());
   const privateChatIdsRef = useRef<Set<string>>(new Set());
   const realtimeChannelRef = useRef<any>(null);
+  const membershipRefreshInFlightRef = useRef(false);
   const suppressNextPressRef = useRef(false);
-  const lastScrollYRef = useRef(0);
-  const lastSavedScrollYRef = useRef(0);
+  const lastScrollYRef = useRef(initialMessagesUi?.scrollY ?? 0);
+  const lastSavedScrollYRef = useRef(initialMessagesUi?.scrollY ?? 0);
   const scrollRef = useRef<ScrollView | null>(null);
+  const pendingMessagesScrollRestoreRef = useRef<number | null>(null);
+  const restoredMessagesUiForUserRef = useRef<string | null>(null);
   const messagesCacheHydratedForUserRef = useRef<string | null>(null);
-  const lastPersistedMessagesSnapshotRef = useRef<string>("");
-  const messagesSnapshotWriteVersionRef = useRef(0);
+  const privateMessagesRef = useRef<PrivateConversation[]>(
+    warmMessagesCenter?.privateMessages ?? [],
+  );
+  const conversationPreferencesRef = useRef<
+    Record<SelectionKey, ConversationPreference>
+  >(warmMessagesCenter?.preferences ?? {});
+  const privateInboxSyncSequenceRef = useRef(
+    warmMessagesCenter?.privateInboxSequence ?? 0,
+  );
+  const privateInboxSyncInFlightRef = useRef<Promise<void> | null>(null);
+  const privateInboxSyncRequestedRef = useRef(false);
+  const privateInboxChangeLogAvailableRef = useRef(true);
+  const privateInboxChangeLogLastProbeAtRef = useRef(0);
+  const syncPrivateInboxChangesRef = useRef<
+    ((userId: string) => Promise<void>) | null
+  >(null);
+  const persistedMessagesRowsRef = useRef(new Map<string, string>());
+  const persistedMessagesRowIdsRef = useRef(new Map<string, Set<string>>());
+  const messagesPersistenceQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    if (userIdRef.current !== currentUserId) {
+      userIdRef.current = currentUserId;
+      privateInboxSyncSequenceRef.current = 0;
+      privateInboxChangeLogAvailableRef.current = true;
+      privateInboxSyncInFlightRef.current = null;
+      privateInboxSyncRequestedRef.current = false;
+      privateInboxChangeLogLastProbeAtRef.current = 0;
+      messagesCacheHydratedForUserRef.current = null;
+      persistedMessagesRowsRef.current.clear();
+      persistedMessagesRowIdsRef.current.clear();
+      const nextAccountCache = currentUserId
+        ? messagesCenterCache.get(currentUserId)
+        : undefined;
+      const nextRooms = nextAccountCache?.rooms ?? [];
+      const nextPrivateMessages = nextAccountCache?.privateMessages ?? [];
+      const nextSuggestedRooms = nextAccountCache?.suggestedRooms ?? [];
+      const nextPreferences = nextAccountCache?.preferences ?? {};
+      privateMessagesRef.current = nextPrivateMessages;
+      conversationPreferencesRef.current = nextPreferences;
+      privateInboxSyncSequenceRef.current =
+        nextAccountCache?.privateInboxSequence ?? 0;
+      setJoinedRooms(nextRooms);
+      setPrivateMessages(nextPrivateMessages);
+      setSuggestedRooms(nextSuggestedRooms);
+      setConversationPreferences(nextPreferences);
+      setMessagesStateUserId(currentUserId);
+      setIsLoading(!nextAccountCache);
+    } else {
+      privateMessagesRef.current = privateMessages;
+      conversationPreferencesRef.current = conversationPreferences;
+    }
+  }, [currentUserId, privateMessages, conversationPreferences]);
+
   const lastBackPressAtRef = useRef(0);
-  const filterHiddenRef = useRef(false);
-  const filterBarHeight = useRef(new Animated.Value(44)).current;
+  const filterHiddenRef = useRef(initialMessagesUi?.filterHidden ?? false);
+  const filterBarHeight = useRef(
+    new Animated.Value(initialMessagesUi?.filterHidden ? 0 : 44),
+  ).current;
   const selectionEntrance = useRef(new Animated.Value(0)).current;
+  const searchDropdownAnimation = useRef(
+    new Animated.Value(isSearchExpanded ? 1 : 0),
+  ).current;
 
   const tabSwipeResponder = useRef(
     PanResponder.create({
@@ -1389,12 +1614,136 @@ export default function MessagesScreen() {
   }, [selectedConversations.size, selectionEntrance]);
 
   useEffect(() => {
+    Animated.spring(searchDropdownAnimation, {
+      toValue: isSearchExpanded ? 1 : 0,
+      friction: 8,
+      tension: 90,
+      useNativeDriver: true,
+    }).start();
+
+    if (!isSearchExpanded) {
+      searchInputRef.current?.blur();
+    }
+  }, [isSearchExpanded, searchDropdownAnimation]);
+
+  const openSearch = useCallback(() => {
+    setIsSearchExpanded(true);
+    searchInputRef.current?.focus();
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    searchInputRef.current?.blur();
+    setSearchQuery("");
+    setIsSearchExpanded(false);
+  }, []);
+
+  useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
 
   useEffect(() => {
+    if (
+      !currentUserId ||
+      restoredMessagesUiForUserRef.current === currentUserId
+    )
+      return;
+    restoredMessagesUiForUserRef.current = currentUserId;
+    const savedUi = messagesScreenUiCache.get(currentUserId);
+    if (!savedUi) return;
+    setActiveTab(savedUi.activeTab);
+    activeTabRef.current = savedUi.activeTab;
+    setConversationFilter(savedUi.conversationFilter);
+    setSearchQuery(savedUi.searchQuery);
+    setIsSearchExpanded(Boolean(savedUi.searchQuery.trim()));
+    lastScrollYRef.current = Math.max(0, savedUi.scrollY);
+    lastSavedScrollYRef.current = Math.max(0, savedUi.scrollY);
+    filterHiddenRef.current = savedUi.filterHidden;
+    filterBarHeight.setValue(savedUi.filterHidden ? 0 : 44);
+    pendingMessagesScrollRestoreRef.current = Math.max(0, savedUi.scrollY);
+  }, [currentUserId, filterBarHeight]);
+
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      restoredMessagesUiForUserRef.current !== currentUserId
+    )
+      return;
+    messagesScreenUiCache.set(currentUserId, {
+      activeTab,
+      conversationFilter,
+      searchQuery,
+      scrollY: Math.max(0, lastScrollYRef.current),
+      filterHidden: filterHiddenRef.current,
+    });
+  }, [currentUserId, activeTab, conversationFilter, searchQuery]);
+
+  useEffect(() => {
     userIdRef.current = currentUserId;
   }, [currentUserId]);
+
+  // Re-read the authoritative membership list when a room join is approved.
+  // This is deliberately separate from room-message activity: a newly approved
+  // member must see the room even before anyone sends the first message.
+  const refreshJoinedRoomsFromServer = useCallback(
+    async (reason: string) => {
+      if (!currentUserId || membershipRefreshInFlightRef.current) return;
+      const loader = loadJoinedRoomsRef.current;
+      if (!loader) return;
+
+      membershipRefreshInFlightRef.current = true;
+      try {
+        const refreshedRooms = await loader(currentUserId);
+        // A successful rejoin must restore the row even if the user had
+        // previously hidden it. An ordinary incoming message must not undo a
+        // deliberate Remove-from-Messages preference.
+        let nextPreferences = { ...conversationPreferencesRef.current };
+        const restoredRoomIds: string[] = [];
+        for (const room of refreshedRooms) {
+          if (!room.isMember || !room.joinedAt) continue;
+          const key = `room:${room.id}` as SelectionKey;
+          const saved = nextPreferences[key] ?? DEFAULT_CONVERSATION_PREFERENCE;
+          const savedUpdatedAt =
+            typeof saved.updatedAt === "number"
+              ? saved.updatedAt
+              : Date.parse(String(saved.updatedAt || "")) || 0;
+          if (saved.isDeleted && room.joinedAt > savedUpdatedAt) {
+            nextPreferences = {
+              ...nextPreferences,
+              [key]: { ...saved, isDeleted: false },
+            };
+            restoredRoomIds.push(room.id);
+          }
+        }
+        if (restoredRoomIds.length) {
+          conversationPreferencesRef.current = nextPreferences;
+          setConversationPreferences(nextPreferences);
+          await Promise.all(
+            restoredRoomIds.map((roomId) =>
+              upsertConversationPreference(
+                currentUserId,
+                "room",
+                roomId,
+                nextPreferences[`room:${roomId}`],
+              ).catch((error) => {
+                console.warn(
+                  "[1Go Messages] Could not restore a rejoined room preference:",
+                  error,
+                );
+              }),
+            ),
+          );
+        }
+      } catch (error) {
+        console.warn(
+          `[1Go Messages] Could not refresh rooms after ${reason}:`,
+          error,
+        );
+      } finally {
+        membershipRefreshInFlightRef.current = false;
+      }
+    },
+    [currentUserId],
+  );
 
   // Keep the Messages notification badge in sync with the same unread
   // notifications query and realtime updates used by the For You header.
@@ -1445,19 +1794,21 @@ export default function MessagesScreen() {
             string,
             any
           >;
-          if (
+          const notificationType = String(changed.type || "").toLowerCase();
+          if (notificationType === "room_join_approved") {
+            // A fresh full load also reconciles per-user Remove-from-Messages
+            // state against the new membership joined_at timestamp.
+            void refreshJoinedRoomsFromServer(
+              "room join approval notification",
+            );
+          } else if (
             currentUserId &&
             (changed.room_id || changed.entity_type === "room") &&
-            ["reply", "mention"].includes(String(changed.type || ""))
+            ["reply", "mention"].includes(notificationType)
           ) {
-            void loadJoinedRoomsRef
-              .current?.(currentUserId)
-              .catch((error) =>
-                console.warn(
-                  "[1Go Messages] Room highlight refresh failed:",
-                  error,
-                ),
-              );
+            void refreshJoinedRoomsFromServer(
+              "room reply/mention notification",
+            );
           }
         },
       )
@@ -1465,23 +1816,18 @@ export default function MessagesScreen() {
 
     const fallbackPoll = setInterval(() => {
       void loadUnreadNotificationCount();
-      if (currentUserId) {
-        void loadJoinedRoomsRef
-          .current?.(currentUserId)
-          .catch((error) =>
-            console.warn(
-              "[1Go Messages] Room highlight fallback refresh failed:",
-              error,
-            ),
-          );
-      }
+      void refreshJoinedRoomsFromServer("periodic membership fallback");
     }, 45000);
 
     return () => {
       clearInterval(fallbackPoll);
       void supabase.removeChannel(channel);
     };
-  }, [currentUserId, loadUnreadNotificationCount]);
+  }, [
+    currentUserId,
+    loadUnreadNotificationCount,
+    refreshJoinedRoomsFromServer,
+  ]);
 
   // Recheck immediately whenever Messages becomes the active screen. The
   // realtime subscription and fallback poll keep it updated while mounted,
@@ -1521,11 +1867,183 @@ export default function MessagesScreen() {
   );
 
   useEffect(() => {
-    joinedRoomIdsRef.current = new Set(joinedRooms.map((room) => room.id));
+    joinedRoomIdsRef.current = new Set(
+      joinedRooms.filter((room) => room.isMember).map((room) => room.id),
+    );
+    const membershipJoinedAtByRoom = new Map<string, number>();
+    for (const room of joinedRooms) {
+      if (
+        Number.isFinite(room.membershipJoinedAt) &&
+        room.membershipJoinedAt > 0
+      ) {
+        membershipJoinedAtByRoom.set(room.id, room.membershipJoinedAt);
+      }
+    }
+    membershipJoinedAtByRoomRef.current = membershipJoinedAtByRoom;
     privateChatIdsRef.current = new Set(
       privateMessages.map((message) => message.id),
     );
   }, [joinedRooms, privateMessages]);
+
+  // Listen to the exact Realtime activity channels already used by the chat
+  // screens. This makes the Messages preview react immediately to typing,
+  // without polling or waiting for a new message to arrive.
+  const roomTypingSubscriptionKey = joinedRooms
+    .filter((room) => room.isMember)
+    .map((room) => room.id)
+    .filter(Boolean)
+    .sort()
+    .join("|");
+  const privateTypingSubscriptionKey = privateMessages
+    .map((message) => message.id)
+    .filter(Boolean)
+    .sort()
+    .join("|");
+
+  useEffect(() => {
+    if (!currentUserId || !isMessagesFocused) {
+      setTypingPreviews({});
+      return;
+    }
+
+    const channels: Array<ReturnType<typeof supabase.channel>> = [];
+    const timers = typingTimeoutsRef.current;
+    const roomPeers = roomTypingPeersRef.current;
+
+    const clearTimer = (key: string) => {
+      const existing = timers.get(key);
+      if (existing) clearTimeout(existing);
+      timers.delete(key);
+    };
+
+    const removePreview = (key: string) => {
+      setTypingPreviews((current) => {
+        if (!(key in current)) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+    };
+
+    const refreshRoomPreview = (roomId: string) => {
+      const names = Array.from(roomPeers.get(roomId)?.values() ?? []);
+      const previewKey = `room:${roomId}`;
+      if (!names.length) {
+        removePreview(previewKey);
+        return;
+      }
+      const preview =
+        names.length === 1
+          ? `${names[0]} is typing…`
+          : `${names.length} people are typing…`;
+      setTypingPreviews((current) =>
+        current[previewKey] === preview
+          ? current
+          : { ...current, [previewKey]: preview },
+      );
+    };
+
+    const roomIds = roomTypingSubscriptionKey
+      ? roomTypingSubscriptionKey.split("|")
+      : [];
+    const privateChatIds = privateTypingSubscriptionKey
+      ? privateTypingSubscriptionKey.split("|")
+      : [];
+
+    for (const roomId of roomIds) {
+      const channel = supabase
+        .channel(`room-chat-${roomId}`)
+        .on("broadcast", { event: "room_activity" }, (event) => {
+          const payload = (event?.payload ?? {}) as DynamicRecord;
+          const senderId = getString(payload, ["user_id"]);
+          const activity = getString(payload, ["activity"]);
+          if (
+            !senderId ||
+            senderId === currentUserId ||
+            activity !== "typing"
+          ) {
+            return;
+          }
+
+          const peerMap = roomPeers.get(roomId) ?? new Map<string, string>();
+          roomPeers.set(roomId, peerMap);
+          const timerKey = `room:${roomId}:${senderId}`;
+          clearTimer(timerKey);
+
+          if (payload.active === false) {
+            peerMap.delete(senderId);
+            refreshRoomPreview(roomId);
+            if (!peerMap.size) roomPeers.delete(roomId);
+            return;
+          }
+
+          const suppliedName = getString(payload, ["display_name"]);
+          peerMap.set(senderId, suppliedName || "Someone");
+          refreshRoomPreview(roomId);
+
+          // Room Chat sends typing heartbeats while the composer is active.
+          // This fallback removes stale state if the stop event is missed.
+          const timeout = setTimeout(() => {
+            peerMap.delete(senderId);
+            timers.delete(timerKey);
+            refreshRoomPreview(roomId);
+            if (!peerMap.size) roomPeers.delete(roomId);
+          }, 5000);
+          timers.set(timerKey, timeout);
+        })
+        .subscribe();
+      channels.push(channel);
+    }
+
+    for (const chatId of privateChatIds) {
+      const previewKey = `message:${chatId}`;
+      const channel = supabase
+        .channel(`private-chat-${chatId}`)
+        .on("broadcast", { event: "private_chat_activity" }, (event) => {
+          const payload = (event?.payload ?? {}) as DynamicRecord;
+          const senderId = getString(payload, ["user_id"]);
+          const activity = getString(payload, ["activity"]);
+          if (!senderId || senderId === currentUserId) return;
+
+          clearTimer(previewKey);
+          if (activity !== "typing") {
+            removePreview(previewKey);
+            return;
+          }
+
+          setTypingPreviews((current) =>
+            current[previewKey] === "Typing…"
+              ? current
+              : { ...current, [previewKey]: "Typing…" },
+          );
+
+          // Private Chat explicitly broadcasts idle, with a timeout as a
+          // safety net for disconnects or a missed final broadcast.
+          const timeout = setTimeout(() => {
+            timers.delete(previewKey);
+            removePreview(previewKey);
+          }, 6500);
+          timers.set(previewKey, timeout);
+        })
+        .subscribe();
+      channels.push(channel);
+    }
+
+    return () => {
+      channels.forEach((channel) => {
+        void supabase.removeChannel(channel);
+      });
+      timers.forEach((timeout) => clearTimeout(timeout));
+      timers.clear();
+      roomPeers.clear();
+      setTypingPreviews({});
+    };
+  }, [
+    currentUserId,
+    isMessagesFocused,
+    roomTypingSubscriptionKey,
+    privateTypingSubscriptionKey,
+  ]);
 
   useEffect(() => {
     const onBackPress = () => {
@@ -1561,14 +2079,14 @@ export default function MessagesScreen() {
         .from("room_members")
         .select("*")
         .eq("user_id", userId)
-        .eq("status", "active");
+        .or("status.is.null,status.in.(active,muted,left)");
 
       if (membershipResult.error?.code === "42703") {
         const fallbackMembershipResult = await supabase
           .from("room_members")
           .select("*")
           .eq("user_id", userId)
-          .eq("status", "active");
+          .in("status", ["active", "muted"]);
 
         if (fallbackMembershipResult.error) {
           throw fallbackMembershipResult.error;
@@ -1600,28 +2118,16 @@ export default function MessagesScreen() {
        * replacing it with the real number in a background pass.
        */
       const roomMetricPromises = roomIds.map(async (roomId) => {
-        const [messageCountResult, peopleCountResult] = await Promise.all([
-          supabase
-            .from("room_messages")
-            .select("id", { count: "exact", head: true })
-            .eq("room_id", roomId)
-            .is("deleted_at", null),
-          supabase
-            .from("room_members")
-            .select("user_id", { count: "exact", head: true })
-            .eq("room_id", roomId)
-            .eq("status", "active"),
-        ]);
-
+        const messageCountResult = await supabase
+          .from("room_messages")
+          .select("id", { count: "exact", head: true })
+          .eq("room_id", roomId)
+          .is("deleted_at", null);
         return {
           id: roomId,
           messageCount:
             typeof messageCountResult.count === "number"
               ? messageCountResult.count
-              : null,
-          people:
-            typeof peopleCountResult.count === "number"
-              ? peopleCountResult.count
               : null,
         };
       });
@@ -1630,8 +2136,10 @@ export default function MessagesScreen() {
         roomsResult,
         messagesResult,
         roomMetricResults,
+        participantMetrics,
         liveMetrics,
         roomHighlightsResult,
+        personalClearsResult,
       ] = await Promise.all([
         supabase.from("rooms").select("*").in("id", roomIds),
         supabase
@@ -1641,7 +2149,18 @@ export default function MessagesScreen() {
           .order("created_at", { ascending: false })
           .limit(messageLimit),
         Promise.all(roomMetricPromises),
-        loadRoomLiveMetrics(roomIds),
+        loadRoomParticipantMetrics(roomIds),
+        loadRoomLiveMetrics(
+          roomIds.filter((id) => {
+            const membership = memberships.find(
+              (row: any) => row?.room_id === id,
+            );
+            return (
+              isActiveMembershipStatus(membership?.status) &&
+              !membership?.left_at
+            );
+          }),
+        ),
         (supabase as any)
           .from("notifications")
           .select("id,room_id,room_message_id,type,created_at,read_at")
@@ -1652,11 +2171,30 @@ export default function MessagesScreen() {
           .not("room_message_id", "is", null)
           .order("created_at", { ascending: false })
           .limit(500),
+        (supabase as any)
+          .from("room_chat_user_clears")
+          .select("room_id,cleared_before")
+          .eq("user_id", userId)
+          .in("room_id", roomIds),
       ]);
 
       const roomMetrics = new Map(
         roomMetricResults.map((metric) => [metric.id, metric]),
       );
+      const personalClearMap = new Map<string, number>();
+      if (personalClearsResult.error) {
+        console.warn(
+          "[1Go Messages] Personal room history clear settings unavailable:",
+          personalClearsResult.error.message,
+        );
+      } else {
+        for (const clearRow of (personalClearsResult.data ||
+          []) as DynamicRecord[]) {
+          const clearRoomId = getString(clearRow, ["room_id"]);
+          const cutoff = getDateValue(clearRow, ["cleared_before"]);
+          if (clearRoomId && cutoff) personalClearMap.set(clearRoomId, cutoff);
+        }
+      }
 
       if (roomsResult.error) {
         throw roomsResult.error;
@@ -1682,6 +2220,9 @@ export default function MessagesScreen() {
         if (!roomId) {
           continue;
         }
+        const clearCutoff = personalClearMap.get(roomId) ?? 0;
+        const messageCreatedAt = getDateValue(raw, ["created_at"]);
+        if (clearCutoff && messageCreatedAt < clearCutoff) continue;
 
         if (!latestByRoom.has(roomId)) {
           latestByRoom.set(roomId, raw);
@@ -1724,6 +2265,86 @@ export default function MessagesScreen() {
         console.warn(
           "[1Go Messages] Room reply/mention link metadata unavailable:",
           roomHighlightsResult.error.message,
+        );
+      }
+
+      // The preview fetch above is deliberately capped because Messages only
+      // needs a small recent window for text/search previews. Never use that
+      // capped batch as the authoritative unread count: a busy room can have
+      // more unread messages than fit in it. Ask Supabase for an exact count
+      // per room, applying the same read and history-visibility boundary that
+      // Room Chat uses. Limit concurrency to avoid opening one request per room
+      // all at once for accounts that belong to many rooms.
+      const unreadCountByRoom = new Map<string, number>();
+      const unreadBoundaryByRoom = new Map<string, number>();
+      const unreadCountNow = Date.now();
+      const unreadCountTasks = roomIds.map((roomId) => async () => {
+        const membership = memberships.find(
+          (candidate: any) => candidate?.room_id === roomId,
+        ) as DynamicRecord | undefined;
+        const rawStatus = String(membership?.status ?? "active").toLowerCase();
+        const currentlyMember =
+          !membership?.left_at &&
+          !["left", "removed", "banned"].includes(rawStatus);
+        if (!currentlyMember) {
+          unreadCountByRoom.set(roomId, 0);
+          unreadBoundaryByRoom.set(roomId, Date.now());
+          return;
+        }
+        const roomRow = (
+          (roomsResult.data ?? []) as unknown as DynamicRecord[]
+        ).find((candidate) => getString(candidate, ["id"]) === roomId);
+        const persistedReadAt = getDateValue(membership ?? {}, [
+          "last_read_at",
+        ]);
+        const sessionReadAt = roomReadAtCache.get(roomId) ?? 0;
+        const historyStartAt = getRoomHistoryUnreadStartAt(
+          membership,
+          roomRow,
+          unreadCountNow,
+          userId,
+        );
+        const unreadAfter = Math.max(
+          persistedReadAt,
+          sessionReadAt,
+          historyStartAt,
+          personalClearMap.get(roomId) ?? 0,
+        );
+        unreadBoundaryByRoom.set(roomId, unreadAfter);
+
+        let query = supabase
+          .from("room_messages")
+          .select("id", { count: "exact", head: true })
+          .eq("room_id", roomId)
+          .neq("sender_id", userId)
+          .is("deleted_at", null);
+        if (unreadAfter > 0) {
+          query = query.gt("created_at", new Date(unreadAfter).toISOString());
+        }
+
+        const { count, error } = await query;
+        if (!error && typeof count === "number") {
+          unreadCountByRoom.set(roomId, Math.max(0, count));
+          return;
+        }
+
+        console.warn(
+          `[1Go Messages] Exact unread count unavailable for room ${roomId}; using loaded preview rows:`,
+          error?.message,
+        );
+        const fallbackCount = (roomMessagesByRoom.get(roomId) ?? []).filter(
+          (message) => {
+            if (getString(message, ["sender_id"]) === userId) return false;
+            if (getString(message, ["deleted_at"])) return false;
+            const createdAt = getDateValue(message, ["created_at"]);
+            return createdAt > unreadAfter;
+          },
+        ).length;
+        unreadCountByRoom.set(roomId, fallbackCount);
+      });
+      for (let index = 0; index < unreadCountTasks.length; index += 10) {
+        await Promise.all(
+          unreadCountTasks.slice(index, index + 10).map((run) => run()),
         );
       }
 
@@ -1811,84 +2432,76 @@ export default function MessagesScreen() {
           const membership = (memberships ?? []).find(
             (candidate: any) => candidate?.room_id === roomId,
           );
+          const rawMembershipStatus = String(
+            membership?.status ?? "active",
+          ).toLowerCase();
+          const isMember =
+            !membership?.left_at &&
+            !["left", "removed", "banned"].includes(rawMembershipStatus);
+          const membershipStatus: RoomConversation["membershipStatus"] =
+            !isMember
+              ? "left"
+              : rawMembershipStatus === "muted"
+                ? "muted"
+                : "active";
+          const membershipJoinedAt = getDateValue(membership ?? {}, [
+            "joined_at",
+            "created_at",
+          ]);
           const persistedReadAt = getDateValue(membership ?? {}, [
             "last_read_at",
           ]);
           const sessionReadAt = roomReadAtCache.get(roomId) ?? 0;
           const readAt = Math.max(persistedReadAt, sessionReadAt);
 
-          // The member's saved history-access mode is the authoritative
-          // snapshot for this join. When it is absent (older installs using
-          // the room-level toggle), fall back to show_history_to_new_members.
-          // A room setting changed later must not retroactively change an
-          // existing member's saved access window.
-          const historyAccessMode = getString(membership ?? {}, [
-            "history_access_mode",
-          ])?.toLowerCase();
-          const joinedAt = getDateValue(membership ?? {}, [
-            "joined_at",
-            "created_at",
-          ]);
-          const roomHistoryVisibility = getString(raw, [
-            "new_member_history_visibility",
-          ])?.toLowerCase();
-          const showHistoryToNewMembers = getBoolean(raw, [
-            "show_history_to_new_members",
-          ]);
-          const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
-          let historyAccessStartsAt = 0;
-
-          if (
-            historyAccessMode === "none" ||
-            historyAccessMode === "from_joining" ||
-            historyAccessMode === "since_joining"
-          ) {
-            historyAccessStartsAt = joinedAt;
-          } else if (historyAccessMode === "last_30_days") {
-            historyAccessStartsAt = joinedAt
-              ? Math.max(0, joinedAt - thirtyDaysMs)
-              : 0;
-          } else if (historyAccessMode === "full") {
-            historyAccessStartsAt = 0;
-          } else if (roomHistoryVisibility === "none") {
-            historyAccessStartsAt = joinedAt;
-          } else if (roomHistoryVisibility === "last_30_days") {
-            historyAccessStartsAt = joinedAt
-              ? Math.max(0, joinedAt - thirtyDaysMs)
-              : 0;
-          } else if (roomHistoryVisibility === "full") {
-            historyAccessStartsAt = 0;
-          } else if (showHistoryToNewMembers === false) {
-            historyAccessStartsAt = joinedAt;
-          }
-
-          // For members whose access begins at joining, pre-join messages do
-          // not contribute to unread badges or unread mentions. The existing
-          // last_read_at marker still takes precedence after they read messages.
-          const unreadAfter = Math.max(readAt, historyAccessStartsAt);
+          // Keep the visible-history boundary consistent with the server's
+          // can_read_room_message_history() rule. A member's saved access mode
+          // is authoritative; room settings are only the legacy fallback.
+          const historyAccessStartsAt = getRoomHistoryUnreadStartAt(
+            membership,
+            raw,
+            unreadCountNow,
+            userId,
+          );
+          const unreadAfter = Math.max(
+            readAt,
+            historyAccessStartsAt,
+            unreadBoundaryByRoom.get(roomId) ?? 0,
+          );
           const isUnreadRoomMessage = (message: DynamicRecord) => {
             const senderId = getString(message, ["sender_id"]);
             if (senderId === userId) return false;
+            if (getString(message, ["deleted_at"])) return false;
             if (!unreadAfter) return true;
             const createdAt = getDateValue(message, ["created_at"]);
             return createdAt > unreadAfter;
           };
-          const unread = roomMessages.filter(isUnreadRoomMessage).length;
-          const hasUnreadMention = roomMessages.some(
-            (message) =>
-              isUnreadRoomMessage(message) && getMentionState(message, userId),
-          );
-
-          const highlightItems = [
-            ...(roomHighlightsByRoom.get(roomId) ?? []),
-          ].filter((item) => {
-            const createdAt = item.createdAt ? Date.parse(item.createdAt) : 0;
-            return (
-              !historyAccessStartsAt ||
-              !createdAt ||
-              createdAt > historyAccessStartsAt
+          const unread = isMember
+            ? (unreadCountByRoom.get(roomId) ??
+              roomMessages.filter(isUnreadRoomMessage).length)
+            : 0;
+          const hasUnreadMention =
+            isMember &&
+            roomMessages.some(
+              (message) =>
+                isUnreadRoomMessage(message) &&
+                getMentionState(message, userId),
             );
-          });
+
+          const highlightItems = isMember
+            ? [...(roomHighlightsByRoom.get(roomId) ?? [])].filter((item) => {
+                const createdAt = item.createdAt
+                  ? Date.parse(item.createdAt)
+                  : 0;
+                return (
+                  (!historyAccessStartsAt ||
+                    !createdAt ||
+                    createdAt > historyAccessStartsAt) &&
+                  (!personalClearMap.get(roomId) ||
+                    createdAt >= personalClearMap.get(roomId)!)
+                );
+              })
+            : [];
 
           // Fallback for recent messages created before room_message_id was
           // added to notifications. Use the same encoded reply/mention metadata.
@@ -1961,15 +2574,32 @@ export default function MessagesScreen() {
             name: getString(raw, ["name", "title"]) ?? "Room",
             description: getString(raw, ["description"]),
             imageUrl: roomImageMap.get(roomId) ?? null,
-            preview: latest
-              ? truncatePreview(getMessagePreview(latest, senderName), 58)
-              : "Join the conversation and meet people",
-            time: formatConversationTimestamp(lastActivity),
-            lastActivity,
+            preview: !isMember
+              ? "You left this room"
+              : latest
+                ? truncatePreview(getMessagePreview(latest, senderName), 58)
+                : personalClearMap.has(roomId)
+                  ? "Chat cleared for you"
+                  : "Join the conversation and meet people",
+            time: formatConversationTimestamp(
+              !isMember
+                ? getDateValue(membership ?? {}, ["left_at", "updated_at"]) ||
+                    lastActivity
+                : lastActivity,
+            ),
+            lastActivity: !isMember
+              ? getDateValue(membership ?? {}, ["left_at", "updated_at"]) ||
+                lastActivity
+              : lastActivity,
+            joinedAt: membershipJoinedAt || undefined,
+            membershipJoinedAt,
+            membershipStatus,
+            isMember,
             unread,
             people:
-              roomMetrics.get(roomId)?.people ??
+              participantMetrics.get(roomId)?.memberCount ??
               getNumber(raw, ["current_participants", "participants"]),
+            onlinePeople: participantMetrics.get(roomId)?.onlineCount ?? 0,
             maxParticipants:
               getNumber(raw, [
                 "max_participants",
@@ -1978,19 +2608,20 @@ export default function MessagesScreen() {
               ]) || null,
             messageCount: roomMetrics.get(roomId)?.messageCount ?? 0,
             status: getRoomStatus(raw),
-            isLive: liveMetrics.get(roomId) === true,
-            isPresenting,
+            isLive: isMember && liveMetrics.get(roomId) === true,
+            isPresenting: isMember && isPresenting,
             hasMention:
-              hasUnreadMention ||
-              highlightItems.some((item) => item.kind === "mention"),
-            hasReply: highlightItems.some((item) => item.kind === "reply"),
-            highlightCount: highlightItems.length,
-            highlightMessages: highlightItems.slice(0, 100),
-            lastMessageIsOwn: latestSenderId === userId,
-            lastMessageStatus: getMessageStatus(
-              latest,
-              latestSenderId === userId,
-            ),
+              isMember &&
+              (hasUnreadMention ||
+                highlightItems.some((item) => item.kind === "mention")),
+            hasReply:
+              isMember && highlightItems.some((item) => item.kind === "reply"),
+            highlightCount: isMember ? highlightItems.length : 0,
+            highlightMessages: isMember ? highlightItems.slice(0, 100) : [],
+            lastMessageIsOwn: isMember && latestSenderId === userId,
+            lastMessageStatus: isMember
+              ? getMessageStatus(latest, latestSenderId === userId)
+              : null,
             searchText: roomSearchText,
           };
         })
@@ -2559,267 +3190,139 @@ export default function MessagesScreen() {
   ========================================================== */
 
   const loadPrivateMessages = useCallback(
-    async (userId: string): Promise<PrivateConversation[] | null> => {
+    async (
+      userId: string,
+      onlyChatIds?: string[],
+    ): Promise<PrivateConversation[] | null> => {
       try {
-        const { data: membershipRows, error: membershipError } = await supabase
-          .from("private_chat_members")
-          .select("*")
-          .eq("user_id", userId);
-
-        if (membershipError) {
-          throw membershipError;
-        }
-
-        const memberships = (membershipRows ?? []).filter(isRecord);
-
-        // A bad/duplicated membership response must never render the same
-        // conversation more than once in Messages. The chat ID is the stable
-        // identity of a private conversation.
-        const chatIds = Array.from(
-          new Set(
-            memberships
-              .map((row) =>
-                getString(row, [
-                  "chat_id",
-                  "private_chat_id",
-                  "conversation_id",
-                ]),
-              )
-              .filter((value): value is string => Boolean(value)),
-          ),
+        // The server function returns exactly one summary per membership:
+        // peer identity, latest message, and exact unread count. The Messages
+        // tab never downloads a page of historical message bodies just to
+        // build an inbox preview.
+        const { data, error } = await (supabase as any).rpc(
+          "get_private_inbox_summaries",
+          { p_chat_ids: onlyChatIds?.length ? onlyChatIds : null },
         );
+        if (error) throw error;
 
-        if (chatIds.length === 0) {
-          setPrivateMessages([]);
-          return [];
-        }
+        const summaryRows = (data ?? []).filter(isRecord) as DynamicRecord[];
+        const normalized = await Promise.all(
+          summaryRows.map(async (raw): Promise<PrivateConversation | null> => {
+            const chatId = getString(raw, ["chat_id", "id"]);
+            if (!chatId) return null;
 
-        const [chatRowsResult, participantRowsResult, messageRowsResult] =
-          await Promise.all([
-            supabase.from("private_chats").select("*").in("id", chatIds),
-            supabase
-              .from("private_chat_members")
-              .select(
-                "user_id, chat_id, profiles(id, display_name, username, profile_photo_url, bio, city)",
-              )
-              .in("chat_id", chatIds)
-              .neq("user_id", userId),
-            supabase
-              .from("private_messages")
-              .select("*")
-              .in("chat_id", chatIds)
-              .order("created_at", { ascending: false })
-              .limit(Math.min(Math.max(chatIds.length * 20, 200), 1000)),
-          ]);
-
-        const participantRecords = (participantRowsResult.data ?? []).filter(
-          isRecord,
-        );
-
-        const otherUserIds = participantRecords
-          .map((row) => getString(row, ["user_id"]))
-          .filter((value): value is string => Boolean(value));
-
-        const profileMap = new Map<string, DynamicRecord>();
-
-        // First use the actual FK relationship from private_chat_members -> profiles.
-        for (const row of participantRecords) {
-          const profileValue = isRecord(row.profiles) ? row.profiles : null;
-          const profileId = profileValue
-            ? getString(profileValue, ["id"])
-            : null;
-
-          if (profileId && profileValue) {
-            profileMap.set(profileId, profileValue);
-          }
-        }
-
-        // Fallback: explicitly load the same profile ids when the nested relation
-        // is unavailable in the generated Supabase types/runtime response.
-        const missingProfileIds = otherUserIds.filter(
-          (id) => !profileMap.has(id),
-        );
-
-        if (missingProfileIds.length > 0) {
-          const { data: profiles, error: profileError } = await supabase
-            .from("profiles")
-            .select(
-              "id, display_name, username, profile_photo_url, bio, city, status",
-            )
-            .in("id", Array.from(new Set(missingProfileIds)));
-
-          if (profileError) {
-            console.warn(
-              "[1Go Messages] Could not load private-chat profiles:",
-              profileError,
-            );
-          }
-
-          for (const raw of profiles ?? []) {
-            if (!isRecord(raw)) {
-              continue;
-            }
-
-            const id = getString(raw, ["id"]);
-
-            if (id) {
-              profileMap.set(id, raw);
-            }
-          }
-        }
-
-        const resolvedProfileImageMap = new Map<string, string>();
-        await Promise.all(
-          Array.from(profileMap.entries()).map(async ([profileId, profile]) => {
-            const value = getString(profile, [
+            const profile = isRecord(raw.profile) ? raw.profile : {};
+            const latest = isRecord(raw.latest_message)
+              ? raw.latest_message
+              : null;
+            const name =
+              getString(profile, [
+                "display_name",
+                "full_name",
+                "name",
+                "username",
+              ]) ??
+              getString(raw, ["chat_name", "name"]) ??
+              "1Go User";
+            const username = getString(profile, ["username"]);
+            const rawAvatar = getString(profile, [
               "profile_photo_url",
               "avatar_url",
               "photo_url",
               "profile_image_url",
             ]);
-            const resolved = await resolveStorageImage(value, "profile-media");
-            if (resolved) {
-              resolvedProfileImageMap.set(profileId, resolved);
-            }
+            const profilePhotoUrl = rawAvatar
+              ? await resolveStorageImage(rawAvatar, "profile-media")
+              : null;
+            const senderId = latest ? getString(latest, ["sender_id"]) : null;
+            const lastActivity = getDateValue(
+              latest ?? raw,
+              latest ? ["created_at"] : ["chat_created_at", "created_at"],
+            );
+            const unreadCount = Math.max(0, Number(raw.unread_count) || 0);
+            const messagePreview = latest
+              ? getMessagePreview(latest, senderId === userId ? "You" : null)
+              : "Start the conversation";
+
+            return {
+              id: chatId,
+              name,
+              username,
+              profilePhotoUrl,
+              otherUserId:
+                getString(profile, ["id", "user_id"]) ??
+                getString(raw, ["peer_user_id", "other_user_id", "user_id"]),
+              chatCreatedAt: getString(raw, ["chat_created_at", "created_at"]),
+              chatName: getString(raw, ["chat_name", "name"]),
+              hasLatestMessage: Boolean(latest),
+              preview: truncatePreview(messagePreview, 58),
+              time: formatConversationTimestamp(lastActivity),
+              unread: unreadCount,
+              lastActivity,
+              lastMessageIsOwn: senderId === userId,
+              lastMessageStatus: getMessageStatus(latest, senderId === userId),
+              searchText: [
+                name,
+                username,
+                latest ? getMessagePreview(latest) : "",
+              ]
+                .filter(Boolean)
+                .join(" ")
+                .toLowerCase(),
+            };
           }),
         );
 
-        if (messageRowsResult.error) {
-          console.warn(
-            "[1Go Messages] Private message preview unavailable:",
-            messageRowsResult.error,
-          );
+        const safeNormalized = normalized
+          .filter((item): item is PrivateConversation => Boolean(item?.id))
+          .sort((a, b) => b.lastActivity - a.lastActivity);
+
+        // Keep the established delivered-receipt behaviour, but fetch only
+        // message IDs (never message content) for messages not yet delivered.
+        const chatIds = onlyChatIds?.length
+          ? onlyChatIds
+          : safeNormalized.map((item) => item.id);
+        if (chatIds.length) {
+          const { data: pendingRows, error: pendingError } = await (
+            supabase as any
+          )
+            .from("private_messages")
+            .select("id")
+            .in("chat_id", chatIds)
+            .neq("sender_id", userId)
+            .is("delivered_at", null)
+            .limit(1000);
+          if (pendingError) {
+            console.warn(
+              "[1Go Messages] Pending delivery receipts could not be loaded:",
+              pendingError.message,
+            );
+          } else {
+            const pendingIds = (pendingRows ?? [])
+              .map((row: DynamicRecord) => getString(row, ["id"]))
+              .filter((value: string | null): value is string =>
+                Boolean(value),
+              );
+            if (pendingIds.length) {
+              await (supabase as any).rpc("mark_private_messages_delivered", {
+                p_message_ids: Array.from(new Set(pendingIds)),
+              });
+            }
+          }
         }
 
-        const latestByChat = new Map<string, DynamicRecord>();
-        const messagesByChat = new Map<string, DynamicRecord[]>();
-
-        for (const raw of messageRowsResult.data ?? []) {
-          if (!isRecord(raw)) {
-            continue;
-          }
-
-          const chatId = getString(raw, [
-            "chat_id",
-            "private_chat_id",
-            "conversation_id",
-          ]);
-
-          if (!chatId) {
-            continue;
-          }
-
-          if (!latestByChat.has(chatId)) {
-            latestByChat.set(chatId, raw);
-          }
-
-          const existing = messagesByChat.get(chatId) ?? [];
-          existing.push(raw);
-          messagesByChat.set(chatId, existing);
+        if (!onlyChatIds) {
+          privateMessagesRef.current = safeNormalized;
+          setPrivateMessages(safeNormalized);
         }
-
-        const normalized = chatIds.map((chatId): PrivateConversation => {
-          const member = participantRecords.find(
-            (row) =>
-              getString(row, [
-                "chat_id",
-                "private_chat_id",
-                "conversation_id",
-              ]) === chatId,
-          );
-
-          const otherUserId = member ? getString(member, ["user_id"]) : null;
-          const profile = otherUserId ? profileMap.get(otherUserId) : undefined;
-          const latest = latestByChat.get(chatId);
-          const chatRecord = (chatRowsResult.data ?? []).find(
-            (raw) => isRecord(raw) && raw.id === chatId,
-          );
-
-          const messages = messagesByChat.get(chatId) ?? [];
-          const unread = messages.filter((message) => {
-            const senderId = getString(message, ["sender_id"]);
-            return senderId !== userId && !getString(message, ["read_at"]);
-          }).length;
-
-          const lastActivity = getDateValue(latest ?? chatRecord ?? {}, [
-            "created_at",
-            "updated_at",
-            "last_message_at",
-          ]);
-
-          const latestSenderId = latest
-            ? getString(latest, ["sender_id"])
-            : null;
-
-          const resolvedName =
-            getString(profile ?? {}, [
-              "display_name",
-              "full_name",
-              "name",
-              "username",
-            ]) ??
-            getString(chatRecord ?? {}, ["name"]) ??
-            "1Go User";
-
-          const senderLabel = latestSenderId === userId ? "You" : null;
-
-          const privateSearchText = [
-            resolvedName,
-            getString(profile ?? {}, ["username"]),
-            ...messages.map((message) => getMessagePreview(message)),
-          ]
-            .filter(Boolean)
-            .join(" ")
-            .toLowerCase();
-
-          return {
-            id: chatId,
-            name: resolvedName,
-            username: getString(profile ?? {}, ["username"]),
-            profilePhotoUrl: otherUserId
-              ? (resolvedProfileImageMap.get(otherUserId) ??
-                getString(profile ?? {}, [
-                  "profile_photo_url",
-                  "avatar_url",
-                  "photo_url",
-                ]))
-              : null,
-            preview: latest
-              ? truncatePreview(getMessagePreview(latest, senderLabel), 58)
-              : "Start the conversation",
-            time: formatConversationTimestamp(lastActivity),
-            unread,
-            lastActivity,
-            lastMessageIsOwn: latestSenderId === userId,
-            lastMessageStatus: getMessageStatus(
-              latest,
-              latestSenderId === userId,
-            ),
-            searchText: privateSearchText,
-          };
-        });
-
-        normalized.sort((a, b) => b.lastActivity - a.lastActivity);
-
-        const pendingDeliveryIds = (messageRowsResult.data ?? [])
-          .filter(isRecord)
-          .filter((row) => getString(row, ["sender_id"]) !== userId)
-          .filter((row) => !getString(row, ["delivered_at"]))
-          .map((row) => getString(row, ["id"]))
-          .filter((value): value is string => Boolean(value));
-
-        if (pendingDeliveryIds.length) {
-          await (supabase as any).rpc("mark_private_messages_delivered", {
-            p_message_ids: Array.from(new Set(pendingDeliveryIds)),
-          });
-        }
-
-        setPrivateMessages(normalized);
-        return normalized;
+        return safeNormalized;
       } catch (error) {
-        console.warn("[1Go Messages] Failed to load private messages:", error);
-        // Keep the last successfully loaded list. On a network interruption,
-        // clearing it here would erase the offline-hydrated conversation rows.
+        console.warn(
+          "[1Go Messages] Failed to load private inbox summaries:",
+          error,
+        );
+        // Retain the last successful local inbox if summary synchronization
+        // fails. The next foreground/reconnect will retry.
         return null;
       }
     },
@@ -2827,80 +3330,560 @@ export default function MessagesScreen() {
   );
 
   /* ==========================================================
-     LOAD EVERYTHING — PROGRESSIVE / CACHED
+     PRIVATE INBOX CHANGE SYNCHRONIZATION
+  ========================================================== */
+
+  const readPrivateInboxServerSequence = useCallback(async (userId: string) => {
+    const { data, error } = await (supabase as any)
+      .from(PRIVATE_INBOX_STATE_TABLE)
+      .select("last_sequence")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (error) throw error;
+    return Math.max(0, Number(data?.last_sequence) || 0);
+  }, []);
+
+  const persistPrivateInboxConversation = useCallback(
+    async (userId: string, conversation: PrivateConversation) => {
+      if (isExpoGoRuntime()) return;
+      const cachedAvatar = await persistMessagesImage(
+        userId,
+        "private",
+        conversation.id,
+        conversation.profilePhotoUrl,
+      );
+      await cacheRecord(
+        userId,
+        MESSAGES_PRIVATE_NAMESPACE,
+        conversation.id,
+        { ...conversation, profilePhotoUrl: cachedAvatar },
+        {
+          serverUpdatedAt: new Date(
+            conversation.lastActivity || 0,
+          ).toISOString(),
+        },
+      );
+      persistedMessagesRowsRef.current.set(
+        `${MESSAGES_PRIVATE_NAMESPACE}:${conversation.id}`,
+        JSON.stringify(conversation),
+      );
+      const ids =
+        persistedMessagesRowIdsRef.current.get(MESSAGES_PRIVATE_NAMESPACE) ??
+        new Set<string>();
+      ids.add(conversation.id);
+      persistedMessagesRowIdsRef.current.set(MESSAGES_PRIVATE_NAMESPACE, ids);
+    },
+    [],
+  );
+
+  const syncPrivateInboxChanges = useCallback(
+    async (userId: string): Promise<void> => {
+      if (!userId) return;
+      if (privateInboxSyncInFlightRef.current) {
+        privateInboxSyncRequestedRef.current = true;
+        await privateInboxSyncInFlightRef.current;
+        return;
+      }
+
+      // If the screen was first used before the server migration was installed,
+      // probe again occasionally. On success, establish a baseline at the
+      // current server sequence; the inbox itself was already bootstrapped.
+      if (!privateInboxChangeLogAvailableRef.current) {
+        if (Date.now() - privateInboxChangeLogLastProbeAtRef.current < 30_000)
+          return;
+        privateInboxChangeLogLastProbeAtRef.current = Date.now();
+        try {
+          const baseline = await readPrivateInboxServerSequence(userId);
+          privateInboxSyncSequenceRef.current = baseline;
+          privateInboxChangeLogAvailableRef.current = true;
+          if (!isExpoGoRuntime()) {
+            await cacheRecord(
+              userId,
+              MESSAGES_META_NAMESPACE,
+              MESSAGES_META_RECORD_ID,
+              {
+                initialSyncComplete: true,
+                privateInboxSequence: baseline,
+                privateInboxConversationCount:
+                  privateMessagesRef.current.length,
+                cachedAt: Date.now(),
+              },
+            );
+          }
+          const warm = messagesCenterCache.get(userId);
+          if (warm)
+            messagesCenterCache.set(userId, {
+              ...warm,
+              privateInboxSequence: baseline,
+              cachedAt: Date.now(),
+            });
+        } catch {
+          return;
+        }
+      }
+
+      const syncTask = (async () => {
+        let cursor = Math.max(0, privateInboxSyncSequenceRef.current);
+        let reachedEnd = false;
+        let batches = 0;
+
+        while (!reachedEnd && batches < 20) {
+          batches += 1;
+          const { data, error } = await (supabase as any)
+            .from(PRIVATE_INBOX_CHANGE_TABLE)
+            .select("sequence, chat_id, change_type, entity_id, payload")
+            .eq("user_id", userId)
+            .gt("sequence", cursor)
+            .order("sequence", { ascending: true })
+            .limit(PRIVATE_INBOX_CHANGE_PAGE_SIZE);
+
+          if (error) {
+            const code = String(error.code || "");
+            const detail = String(error.message || error);
+            if (
+              code === "42P01" ||
+              code === "PGRST205" ||
+              /does not exist|schema cache/i.test(detail)
+            ) {
+              privateInboxChangeLogAvailableRef.current = false;
+              console.warn(
+                "[1Go Messages] Incremental inbox sync is not installed. Apply 20261214_0003_messages_private_inbox_change_log.sql:",
+                detail,
+              );
+              return;
+            }
+            throw error;
+          }
+
+          const changes = (data ?? []) as PrivateInboxChange[];
+          if (!changes.length) {
+            reachedEnd = true;
+            break;
+          }
+
+          const chatIds = Array.from(
+            new Set(
+              changes
+                .map((change) => String(change.chat_id || "").trim())
+                .filter(Boolean),
+            ),
+          );
+          const preferenceChanges = changes.filter(
+            (change) => change.change_type === "preference_changed",
+          );
+
+          let nextPrivateMessages = privateMessagesRef.current.slice();
+          let nextPreferences = { ...conversationPreferencesRef.current };
+          let hasPrivateChanges = false;
+          let hasPreferenceChanges = false;
+
+          // Re-read only the affected conversation IDs. This intentionally
+          // avoids re-querying every private_chat_members row and the message
+          // preview history for every conversation in the inbox.
+          if (chatIds.length) {
+            const refreshed = await loadPrivateMessages(userId, chatIds);
+            if (refreshed === null) {
+              throw new Error(
+                "An affected private conversation could not be synchronized.",
+              );
+            }
+            const refreshedById = new Map(
+              refreshed.map((item) => [item.id, item]),
+            );
+            for (const chatId of chatIds) {
+              const updated = refreshedById.get(chatId);
+              nextPrivateMessages = nextPrivateMessages.filter(
+                (item) => item.id !== chatId,
+              );
+              if (updated) {
+                nextPrivateMessages.push(updated);
+                await persistPrivateInboxConversation(userId, updated);
+              } else {
+                await removeCachedRecord(
+                  userId,
+                  MESSAGES_PRIVATE_NAMESPACE,
+                  chatId,
+                ).catch(() => undefined);
+                persistedMessagesRowsRef.current.delete(
+                  `${MESSAGES_PRIVATE_NAMESPACE}:${chatId}`,
+                );
+                persistedMessagesRowIdsRef.current
+                  .get(MESSAGES_PRIVATE_NAMESPACE)
+                  ?.delete(chatId);
+              }
+              hasPrivateChanges = true;
+            }
+            nextPrivateMessages.sort((a, b) => b.lastActivity - a.lastActivity);
+          }
+
+          for (const change of changes) {
+            const chatId = String(change.chat_id || "");
+            if (
+              change.change_type === "message_inserted" &&
+              chatId &&
+              nextPreferences[`message:${chatId}` as SelectionKey]?.isDeleted
+            ) {
+              const key = `message:${chatId}` as SelectionKey;
+              nextPreferences[key] = {
+                ...nextPreferences[key],
+                isDeleted: false,
+              };
+              hasPreferenceChanges = true;
+              if (!isExpoGoRuntime()) {
+                await cacheRecord(userId, MESSAGES_PREFERENCES_NAMESPACE, key, {
+                  key,
+                  preference: nextPreferences[key],
+                });
+              }
+              persistedMessagesRowsRef.current.set(
+                `${MESSAGES_PREFERENCES_NAMESPACE}:${key}`,
+                JSON.stringify(nextPreferences[key]),
+              );
+              const preferenceIds =
+                persistedMessagesRowIdsRef.current.get(
+                  MESSAGES_PREFERENCES_NAMESPACE,
+                ) ?? new Set<string>();
+              preferenceIds.add(key);
+              persistedMessagesRowIdsRef.current.set(
+                MESSAGES_PREFERENCES_NAMESPACE,
+                preferenceIds,
+              );
+              await upsertConversationPreference(userId, "message", chatId, {
+                ...nextPreferences[key],
+                isDeleted: false,
+              }).catch((preferenceError) => {
+                console.warn(
+                  "[1Go Messages] Could not restore a conversation after a new message:",
+                  preferenceError,
+                );
+              });
+            }
+          }
+
+          for (const change of preferenceChanges) {
+            const payload = isRecord(change.payload) ? change.payload : {};
+            const kind = getString(payload, [
+              "conversation_type",
+            ]) as ConversationKind | null;
+            const id = getString(payload, ["conversation_id"]);
+            if (!kind || !id || (kind !== "room" && kind !== "message"))
+              continue;
+            const key = `${kind}:${id}` as SelectionKey;
+            const preference: ConversationPreference = {
+              isArchived: getBoolean(payload, ["is_archived"]) ?? false,
+              isFavorite: getBoolean(payload, ["is_favorite"]) ?? false,
+              isDeleted: getBoolean(payload, ["is_deleted"]) ?? false,
+              updatedAt: getDateValue(payload, ["updated_at"]) || undefined,
+            };
+            nextPreferences[key] = preference;
+            if (!isExpoGoRuntime()) {
+              await cacheRecord(userId, MESSAGES_PREFERENCES_NAMESPACE, key, {
+                key,
+                preference,
+              });
+            }
+            persistedMessagesRowsRef.current.set(
+              `${MESSAGES_PREFERENCES_NAMESPACE}:${key}`,
+              JSON.stringify(preference),
+            );
+            const ids =
+              persistedMessagesRowIdsRef.current.get(
+                MESSAGES_PREFERENCES_NAMESPACE,
+              ) ?? new Set<string>();
+            ids.add(key);
+            persistedMessagesRowIdsRef.current.set(
+              MESSAGES_PREFERENCES_NAMESPACE,
+              ids,
+            );
+            hasPreferenceChanges = true;
+          }
+
+          // Persist the changed conversation rows and preference rows first.
+          // Only then advance the durable sequence checkpoint. A crash before
+          // this point simply replays idempotent changes on the next launch.
+          if (hasPrivateChanges) {
+            privateMessagesRef.current = nextPrivateMessages;
+            setPrivateMessages(nextPrivateMessages);
+          }
+          if (hasPreferenceChanges) {
+            conversationPreferencesRef.current = nextPreferences;
+            setConversationPreferences(nextPreferences);
+          }
+
+          const lastSequence = Math.max(
+            cursor,
+            ...changes.map((change) => Number(change.sequence) || 0),
+          );
+          if (!isExpoGoRuntime()) {
+            await cacheRecord(
+              userId,
+              MESSAGES_META_NAMESPACE,
+              MESSAGES_META_RECORD_ID,
+              {
+                initialSyncComplete: true,
+                privateInboxSequence: lastSequence,
+                privateInboxConversationCount: nextPrivateMessages.length,
+                cachedAt: Date.now(),
+              },
+            );
+          }
+          cursor = lastSequence;
+          privateInboxSyncSequenceRef.current = cursor;
+          const warm = messagesCenterCache.get(userId);
+          if (warm) {
+            messagesCenterCache.set(userId, {
+              ...warm,
+              privateMessages: nextPrivateMessages,
+              preferences: nextPreferences,
+              privateInboxSequence: cursor,
+              cachedAt: Date.now(),
+            });
+          }
+
+          if (changes.length < PRIVATE_INBOX_CHANGE_PAGE_SIZE) {
+            reachedEnd = true;
+          }
+        }
+      })();
+
+      privateInboxSyncInFlightRef.current = syncTask;
+      try {
+        await syncTask;
+      } catch (syncError) {
+        console.warn(
+          "[1Go Messages] Incremental inbox synchronization will retry:",
+          syncError,
+        );
+      } finally {
+        if (privateInboxSyncInFlightRef.current === syncTask) {
+          privateInboxSyncInFlightRef.current = null;
+        }
+        if (privateInboxSyncRequestedRef.current) {
+          privateInboxSyncRequestedRef.current = false;
+          void syncPrivateInboxChangesRef.current?.(userId);
+        }
+      }
+    },
+    [
+      loadPrivateMessages,
+      persistPrivateInboxConversation,
+      readPrivateInboxServerSequence,
+    ],
+  );
+  syncPrivateInboxChangesRef.current = syncPrivateInboxChanges;
+
+  /* ==========================================================
+     LOCAL-FIRST MESSAGE CENTER
   ========================================================== */
 
   const loadData = useCallback(
     async (mode: "initial" | "refresh" | "background" = "initial") => {
       const userId = session?.userId;
-
       if (!userId) {
         setIsLoading(false);
         setIsRefreshing(false);
         return;
       }
 
-      try {
-        if (mode === "refresh") {
-          setIsRefreshing(true);
-        } else if (mode === "initial") {
-          setIsLoading(true);
-        }
+      if (mode === "refresh") setIsRefreshing(true);
+      // Do not put the whole page behind a loading screen while local records
+      // are being read or while an incremental sync is running.
+      if (mode !== "initial") setIsLoading(false);
 
-        // Restore the persistent conversation snapshot before making any
-        // Supabase request. This is what makes a cold offline launch useful;
-        // the existing Map above only survives while the JS process is alive.
+      try {
+        let hasLocalInbox = messagesCenterCache.has(userId);
+        let needsInitialBootstrap = !hasLocalInbox;
         if (messagesCacheHydratedForUserRef.current !== userId) {
           if (isExpoGoRuntime()) {
             messagesCacheHydratedForUserRef.current = userId;
           } else {
             try {
-              const offlineRecord =
-                await getCachedRecord<MessagesCenterOfflineSnapshot>(
+              const [
+                cachedRooms,
+                cachedPrivate,
+                cachedSuggested,
+                cachedPreferences,
+                cachedMeta,
+                legacyRecord,
+              ] = await Promise.all([
+                getCachedRecords<RoomConversation>(
+                  userId,
+                  MESSAGES_ROOMS_NAMESPACE,
+                  500,
+                ),
+                getCachedRecords<PrivateConversation>(
+                  userId,
+                  MESSAGES_PRIVATE_NAMESPACE,
+                  2000,
+                ),
+                getCachedRecords<SuggestedRoom>(
+                  userId,
+                  MESSAGES_SUGGESTED_NAMESPACE,
+                  SUGGESTED_ROOM_CANDIDATE_LIMIT,
+                ),
+                getCachedRecords<{
+                  key: SelectionKey;
+                  preference: ConversationPreference;
+                }>(userId, MESSAGES_PREFERENCES_NAMESPACE, 1000),
+                getCachedRecord<any>(
+                  userId,
+                  MESSAGES_META_NAMESPACE,
+                  MESSAGES_META_RECORD_ID,
+                ),
+                getCachedRecord<MessagesCenterOfflineSnapshot>(
                   userId,
                   MESSAGES_OFFLINE_NAMESPACE,
                   MESSAGES_OFFLINE_RECORD_ID,
+                ),
+              ]);
+
+              let safeRooms = cachedRooms
+                .map((entry) => entry.data)
+                .filter((item): item is RoomConversation => Boolean(item?.id));
+              let safePrivateMessages = cachedPrivate
+                .map((entry) => entry.data)
+                .filter((item): item is PrivateConversation =>
+                  Boolean(item?.id),
                 );
-              const offlineSnapshot = offlineRecord?.data ?? null;
+              let safeSuggestedRooms = cachedSuggested
+                .map((entry) => entry.data)
+                .filter((item): item is SuggestedRoom => Boolean(item?.id));
+              let safePreferences: Record<
+                SelectionKey,
+                ConversationPreference
+              > = {};
+              for (const entry of cachedPreferences) {
+                const key = entry.data?.key;
+                const preference = entry.data?.preference;
+                if (key && preference) safePreferences[key] = preference;
+              }
 
-              if (offlineSnapshot) {
-                const safeRooms = Array.isArray(offlineSnapshot.rooms)
-                  ? offlineSnapshot.rooms
-                  : [];
-                const safePrivateMessages = Array.isArray(
-                  offlineSnapshot.privateMessages,
+              // Migrate the previous single-record inbox snapshot without
+              // forcing users to download their conversations again.
+              const legacy = legacyRecord?.data ?? null;
+              if (legacy) {
+                if (!safeRooms.length && Array.isArray(legacy.rooms))
+                  safeRooms = legacy.rooms;
+                if (
+                  !safePrivateMessages.length &&
+                  Array.isArray(legacy.privateMessages)
                 )
-                  ? offlineSnapshot.privateMessages
-                  : [];
-                const safeSuggestedRooms = Array.isArray(
-                  offlineSnapshot.suggestedRooms,
+                  safePrivateMessages = legacy.privateMessages;
+                if (
+                  !safeSuggestedRooms.length &&
+                  Array.isArray(legacy.suggestedRooms)
                 )
-                  ? offlineSnapshot.suggestedRooms
-                  : [];
-                const safePreferences: Record<
-                  SelectionKey,
-                  ConversationPreference
-                > =
-                  offlineSnapshot.preferences &&
-                  typeof offlineSnapshot.preferences === "object"
-                    ? offlineSnapshot.preferences
-                    : {};
-                const cachedSuggestedRooms = safeSuggestedRooms.map((room) => ({
-                  ...room,
-                  status: "Active" as const,
-                }));
+                  safeSuggestedRooms = legacy.suggestedRooms;
+                if (
+                  !Object.keys(safePreferences).length &&
+                  legacy.preferences &&
+                  typeof legacy.preferences === "object"
+                )
+                  safePreferences = legacy.preferences;
+              }
 
+              const cachedMetaData = cachedMeta?.data ?? {};
+              const initialSyncComplete = Boolean(
+                cachedMetaData.initialSyncComplete,
+              );
+              const expectedPrivateConversationCount = Number.isFinite(
+                Number(cachedMetaData.privateInboxConversationCount),
+              )
+                ? Number(cachedMetaData.privateInboxConversationCount)
+                : null;
+              const savedSequence =
+                Number(
+                  cachedMetaData.privateInboxSequence ??
+                    legacy?.privateInboxSequence ??
+                    0,
+                ) || 0;
+
+              safeSuggestedRooms = safeSuggestedRooms.map((room) => ({
+                ...room,
+                status: "Active" as const,
+              }));
+
+              hasLocalInbox = Boolean(
+                initialSyncComplete ||
+                legacy ||
+                safeRooms.length ||
+                safePrivateMessages.length ||
+                safeSuggestedRooms.length,
+              );
+              // Partially written per-row records are useful to display, but
+              // they do not prove the first inbox bootstrap completed.
+              // An older aggregate snapshot is displayed immediately, then
+              // reconciled once into the new per-conversation format. Only the
+              // new durable meta record proves this version completed bootstrap.
+              needsInitialBootstrap =
+                !initialSyncComplete ||
+                expectedPrivateConversationCount === null ||
+                expectedPrivateConversationCount !== safePrivateMessages.length;
+
+              if (hasLocalInbox) {
+                setIsLoading(false);
                 setJoinedRooms(safeRooms);
                 setPrivateMessages(safePrivateMessages);
-                setSuggestedRooms(cachedSuggestedRooms);
+                setSuggestedRooms(safeSuggestedRooms);
                 setConversationPreferences(safePreferences);
+                privateMessagesRef.current = safePrivateMessages;
+                conversationPreferencesRef.current = safePreferences;
+                privateInboxSyncSequenceRef.current = savedSequence;
 
                 messagesCenterCache.set(userId, {
                   rooms: safeRooms,
                   privateMessages: safePrivateMessages,
-                  suggestedRooms: cachedSuggestedRooms,
-                  cachedAt: Number(offlineSnapshot.cachedAt) || 0,
+                  suggestedRooms: safeSuggestedRooms,
+                  preferences: safePreferences,
+                  privateInboxSequence: savedSequence,
+                  cachedAt:
+                    Number(cachedMetaData.cachedAt || legacy?.cachedAt) || 0,
                 });
+
+                // Mark only records actually read from the per-row namespaces
+                // as persisted. Legacy aggregate rows must still be copied into
+                // the new one-record-per-conversation format by the writer below.
+                persistedMessagesRowIdsRef.current.set(
+                  MESSAGES_ROOMS_NAMESPACE,
+                  new Set(cachedRooms.map((entry) => entry.data.id)),
+                );
+                persistedMessagesRowIdsRef.current.set(
+                  MESSAGES_PRIVATE_NAMESPACE,
+                  new Set(cachedPrivate.map((entry) => entry.data.id)),
+                );
+                persistedMessagesRowIdsRef.current.set(
+                  MESSAGES_SUGGESTED_NAMESPACE,
+                  new Set(cachedSuggested.map((entry) => entry.data.id)),
+                );
+                persistedMessagesRowIdsRef.current.set(
+                  MESSAGES_PREFERENCES_NAMESPACE,
+                  new Set(
+                    cachedPreferences
+                      .map((entry) => entry.data.key)
+                      .filter(Boolean),
+                  ),
+                );
+                for (const entry of cachedRooms)
+                  persistedMessagesRowsRef.current.set(
+                    `${MESSAGES_ROOMS_NAMESPACE}:${entry.data.id}`,
+                    JSON.stringify(entry.data),
+                  );
+                for (const entry of cachedPrivate)
+                  persistedMessagesRowsRef.current.set(
+                    `${MESSAGES_PRIVATE_NAMESPACE}:${entry.data.id}`,
+                    JSON.stringify(entry.data),
+                  );
+                for (const entry of cachedSuggested)
+                  persistedMessagesRowsRef.current.set(
+                    `${MESSAGES_SUGGESTED_NAMESPACE}:${entry.data.id}`,
+                    JSON.stringify(entry.data),
+                  );
+                for (const entry of cachedPreferences)
+                  if (entry.data?.key)
+                    persistedMessagesRowsRef.current.set(
+                      `${MESSAGES_PREFERENCES_NAMESPACE}:${entry.data.key}`,
+                      JSON.stringify(entry.data.preference),
+                    );
 
                 const savedPosition = await getFeedPosition(
                   userId,
@@ -2910,33 +3893,29 @@ export default function MessagesScreen() {
                   const restoredY = Math.max(0, savedPosition.offsetY || 0);
                   lastScrollYRef.current = restoredY;
                   lastSavedScrollYRef.current = restoredY;
-                  requestAnimationFrame(() => {
+                  requestAnimationFrame(() =>
                     requestAnimationFrame(() => {
                       scrollRef.current?.scrollTo({
                         y: restoredY,
                         animated: false,
                       });
-                    });
-                  });
+                    }),
+                  );
                 }
-
                 setIsLoading(false);
               }
 
               messagesCacheHydratedForUserRef.current = userId;
             } catch (cacheError) {
-              // Keep the network path usable if local storage has not finished
-              // opening yet or a previous cache record cannot be read.
               console.warn(
-                "[1Go Offline] Messages snapshot could not be restored:",
+                "[1Go Offline] Messages records could not be restored:",
                 cacheError,
               );
+              messagesCacheHydratedForUserRef.current = userId;
             }
           }
         }
 
-        // Do not issue Supabase list queries while offline. The cached rows
-        // above remain visible instead of being replaced by empty results.
         const networkState = await getOfflineNetworkState().catch(() => ({
           isOnline: true,
         }));
@@ -2946,53 +3925,236 @@ export default function MessagesScreen() {
           return;
         }
 
-        const [rooms, privateResult, preferences] = await Promise.all([
-          loadJoinedRooms(userId),
-          loadPrivateMessages(userId),
-          loadConversationPreferences(userId),
-        ]);
-
-        const privateConversations =
-          privateResult ??
-          messagesCenterCache.get(userId)?.privateMessages ??
-          [];
-        const joinedRoomIds = new Set(rooms.map((room) => room.id));
-
-        if (privateResult) {
-          setPrivateMessages(privateResult);
-        }
-
-        if (preferences) {
-          setConversationPreferences(preferences);
-        }
-        messagesCenterCache.set(userId, {
-          rooms,
-          privateMessages: privateConversations,
-          suggestedRooms:
-            messagesCenterCache.get(userId)?.suggestedRooms ?? suggestedRooms,
-          cachedAt: Date.now(),
-        });
-        messagesCacheHydratedForUserRef.current = userId;
-
-        setIsLoading(false);
-
-        // Keep initial/background loading progressive, but complete the room
-        // recommendation rotation before ending a pull-to-refresh gesture.
-        if (mode === "refresh") {
-          await loadSuggestedRooms(joinedRoomIds, true).catch((error) => {
+        if (needsInitialBootstrap) {
+          // First login / first use on this device: take a sequence checkpoint
+          // before loading the initial inbox. Changes committed during that
+          // bootstrap are then replayed from this exact point.
+          if (!hasLocalInbox) setIsLoading(true);
+          let startingSequence = 0;
+          try {
+            startingSequence = await readPrivateInboxServerSequence(userId);
+            privateInboxChangeLogAvailableRef.current = true;
+          } catch (sequenceError) {
+            privateInboxChangeLogAvailableRef.current = false;
             console.warn(
-              "[1Go Messages] Suggested room refresh failed:",
-              error,
+              "[1Go Messages] Could not read the inbox sync position. Run the Messages inbox migration:",
+              sequenceError,
             );
+          }
+
+          const [rooms, privateResult, preferences] = await Promise.all([
+            loadJoinedRooms(userId),
+            loadPrivateMessages(userId),
+            loadConversationPreferences(userId),
+          ]);
+          if (privateResult === null) {
+            throw new Error(
+              "The private inbox summary could not be loaded. Apply the Messages inbox SQL migration, then reopen Messages.",
+            );
+          }
+
+          const nextPrivateMessages = privateResult;
+          let nextPreferences =
+            preferences ?? conversationPreferencesRef.current;
+          const rejoinedRoomIds: string[] = [];
+          for (const room of rooms) {
+            const key = `room:${room.id}` as SelectionKey;
+            const savedPreference = nextPreferences[key];
+            if (
+              savedPreference?.isDeleted &&
+              typeof room.joinedAt === "number" &&
+              room.joinedAt > 0 &&
+              typeof savedPreference.updatedAt === "number" &&
+              room.joinedAt > savedPreference.updatedAt
+            ) {
+              nextPreferences = {
+                ...nextPreferences,
+                [key]: { ...savedPreference, isDeleted: false },
+              };
+              rejoinedRoomIds.push(room.id);
+            }
+          }
+
+          setJoinedRooms(rooms);
+          setPrivateMessages(nextPrivateMessages);
+          setConversationPreferences(nextPreferences);
+          privateMessagesRef.current = nextPrivateMessages;
+          conversationPreferencesRef.current = nextPreferences;
+          privateInboxSyncSequenceRef.current = startingSequence;
+
+          if (rejoinedRoomIds.length) {
+            await Promise.all(
+              rejoinedRoomIds.map((roomId) =>
+                upsertConversationPreference(userId, "room", roomId, {
+                  ...nextPreferences[`room:${roomId}` as SelectionKey],
+                  isDeleted: false,
+                }).catch((error) =>
+                  console.warn(
+                    "[1Go Messages] Could not restore a rejoined room:",
+                    error,
+                  ),
+                ),
+              ),
+            );
+          }
+
+          // Save initial rows separately. A later update to one conversation
+          // only overwrites that conversation's SQLite row. Expo Go deliberately
+          // skips SQLCipher; its online session still uses the warm in-memory list.
+          if (!isExpoGoRuntime()) {
+            // Save initial rows separately. A later update to one conversation
+            // only overwrites that conversation's SQLite row.
+            await Promise.all([
+              ...rooms.map(async (room, index) => {
+                const imageUrl =
+                  index < MESSAGES_OFFLINE_MAX_ROOM_IMAGES
+                    ? await persistMessagesImage(
+                        userId,
+                        "room",
+                        room.id,
+                        room.imageUrl,
+                      )
+                    : null;
+                await cacheRecord(userId, MESSAGES_ROOMS_NAMESPACE, room.id, {
+                  ...room,
+                  imageUrl,
+                });
+              }),
+              ...nextPrivateMessages.map(async (conversation, index) => {
+                const profilePhotoUrl =
+                  index < MESSAGES_OFFLINE_MAX_PRIVATE_AVATARS
+                    ? await persistMessagesImage(
+                        userId,
+                        "private",
+                        conversation.id,
+                        conversation.profilePhotoUrl,
+                      )
+                    : null;
+                await cacheRecord(
+                  userId,
+                  MESSAGES_PRIVATE_NAMESPACE,
+                  conversation.id,
+                  { ...conversation, profilePhotoUrl },
+                );
+              }),
+              ...suggestedRooms.map(async (room, index) => {
+                const imageUrl =
+                  index < MESSAGES_OFFLINE_MAX_SUGGESTED_IMAGES
+                    ? await persistMessagesImage(
+                        userId,
+                        "room",
+                        room.id,
+                        room.imageUrl,
+                      )
+                    : null;
+                await cacheRecord(
+                  userId,
+                  MESSAGES_SUGGESTED_NAMESPACE,
+                  room.id,
+                  { ...room, imageUrl, status: "Active" },
+                );
+              }),
+              ...Object.entries(nextPreferences).map(([key, preference]) =>
+                cacheRecord(userId, MESSAGES_PREFERENCES_NAMESPACE, key, {
+                  key,
+                  preference,
+                }),
+              ),
+            ]);
+
+            await cacheRecord(
+              userId,
+              MESSAGES_META_NAMESPACE,
+              MESSAGES_META_RECORD_ID,
+              {
+                initialSyncComplete: true,
+                privateInboxSequence: startingSequence,
+                privateInboxConversationCount: nextPrivateMessages.length,
+                cachedAt: Date.now(),
+              },
+            );
+
+            // Seed write signatures so the state-persistence effect does not
+            // immediately rewrite the rows just committed by this bootstrap.
+            persistedMessagesRowIdsRef.current.set(
+              MESSAGES_ROOMS_NAMESPACE,
+              new Set(rooms.map((room) => room.id)),
+            );
+            persistedMessagesRowIdsRef.current.set(
+              MESSAGES_PRIVATE_NAMESPACE,
+              new Set(nextPrivateMessages.map((item) => item.id)),
+            );
+            persistedMessagesRowIdsRef.current.set(
+              MESSAGES_SUGGESTED_NAMESPACE,
+              new Set(suggestedRooms.map((item) => item.id)),
+            );
+            persistedMessagesRowIdsRef.current.set(
+              MESSAGES_PREFERENCES_NAMESPACE,
+              new Set(Object.keys(nextPreferences)),
+            );
+            for (const room of rooms)
+              persistedMessagesRowsRef.current.set(
+                `${MESSAGES_ROOMS_NAMESPACE}:${room.id}`,
+                JSON.stringify(room),
+              );
+            for (const item of nextPrivateMessages)
+              persistedMessagesRowsRef.current.set(
+                `${MESSAGES_PRIVATE_NAMESPACE}:${item.id}`,
+                JSON.stringify(item),
+              );
+            for (const item of suggestedRooms)
+              persistedMessagesRowsRef.current.set(
+                `${MESSAGES_SUGGESTED_NAMESPACE}:${item.id}`,
+                JSON.stringify(item),
+              );
+            for (const [key, preference] of Object.entries(nextPreferences))
+              persistedMessagesRowsRef.current.set(
+                `${MESSAGES_PREFERENCES_NAMESPACE}:${key}`,
+                JSON.stringify(preference),
+              );
+            await removeCachedRecord(
+              userId,
+              MESSAGES_OFFLINE_NAMESPACE,
+              MESSAGES_OFFLINE_RECORD_ID,
+            ).catch(() => undefined);
+          }
+          messagesCenterCache.set(userId, {
+            rooms,
+            privateMessages: nextPrivateMessages,
+            suggestedRooms,
+            preferences: nextPreferences,
+            privateInboxSequence: startingSequence,
+            cachedAt: Date.now(),
           });
-        } else {
+          await syncPrivateInboxChanges(userId);
+          setIsLoading(false);
+
+          const joinedRoomIds = new Set(rooms.map((room) => room.id));
           void loadSuggestedRooms(joinedRoomIds, false).catch((error) => {
             console.warn("[1Go Messages] Suggested room load failed:", error);
           });
+        } else {
+          // Normal reopen, focus and reconnect: no all-membership query and no
+          // all-message preview query. Retrieve only changes after the durable
+          // per-user sequence checkpoint.
+          await syncPrivateInboxChanges(userId);
+
+          if (mode === "refresh") {
+            const rooms = await loadJoinedRooms(userId);
+            setJoinedRooms(rooms);
+            await loadSuggestedRooms(
+              new Set(rooms.map((room) => room.id)),
+              true,
+            ).catch((error) => {
+              console.warn(
+                "[1Go Messages] Suggested room refresh failed:",
+                error,
+              );
+            });
+          }
         }
       } catch (error) {
         console.error("[1Go Messages] Failed to load message center:", error);
-
         if (mode !== "background" && !messagesCenterCache.has(userId)) {
           Alert.alert(
             "Unable to load messages",
@@ -3004,9 +4166,15 @@ export default function MessagesScreen() {
         setIsRefreshing(false);
       }
     },
-    [session?.userId, loadJoinedRooms, loadPrivateMessages, loadSuggestedRooms],
+    [
+      session?.userId,
+      loadJoinedRooms,
+      loadPrivateMessages,
+      loadSuggestedRooms,
+      readPrivateInboxServerSequence,
+      syncPrivateInboxChanges,
+    ],
   );
-
   const refreshSuggestedRooms = useCallback(async () => {
     if (!currentUserId || isRefreshingSuggestedRooms) return;
     setIsRefreshingSuggestedRooms(true);
@@ -3041,81 +4209,194 @@ export default function MessagesScreen() {
       setJoinedRooms(cached.rooms);
       setPrivateMessages(cached.privateMessages);
       setSuggestedRooms(cached.suggestedRooms);
+      setConversationPreferences(cached.preferences ?? {});
+      privateMessagesRef.current = cached.privateMessages;
+      conversationPreferencesRef.current = cached.preferences ?? {};
+      privateInboxSyncSequenceRef.current = cached.privateInboxSequence ?? 0;
       setIsLoading(false);
 
-      const freshEnough = Date.now() - cached.cachedAt < CENTER_CACHE_TTL;
-
-      void loadData(freshEnough ? "background" : "background");
+      // A warm inbox is already complete locally. Catch up only ordered private
+      // inbox changes; do not reload/rebuild the Messages list on return.
+      void syncPrivateInboxChangesRef.current?.(userId);
       return;
     }
 
     void loadData("initial");
   }, [session?.userId, loadData]);
 
-  // Persist the current list after successful loads and realtime changes. The
-  // helper keeps a bounded number of image thumbnails and strips remote image
-  // URLs from the durable record when they were not saved locally.
+  useEffect(() => {
+    if (!currentUserId) return;
+    const userId = currentUserId;
+    const unsubscribeNetwork = subscribeToOfflineNetwork((state) => {
+      if (state.isOnline) {
+        void syncPrivateInboxChangesRef.current?.(userId);
+      }
+    });
+    const appStateSubscription = AppState.addEventListener(
+      "change",
+      (state) => {
+        if (state === "active") {
+          void syncPrivateInboxChangesRef.current?.(userId);
+        }
+      },
+    );
+    return () => {
+      unsubscribeNetwork();
+      appStateSubscription.remove();
+    };
+  }, [currentUserId]);
+
+  // Persist individual inbox records. Signatures prevent unchanged rows from
+  // being rewritten when another conversation receives a message or receipt.
   useEffect(() => {
     if (
       !currentUserId ||
-      isExpoGoRuntime() ||
       messagesCacheHydratedForUserRef.current !== currentUserId
-    ) {
+    )
       return;
-    }
 
+    // Keep the warm in-memory inbox current in every runtime. Expo Go skips
+    // SQLCipher persistence, but same-session navigation should still be instant.
     messagesCenterCache.set(currentUserId, {
       rooms: joinedRooms,
       privateMessages,
       suggestedRooms,
+      preferences: conversationPreferences,
+      privateInboxSequence: privateInboxSyncSequenceRef.current,
       cachedAt: Date.now(),
     });
 
-    const signature = JSON.stringify({
-      rooms: joinedRooms.map((room) => ({
-        ...room,
-        isLive: false,
-        isPresenting: false,
-        status: room.status === "Upcoming" ? "Upcoming" : "Active",
-      })),
-      privateMessages,
-      suggestedRooms: suggestedRooms.map((room) => ({
-        ...room,
-        status: "Active",
-      })),
-      preferences: conversationPreferences,
-    });
-    const accountSignature = `${currentUserId}:${signature}`;
-    if (accountSignature === lastPersistedMessagesSnapshotRef.current) {
-      return;
-    }
-    lastPersistedMessagesSnapshotRef.current = accountSignature;
-    const writeVersion = ++messagesSnapshotWriteVersionRef.current;
+    if (isExpoGoRuntime()) return;
 
-    void (async () => {
-      const snapshot = await buildMessagesCenterOfflineSnapshot(currentUserId, {
-        rooms: joinedRooms,
-        privateMessages,
-        suggestedRooms,
-        preferences: conversationPreferences,
+    messagesPersistenceQueueRef.current = messagesPersistenceQueueRef.current
+      .then(async () => {
+        const persistCollection = async <T extends { id: string }>(
+          namespace: string,
+          rows: T[],
+          makeDurable: (row: T, index: number) => Promise<T>,
+        ) => {
+          const ids = new Set(rows.map((row) => row.id));
+          const knownIds =
+            persistedMessagesRowIdsRef.current.get(namespace) ??
+            new Set<string>();
+          for (const staleId of knownIds) {
+            if (ids.has(staleId)) continue;
+            await removeCachedRecord(currentUserId, namespace, staleId).catch(
+              () => undefined,
+            );
+            persistedMessagesRowsRef.current.delete(`${namespace}:${staleId}`);
+          }
+          for (const [index, row] of rows.entries()) {
+            const signature = JSON.stringify(row);
+            const cacheKey = `${namespace}:${row.id}`;
+            if (persistedMessagesRowsRef.current.get(cacheKey) === signature)
+              continue;
+            const durable = await makeDurable(row, index);
+            await cacheRecord(currentUserId, namespace, row.id, durable);
+            persistedMessagesRowsRef.current.set(cacheKey, signature);
+          }
+          persistedMessagesRowIdsRef.current.set(namespace, ids);
+        };
+
+        await persistCollection(
+          MESSAGES_ROOMS_NAMESPACE,
+          joinedRooms,
+          async (room, index) => ({
+            ...room,
+            imageUrl:
+              index < MESSAGES_OFFLINE_MAX_ROOM_IMAGES
+                ? await persistMessagesImage(
+                    currentUserId,
+                    "room",
+                    room.id,
+                    room.imageUrl,
+                  )
+                : null,
+            isLive: false,
+            isPresenting: false,
+            status: (room.status === "Upcoming"
+              ? "Upcoming"
+              : "Active") as RoomConversation["status"],
+          }),
+        );
+
+        await persistCollection(
+          MESSAGES_PRIVATE_NAMESPACE,
+          privateMessages,
+          async (conversation, index) => ({
+            ...conversation,
+            profilePhotoUrl:
+              index < MESSAGES_OFFLINE_MAX_PRIVATE_AVATARS
+                ? await persistMessagesImage(
+                    currentUserId,
+                    "private",
+                    conversation.id,
+                    conversation.profilePhotoUrl,
+                  )
+                : null,
+          }),
+        );
+
+        await persistCollection(
+          MESSAGES_SUGGESTED_NAMESPACE,
+          suggestedRooms,
+          async (room, index) => ({
+            ...room,
+            imageUrl:
+              index < MESSAGES_OFFLINE_MAX_SUGGESTED_IMAGES
+                ? await persistMessagesImage(
+                    currentUserId,
+                    "room",
+                    room.id,
+                    room.imageUrl,
+                  )
+                : null,
+            status: "Active" as const,
+          }),
+        );
+
+        const preferenceIds = new Set(Object.keys(conversationPreferences));
+        const knownPreferenceIds =
+          persistedMessagesRowIdsRef.current.get(
+            MESSAGES_PREFERENCES_NAMESPACE,
+          ) ?? new Set<string>();
+        for (const staleId of knownPreferenceIds) {
+          if (preferenceIds.has(staleId)) continue;
+          await removeCachedRecord(
+            currentUserId,
+            MESSAGES_PREFERENCES_NAMESPACE,
+            staleId,
+          ).catch(() => undefined);
+          persistedMessagesRowsRef.current.delete(
+            `${MESSAGES_PREFERENCES_NAMESPACE}:${staleId}`,
+          );
+        }
+        for (const [key, preference] of Object.entries(
+          conversationPreferences,
+        )) {
+          const signature = JSON.stringify(preference);
+          const cacheKey = `${MESSAGES_PREFERENCES_NAMESPACE}:${key}`;
+          if (persistedMessagesRowsRef.current.get(cacheKey) === signature)
+            continue;
+          await cacheRecord(
+            currentUserId,
+            MESSAGES_PREFERENCES_NAMESPACE,
+            key,
+            { key, preference },
+          );
+          persistedMessagesRowsRef.current.set(cacheKey, signature);
+        }
+        persistedMessagesRowIdsRef.current.set(
+          MESSAGES_PREFERENCES_NAMESPACE,
+          preferenceIds,
+        );
+      })
+      .catch((error) => {
+        console.warn(
+          "[1Go Offline] A changed Messages record could not be saved:",
+          error,
+        );
       });
-      // An older media download must not overwrite a newer conversation list.
-      if (writeVersion !== messagesSnapshotWriteVersionRef.current) return;
-      await cacheRecord(
-        currentUserId,
-        MESSAGES_OFFLINE_NAMESPACE,
-        MESSAGES_OFFLINE_RECORD_ID,
-        snapshot,
-      );
-    })().catch((error) => {
-      if (writeVersion === messagesSnapshotWriteVersionRef.current) {
-        lastPersistedMessagesSnapshotRef.current = "";
-      }
-      console.warn(
-        "[1Go Offline] Messages snapshot could not be saved:",
-        error,
-      );
-    });
   }, [
     currentUserId,
     joinedRooms,
@@ -3123,18 +4404,6 @@ export default function MessagesScreen() {
     suggestedRooms,
     conversationPreferences,
   ]);
-
-  // Reconnect refreshes the authoritative list, filling any events missed
-  // while the app was disconnected. Until then, the last saved list remains.
-  useEffect(() => {
-    if (!currentUserId || isExpoGoRuntime()) return;
-
-    return subscribeToOfflineNetwork((state) => {
-      if (state.isOnline) {
-        void loadData("background");
-      }
-    });
-  }, [currentUserId, loadData]);
 
   /* ==========================================================
      ROUTE / FORWARD MODE
@@ -3174,18 +4443,21 @@ export default function MessagesScreen() {
       const payload = decodeShareRoomPayload(routeShareRoomValue);
       setShareRoomPayload(payload);
       setForwardPayload(null);
+      setForwardCommentary("");
       setSelectedForwardDestination(null);
       setActiveTab("all");
       setConversationFilter("all");
     } else if (routeForwardValue) {
       const payload = decodeForwardPayload(routeForwardValue);
       setForwardPayload(payload);
+      setForwardCommentary("");
       setShareRoomPayload(null);
       setSelectedForwardDestination(null);
       setActiveTab("all");
       setConversationFilter("all");
     } else {
       setForwardPayload(null);
+      setForwardCommentary("");
       setShareRoomPayload(null);
       setSelectedForwardDestination(null);
     }
@@ -3208,7 +4480,7 @@ export default function MessagesScreen() {
       setJoinedRooms((current) =>
         current.map((room) => ({
           ...room,
-          isLive: liveMap.get(room.id) === true,
+          isLive: room.isMember && liveMap.get(room.id) === true,
         })),
       );
 
@@ -3251,6 +4523,81 @@ export default function MessagesScreen() {
         {
           event: "INSERT",
           schema: "public",
+          table: PRIVATE_INBOX_CHANGE_TABLE,
+          filter: `user_id=eq.${userId}`,
+        },
+        () => {
+          // Realtime is a wake-up signal. The durable sequence query is the
+          // authoritative source and safely recovers duplicate/out-of-order
+          // notifications.
+          void syncPrivateInboxChangesRef.current?.(userId);
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "room_members",
+          filter: `user_id=eq.${userId}`,
+        },
+        (payload) => {
+          const nextRow = (payload?.new || {}) as DynamicRecord;
+          const previousRow = (payload?.old || {}) as DynamicRecord;
+          const nextStatus = getString(nextRow, ["status"])?.toLowerCase();
+          const previousStatus = getString(previousRow, [
+            "status",
+          ])?.toLowerCase();
+          const roomId =
+            getString(nextRow, ["room_id"]) ||
+            getString(previousRow, ["room_id"]);
+          const activeStatuses = ["active", "muted"];
+          const inactiveStatuses = ["left", "removed", "banned"];
+          const becameMember =
+            activeStatuses.includes(nextStatus ?? "") &&
+            !activeStatuses.includes(previousStatus ?? "");
+          const nextJoinedAt = getDateValue(nextRow, ["joined_at"]);
+          const previousKnownJoinedAt = roomId
+            ? (membershipJoinedAtByRoomRef.current.get(roomId) ?? 0)
+            : 0;
+          // The membership lifecycle trigger advances joined_at on every
+          // successful rejoin. This still works when Realtime omits OLD.status.
+          const joinedAtAdvanced =
+            activeStatuses.includes(nextStatus ?? "") &&
+            nextJoinedAt > 0 &&
+            nextJoinedAt > previousKnownJoinedAt;
+          const becameInactive =
+            Boolean(roomId && joinedRoomIdsRef.current.has(roomId)) &&
+            inactiveStatuses.includes(nextStatus ?? "");
+
+          if (
+            payload?.eventType === "INSERT" ||
+            becameMember ||
+            joinedAtAdvanced
+          ) {
+            void refreshJoinedRoomsFromServer(
+              "room membership added or rejoined",
+            );
+            return;
+          }
+
+          // A leave/removal also refreshes the retained Messages row even when
+          // the Realtime old record contains only its primary key. Do not
+          // refresh for ordinary last_read_at/heartbeat-related membership writes.
+          if (
+            payload?.eventType === "DELETE" ||
+            becameInactive ||
+            (previousStatus && nextStatus && previousStatus !== nextStatus)
+          ) {
+            void refreshJoinedRoomsFromServer("room membership status change");
+          }
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
           table: "room_messages",
         },
         (payload) => {
@@ -3282,9 +4629,11 @@ export default function MessagesScreen() {
                 ),
                 time: formatConversationTimestamp(createdAt),
                 lastActivity: createdAt,
-                unread: incomingFromOther
-                  ? existing.unread + 1
-                  : existing.unread,
+                unread: !existing.isMember
+                  ? 0
+                  : incomingFromOther
+                    ? existing.unread + 1
+                    : existing.unread,
                 hasMention:
                   existing.hasMention ||
                   getMentionState(row, currentUser ?? ""),
@@ -3296,7 +4645,7 @@ export default function MessagesScreen() {
                 searchText:
                   `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
                 messageCount: Math.max(0, existing.messageCount + 1),
-                isLive: liveMap.get(roomId) === true,
+                isLive: existing.isMember && liveMap.get(roomId) === true,
               };
 
               return [
@@ -3306,8 +4655,15 @@ export default function MessagesScreen() {
             });
           });
 
+          // Preserve the original Messages behavior: a new message in a room
+          // the user still belongs to restores a conversation they previously
+          // removed from the Messages list. Former members are not restored.
           const preference = getConversationPreference("room", roomId);
-          if (preference.isDeleted && currentUser) {
+          if (
+            preference.isDeleted &&
+            currentUser &&
+            joinedRoomIdsRef.current.has(roomId)
+          ) {
             const next = { ...preference, isDeleted: false };
             updatePreferenceState(`room:${roomId}`, next);
             void upsertConversationPreference(
@@ -3379,7 +4735,9 @@ export default function MessagesScreen() {
             setJoinedRooms((current) => {
               const existing = current.find((room) => room.id === roomId);
 
-              if (!existing) {
+              // Ignore delayed/duplicate Realtime events. The list is always
+              // ordered by the newest message timestamp, never event arrival.
+              if (!existing || !createdAt || createdAt <= existing.lastActivity) {
                 return current;
               }
 
@@ -3396,7 +4754,7 @@ export default function MessagesScreen() {
                 lastMessageStatus: getMessageStatus(row, senderId === userId),
                 searchText:
                   `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
-                isLive: liveMap.get(roomId) === true,
+                isLive: existing.isMember && liveMap.get(roomId) === true,
               };
 
               return [updated, ...current.filter((room) => room.id !== roomId)];
@@ -3442,7 +4800,9 @@ export default function MessagesScreen() {
           setPrivateMessages((current) => {
             const existing = current.find((message) => message.id === chatId);
 
-            if (!existing) {
+            // Ignore duplicate or out-of-order message events so an older
+            // preview can never push a conversation ahead of a newer one.
+            if (!existing || !createdAt || createdAt <= existing.lastActivity) {
               return current;
             }
 
@@ -3523,6 +4883,249 @@ export default function MessagesScreen() {
     };
   }, [session?.userId]);
 
+  // Keep the Messages list current without remounting or reloading the page.
+  // Room Chat uses touch_room_presence followed by get_room_participant_metrics;
+  // mirror that exact sequence here so the signed-in member is included in
+  // the aggregate online count while the Messages screen is active.
+  const activeMemberRoomIdsKey = joinedRooms
+    .filter((room) => room.isMember)
+    .map((room) => room.id)
+    .filter(Boolean)
+    .sort()
+    .join("|");
+
+  useEffect(() => {
+    if (!currentUserId || !isMessagesFocused) return undefined;
+
+    const roomIds = activeMemberRoomIdsKey
+      ? activeMemberRoomIdsKey.split("|").filter(Boolean)
+      : [];
+
+    let active = true;
+    let appActive = AppState.currentState === "active";
+    let refreshInFlight = false;
+    let presenceApiUnavailable = false;
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const stopInterval = () => {
+      if (interval) clearInterval(interval);
+      interval = null;
+    };
+
+    const clearPresence = () => {
+      if (!roomIds.length) return;
+      for (const roomId of roomIds) {
+        try {
+          const request = (supabase as any).rpc(
+            "clear_room_presence_for_me",
+            { p_room_id: roomId },
+          );
+          void Promise.resolve(request).catch(() => undefined);
+        } catch {
+          // Presence cleanup must never interrupt Messages navigation.
+        }
+      }
+    };
+
+    const refreshRoomPresence = async () => {
+      if (!roomIds.length || presenceApiUnavailable) return;
+
+      try {
+        // Match RoomChatScreen: touch this user's room presence before asking
+        // the privacy-preserving aggregate RPC for the online count.
+        for (let offset = 0; offset < roomIds.length; offset += 10) {
+          const batch = roomIds.slice(offset, offset + 10);
+          const results = await Promise.all(
+            batch.map((roomId) =>
+              (supabase as any).rpc("touch_room_presence", {
+                p_room_id: roomId,
+              }),
+            ),
+          );
+          const failed = results.find((result: any) => result?.error);
+          if (failed?.error) throw failed.error;
+        }
+
+        const metrics = await loadRoomParticipantMetrics(roomIds);
+        if (!active) return;
+
+        setJoinedRooms((current) => {
+          let changed = false;
+          const next = current.map((room) => {
+            if (!room.isMember) return room;
+            const metric = metrics.get(room.id);
+            if (!metric) return room;
+
+            const onlinePeople = Math.max(0, metric.onlineCount);
+            const people = Math.max(0, metric.memberCount);
+            if (
+              room.onlinePeople === onlinePeople &&
+              room.people === people
+            ) {
+              return room;
+            }
+
+            changed = true;
+            return { ...room, onlinePeople, people };
+          });
+          return changed ? next : current;
+        });
+      } catch (error: any) {
+        const errorCode = String(error?.code || "");
+        const errorMessage = String(error?.message || error || "");
+        const missingPresenceApi =
+          errorCode === "42883" ||
+          errorCode === "PGRST202" ||
+          /function .*?(touch_room_presence|get_room_participant_metrics).*? does not exist|could not find the function/i.test(
+            errorMessage,
+          );
+
+        if (missingPresenceApi) {
+          presenceApiUnavailable = true;
+        }
+        console.warn(
+          "[1Go Messages] Room presence refresh failed:",
+          errorMessage,
+        );
+      }
+    };
+
+    const refreshLatestRoomMessages = async () => {
+      if (!roomIds.length) return;
+
+      // Retrieve only the latest message for each joined room. This is a
+      // targeted reconciliation, not a full Messages-screen reload.
+      const latestByRoom = new Map<string, DynamicRecord>();
+      for (let offset = 0; offset < roomIds.length; offset += 8) {
+        const batch = roomIds.slice(offset, offset + 8);
+        const results = await Promise.all(
+          batch.map(async (roomId) => {
+            const { data, error } = await supabase
+              .from("room_messages")
+              .select("*")
+              .eq("room_id", roomId)
+              .is("deleted_at", null)
+              .order("created_at", { ascending: false })
+              .limit(1)
+              .maybeSingle();
+
+            if (error) throw error;
+            return { roomId, row: (data as DynamicRecord | null) ?? null };
+          }),
+        );
+
+        for (const result of results) {
+          if (result.row) latestByRoom.set(result.roomId, result.row);
+        }
+      }
+
+      if (!active || !latestByRoom.size) return;
+
+      setJoinedRooms((current) => {
+        let changed = false;
+        const next = current.map((existing) => {
+          if (!existing.isMember) return existing;
+          const row = latestByRoom.get(existing.id);
+          if (!row) return existing;
+
+          const createdAt = getDateValue(row, ["created_at"]);
+          if (!createdAt || createdAt <= existing.lastActivity) {
+            return existing;
+          }
+
+          const senderId = getString(row, ["sender_id"]);
+          const isOwnMessage = senderId === currentUserId;
+          changed = true;
+
+          return {
+            ...existing,
+            preview: truncatePreview(
+              getMessagePreview(row, isOwnMessage ? "You" : null),
+              58,
+            ),
+            lastActivity: createdAt,
+            time: formatConversationTimestamp(createdAt),
+            lastMessageIsOwn: isOwnMessage,
+            lastMessageStatus: getMessageStatus(row, isOwnMessage),
+            hasMention:
+              existing.hasMention || getMentionState(row, currentUserId),
+            searchText:
+              `${existing.searchText} ${getMessagePreview(row)}`.toLowerCase(),
+          };
+        });
+
+        // combinedConversations sorts by lastActivity, so only changed room
+        // records move. Unchanged conversation rows keep their object identity.
+        return changed ? next : current;
+      });
+    };
+
+    const refreshChangedData = async () => {
+      if (!active || !appActive || refreshInFlight) return;
+
+      const network = await getOfflineNetworkState().catch(() => ({
+        isOnline: false,
+      }));
+      if (!active || !appActive || !network.isOnline) return;
+
+      refreshInFlight = true;
+      try {
+        await Promise.all([
+          refreshRoomPresence(),
+          refreshLatestRoomMessages().catch((error) => {
+            console.warn(
+              "[1Go Messages] Latest room-message check failed:",
+              error,
+            );
+          }),
+          syncPrivateInboxChangesRef.current?.(currentUserId),
+        ]);
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+
+    const startInterval = () => {
+      stopInterval();
+      if (!active || !appActive) return;
+      void refreshChangedData();
+      interval = setInterval(() => {
+        void refreshChangedData();
+      }, 30_000);
+    };
+
+    startInterval();
+
+    const appStateSubscription = AppState.addEventListener(
+      "change",
+      (state) => {
+        appActive = state === "active";
+        if (appActive) {
+          startInterval();
+        } else {
+          stopInterval();
+          clearPresence();
+        }
+      },
+    );
+
+    const unsubscribeNetwork = subscribeToOfflineNetwork((state) => {
+      if (state.isOnline) {
+        startInterval();
+      } else {
+        stopInterval();
+      }
+    });
+
+    return () => {
+      active = false;
+      stopInterval();
+      unsubscribeNetwork();
+      appStateSubscription.remove();
+      clearPresence();
+    };
+  }, [currentUserId, isMessagesFocused, activeMemberRoomIdsKey]);
+
   const getConversationPreference = useCallback(
     (kind: ConversationKind, id: string): ConversationPreference => {
       return (
@@ -3564,35 +5167,39 @@ export default function MessagesScreen() {
 
   const leaveRooms = useCallback(
     async (roomIds: string[]) => {
-      const userId = userIdRef.current;
-      if (!userId || roomIds.length === 0) return;
+      if (roomIds.length === 0) return;
       try {
         setSelectionBusy(true);
-        const { error } = await (supabase as any)
-          .from("room_members")
-          .update({ status: "left" })
-          .eq("user_id", userId)
-          .in("room_id", roomIds);
-        if (error) throw error;
-
-        await Promise.all(
-          roomIds.map(async (roomId) => {
-            const current = getConversationPreference("room", roomId);
-            const next = { ...current, isDeleted: true };
-            updatePreferenceState(`room:${roomId}`, next);
-            try {
-              await upsertConversationPreference(userId, "room", roomId, next);
-            } catch (preferenceError) {
-              console.warn(
-                "[1Go Messages] Could not persist room leave preference:",
-                preferenceError,
-              );
-            }
-          }),
+        const leaveResults = await Promise.all(
+          roomIds.map((roomId) =>
+            (supabase as any).rpc("leave_room", { p_room_id: roomId }),
+          ),
         );
-
+        const failed = leaveResults.find((result: any) => result?.error);
+        if (failed?.error) throw failed.error;
+        const refreshedMetrics = await loadRoomParticipantMetrics(roomIds);
         setJoinedRooms((current) =>
-          current.filter((room) => !roomIds.includes(room.id)),
+          current.map((room) => {
+            if (!roomIds.includes(room.id)) return room;
+            const metrics = refreshedMetrics.get(room.id);
+            return {
+              ...room,
+              membershipStatus: "left",
+              isMember: false,
+              preview: "You left this room",
+              unread: 0,
+              hasMention: false,
+              hasReply: false,
+              highlightCount: 0,
+              highlightMessages: [],
+              lastMessageIsOwn: false,
+              lastMessageStatus: null,
+              isLive: false,
+              isPresenting: false,
+              people: metrics?.memberCount ?? room.people,
+              onlinePeople: metrics?.onlineCount ?? 0,
+            };
+          }),
         );
         exitSelection();
       } catch (error: any) {
@@ -3604,7 +5211,7 @@ export default function MessagesScreen() {
         setSelectionBusy(false);
       }
     },
-    [exitSelection, getConversationPreference, updatePreferenceState],
+    [exitSelection],
   );
 
   const longPressAction = useCallback(
@@ -3691,6 +5298,103 @@ export default function MessagesScreen() {
 
   const hasSearchResults = combinedConversations.length > 0;
 
+  // Returning from a private chat must restore the existing Messages screen,
+  // not trigger a new inbox load. Any missed private inbox changes are caught
+  // by the ordered sequence listener/network wake-up already installed above.
+  const latestMessagesUiRef = useRef<MessagesScreenUiSnapshot>({
+    activeTab,
+    conversationFilter,
+    searchQuery,
+    scrollY: lastScrollYRef.current,
+    filterHidden: filterHiddenRef.current,
+  });
+  latestMessagesUiRef.current = {
+    activeTab,
+    conversationFilter,
+    searchQuery,
+    scrollY: Math.max(0, lastScrollYRef.current),
+    filterHidden: filterHiddenRef.current,
+  };
+
+  const restorePendingMessagesScroll = useCallback(() => {
+    const targetY = pendingMessagesScrollRestoreRef.current;
+    if (targetY == null) return;
+    if (isLoading && combinedConversations.length === 0) return;
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (pendingMessagesScrollRestoreRef.current !== targetY) return;
+        scrollRef.current?.scrollTo({ y: targetY, animated: false });
+        lastScrollYRef.current = targetY;
+        lastSavedScrollYRef.current = targetY;
+        pendingMessagesScrollRestoreRef.current = null;
+      }),
+    );
+  }, [isLoading, combinedConversations.length]);
+
+  const restorePendingMessagesScrollRef = useRef<(() => void) | null>(null);
+  restorePendingMessagesScrollRef.current = restorePendingMessagesScroll;
+
+  useEffect(() => {
+    restorePendingMessagesScroll();
+  }, [restorePendingMessagesScroll]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!currentUserId) return undefined;
+      let active = true;
+      void (async () => {
+        const savedUi = messagesScreenUiCache.get(currentUserId);
+        let targetY = savedUi?.scrollY;
+        if (targetY == null) {
+          try {
+            const savedPosition = await getFeedPosition(
+              currentUserId,
+              "messages_center",
+            );
+            targetY = Math.max(0, savedPosition?.offsetY ?? 0);
+          } catch {
+            targetY = 0;
+          }
+        }
+        if (!active) return;
+        if (savedUi) {
+          setActiveTab(savedUi.activeTab);
+          setConversationFilter(savedUi.conversationFilter);
+          setSearchQuery(savedUi.searchQuery);
+          filterHiddenRef.current = savedUi.filterHidden;
+          filterBarHeight.setValue(savedUi.filterHidden ? 0 : 44);
+        }
+        const safeY = Math.max(0, targetY ?? 0);
+        pendingMessagesScrollRestoreRef.current = safeY;
+        lastScrollYRef.current = safeY;
+        lastSavedScrollYRef.current = safeY;
+        restorePendingMessagesScrollRef.current?.();
+      })();
+
+      return () => {
+        active = false;
+        const snapshot: MessagesScreenUiSnapshot = {
+          ...latestMessagesUiRef.current,
+          scrollY: Math.max(0, lastScrollYRef.current),
+          filterHidden: filterHiddenRef.current,
+        };
+        messagesScreenUiCache.set(currentUserId, snapshot);
+        if (!isExpoGoRuntime()) {
+          void saveFeedPosition(currentUserId, "messages_center", {
+            itemId: "conversation-list",
+            offsetY: snapshot.scrollY,
+            pageCursor: null,
+          }).catch((error) => {
+            console.warn(
+              "[1Go Offline] Messages scroll position could not be saved:",
+              error,
+            );
+          });
+        }
+      };
+    }, [currentUserId, filterBarHeight]),
+  );
+
   // The number beside the Messages title represents conversations, not
   // individual message rows: one unread person or room contributes one.
   // Archived (and personally deleted) conversations are deliberately excluded.
@@ -3715,8 +5419,9 @@ export default function MessagesScreen() {
     [joinedRooms, privateMessages, getConversationPreference],
   );
 
-  // Keep this as the aggregate number of unread messages. It is still used by
-  // the Unread filter label and must not be changed to a conversation count.
+  // This is the aggregate number of unread message rows, not the number of
+  // conversations. Archived/deleted conversations stay out of the active
+  // inbox totals; the separate title badge below is a conversation count.
   const totalUnread =
     joinedRooms.reduce((sum, room) => {
       const p = getConversationPreference("room", room.id);
@@ -3731,48 +5436,55 @@ export default function MessagesScreen() {
      NAVIGATION
   ========================================================== */
 
-  const markRoomRead = useCallback((roomId: string) => {
-    const readAt = new Date().toISOString();
-    roomReadAtCache.set(roomId, Date.now());
+  const markRoomRead = useCallback(
+    (roomId: string) => {
+      const selectedRoom = joinedRooms.find((room) => room.id === roomId);
+      if (selectedRoom && !selectedRoom.isMember) return;
+      const readAt = new Date().toISOString();
+      roomReadAtCache.set(roomId, Date.now());
 
-    setJoinedRooms((current) =>
-      current.map((room) =>
-        room.id === roomId
-          ? {
-              ...room,
-              unread: 0,
-              hasMention: (Array.isArray(room.highlightMessages)
-                ? room.highlightMessages
-                : []
-              ).some((item) => item?.kind === "mention"),
-            }
-          : room,
-      ),
-    );
+      setJoinedRooms((current) =>
+        current.map((room) =>
+          room.id === roomId
+            ? {
+                ...room,
+                unread: 0,
+                hasMention: (Array.isArray(room.highlightMessages)
+                  ? room.highlightMessages
+                  : []
+                ).some((item) => item?.kind === "mention"),
+              }
+            : room,
+        ),
+      );
 
-    const userId = userIdRef.current;
-    if (userId) {
-      void (supabase as any)
-        .from("room_members")
-        .update({ last_read_at: readAt })
-        .eq("room_id", roomId)
-        .eq("user_id", userId)
-        .then(
-          ({
-            error,
-          }: {
-            error: { code?: string; message?: string } | null;
-          }) => {
-            if (error && error.code !== "42703") {
-              console.warn(
-                "[1Go Messages] Could not persist room read state:",
-                error,
-              );
-            }
-          },
-        );
-    }
-  }, []);
+      const userId = userIdRef.current;
+      if (userId) {
+        void (supabase as any)
+          .from("room_members")
+          .update({ last_read_at: readAt })
+          .eq("room_id", roomId)
+          .eq("user_id", userId)
+          .or("status.is.null,status.in.(active,muted)")
+          .is("left_at", null)
+          .then(
+            ({
+              error,
+            }: {
+              error: { code?: string; message?: string } | null;
+            }) => {
+              if (error && error.code !== "42703") {
+                console.warn(
+                  "[1Go Messages] Could not persist room read state:",
+                  error,
+                );
+              }
+            },
+          );
+      }
+    },
+    [joinedRooms],
+  );
 
   const markPrivateRead = useCallback((chatId: string) => {
     privateReadAtCache.set(chatId, Date.now());
@@ -3819,8 +5531,17 @@ export default function MessagesScreen() {
         return;
       }
 
+      const selectedRoom = joinedRooms.find((room) => room.id === roomId);
+      if (selectedRoom && !selectedRoom.isMember) {
+        router.push({
+          pathname: "/(app)/room-info/[id]",
+          params: { id: roomId },
+        });
+        return;
+      }
+
       if (forwardPayload || shareRoomPayload) {
-        const selected = joinedRooms.find((room) => room.id === roomId);
+        const selected = selectedRoom;
         if (selected) {
           setSelectedForwardDestination({
             kind: "room",
@@ -3831,10 +5552,20 @@ export default function MessagesScreen() {
         return;
       }
 
+      // A room with an unread mention should open directly at that exact
+      // message. Room Chat validates the member's history window, loads only
+      // the target row when needed, and applies its existing short highlight.
+      const mentionTarget = selectedRoom?.highlightMessages?.find(
+        (item) => item.kind === "mention" && Boolean(item.messageId),
+      );
+
       markRoomRead(roomId);
       router.push({
         pathname: "/(app)/room-chat/[id]",
-        params: { id: roomId },
+        params: {
+          id: roomId,
+          ...(mentionTarget ? { messageId: mentionTarget.messageId } : {}),
+        },
       });
     },
     [
@@ -3873,14 +5604,45 @@ export default function MessagesScreen() {
         return;
       }
 
+      const conversation = privateMessages.find((item) => item.id === chatId);
+      const viewerId = currentUserId ?? userIdRef.current ?? "";
+      if (viewerId) {
+        messagesScreenUiCache.set(viewerId, {
+          activeTab,
+          conversationFilter,
+          searchQuery,
+          scrollY: Math.max(0, lastScrollYRef.current),
+          filterHidden: filterHiddenRef.current,
+        });
+      }
       markPrivateRead(chatId);
-      router.push({ pathname: "/(app)/chat/[id]", params: { id: chatId } });
+      // The Messages row already knows the conversation identity. Pass it with
+      // navigation so the chat can render its header immediately, without
+      // waiting for a metadata/profile lookup after the tap.
+      router.push({
+        pathname: "/(app)/chat/[id]",
+        params: {
+          id: chatId,
+          userId: viewerId,
+          peerId: conversation?.otherUserId ?? "",
+          peerName: conversation?.name ?? "1Go User",
+          peerUsername: conversation?.username ?? "",
+          peerPhoto: conversation?.profilePhotoUrl ?? "",
+          chatName: conversation?.chatName ?? "",
+          chatCreatedAt: conversation?.chatCreatedAt ?? "",
+          hasMessages: conversation?.hasLatestMessage ? "1" : "0",
+        },
+      });
     },
     [
       forwardPayload,
       shareRoomPayload,
       markPrivateRead,
       privateMessages,
+      currentUserId,
+      activeTab,
+      conversationFilter,
+      searchQuery,
       selectedConversations.size,
       toggleSelection,
     ],
@@ -3899,6 +5661,116 @@ export default function MessagesScreen() {
   const selectionContainsOnlyRooms =
     selectedEntries.length > 0 &&
     selectedEntries.every((entry) => entry.kind === "room");
+  const selectionContainsOnlyActiveRooms =
+    selectionContainsOnlyRooms &&
+    selectedEntries.every(
+      (entry) =>
+        joinedRooms.find((room) => room.id === entry.id)?.isMember === true,
+    );
+
+  const openClearChat = useCallback(() => {
+    if (!selectionContainsOnlyRooms) return;
+    setClearChatMode("all");
+    setClearBeforeDate(toLocalDateInputValue());
+    setClearChatVisible(true);
+  }, [selectionContainsOnlyRooms]);
+
+  const clearSelectedRoomChats = useCallback(async () => {
+    const userId = userIdRef.current;
+    const roomIds = selectedEntries
+      .filter((entry) => entry.kind === "room")
+      .map((entry) => entry.id);
+    if (!userId || roomIds.length === 0 || clearChatBusy) return;
+
+    let cutoffDate = new Date();
+    if (clearChatMode === "before") {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(clearBeforeDate)) {
+        Alert.alert("Date required", "Enter a date in YYYY-MM-DD format.");
+        return;
+      }
+      const parsed = new Date(`${clearBeforeDate}T00:00:00`);
+      if (
+        Number.isNaN(parsed.getTime()) ||
+        toLocalDateInputValue(parsed) !== clearBeforeDate
+      ) {
+        Alert.alert(
+          "Invalid date",
+          "Enter a real calendar date in YYYY-MM-DD format.",
+        );
+        return;
+      }
+      if (parsed.getTime() > Date.now()) {
+        Alert.alert("Invalid date", "Choose today or an earlier date.");
+        return;
+      }
+      cutoffDate = parsed;
+    }
+
+    try {
+      setClearChatBusy(true);
+      const cutoffIso = cutoffDate.toISOString();
+      const results = await Promise.all(
+        roomIds.map((roomId) =>
+          (supabase as any).rpc("clear_room_chat_for_me", {
+            p_room_id: roomId,
+            p_cleared_before: cutoffIso,
+          }),
+        ),
+      );
+      const failed = results.find((result: any) => result?.error);
+      if (failed?.error) throw failed.error;
+
+      setJoinedRooms((current) =>
+        current.map((room) => {
+          if (!roomIds.includes(room.id)) return room;
+          const latestWasCleared =
+            clearChatMode === "all" || room.lastActivity < cutoffDate.getTime();
+          return {
+            ...room,
+            preview: latestWasCleared
+              ? room.isMember
+                ? "Chat cleared for you"
+                : "You left this room"
+              : room.preview,
+            lastActivity: latestWasCleared
+              ? cutoffDate.getTime()
+              : room.lastActivity,
+            messageCount: clearChatMode === "all" ? 0 : room.messageCount,
+            unread: latestWasCleared ? 0 : room.unread,
+            hasMention: latestWasCleared ? false : room.hasMention,
+            hasReply: latestWasCleared ? false : room.hasReply,
+            highlightCount: latestWasCleared ? 0 : room.highlightCount,
+            highlightMessages: latestWasCleared ? [] : room.highlightMessages,
+            lastMessageIsOwn: latestWasCleared ? false : room.lastMessageIsOwn,
+            lastMessageStatus: latestWasCleared ? null : room.lastMessageStatus,
+          };
+        }),
+      );
+      setClearChatVisible(false);
+      exitSelection();
+      void loadData("background");
+      Alert.alert(
+        "Chat cleared",
+        clearChatMode === "all"
+          ? "These messages are now hidden only from your account. Other room members are not affected. New messages will still appear."
+          : `Messages before ${clearBeforeDate} are now hidden only from your account. Other room members are not affected.`,
+      );
+    } catch (error: any) {
+      Alert.alert(
+        "Could not clear chat",
+        error?.message || "Please try again.",
+      );
+    } finally {
+      setClearChatBusy(false);
+    }
+  }, [
+    clearBeforeDate,
+    clearChatBusy,
+    clearChatMode,
+    exitSelection,
+    loadData,
+    selectedEntries,
+  ]);
 
   const applySelectionPreference = useCallback(
     async (
@@ -3973,7 +5845,7 @@ export default function MessagesScreen() {
   }, [applySelectionPreference]);
 
   const leaveSelectedRooms = useCallback(() => {
-    if (!selectionContainsOnlyRooms) return;
+    if (!selectionContainsOnlyActiveRooms) return;
     Alert.alert(
       selectedEntries.length === 1 ? "Leave room?" : "Leave rooms?",
       "You will leave the selected rooms.",
@@ -3988,7 +5860,7 @@ export default function MessagesScreen() {
         },
       ],
     );
-  }, [leaveRooms, selectedEntries, selectionContainsOnlyRooms]);
+  }, [leaveRooms, selectedEntries, selectionContainsOnlyActiveRooms]);
 
   const handleConversationListScroll = useCallback(
     (event: any) => {
@@ -4023,6 +5895,16 @@ export default function MessagesScreen() {
       }
 
       lastScrollYRef.current = y;
+      if (currentUserId) {
+        const previousUi = messagesScreenUiCache.get(currentUserId);
+        messagesScreenUiCache.set(currentUserId, {
+          activeTab: activeTabRef.current,
+          conversationFilter,
+          searchQuery,
+          scrollY: y,
+          filterHidden: filterHiddenRef.current,
+        });
+      }
 
       if (
         currentUserId &&
@@ -4042,7 +5924,7 @@ export default function MessagesScreen() {
         });
       }
     },
-    [filterBarHeight, currentUserId],
+    [filterBarHeight, currentUserId, conversationFilter, searchQuery],
   );
 
   /* ==========================================================
@@ -4053,6 +5935,7 @@ export default function MessagesScreen() {
     setForwardPayload(null);
     setShareRoomPayload(null);
     setSelectedForwardDestination(null);
+    setForwardCommentary("");
     router.replace("/(app)/(tabs)/messages");
   }, []);
 
@@ -4101,7 +5984,7 @@ export default function MessagesScreen() {
       setShareRoomPayload(null);
       setSelectedForwardDestination(null);
       router.replace("/(app)/(tabs)/messages");
-      void loadData("background");
+      void syncPrivateInboxChangesRef.current?.(userId);
     } catch (error: any) {
       setForwarding(false);
       Alert.alert(
@@ -4109,7 +5992,7 @@ export default function MessagesScreen() {
         error?.message || "The room could not be shared.",
       );
     }
-  }, [forwarding, loadData, selectedForwardDestination, shareRoomPayload]);
+  }, [forwarding, selectedForwardDestination, shareRoomPayload]);
 
   const copyForwardedMedia = useCallback(
     async (
@@ -4248,6 +6131,26 @@ export default function MessagesScreen() {
       const isSharedPost =
         forwardPayload.messageType === "post" ||
         originalBody.startsWith(sharedPostPrefix);
+      let sharedPostBody = originalBody;
+      const optionalCommentary = forwardCommentary.trim().slice(0, 500);
+      if (
+        isSharedPost &&
+        optionalCommentary &&
+        originalBody.startsWith(sharedPostPrefix)
+      ) {
+        try {
+          const sharedSnapshot = JSON.parse(
+            originalBody.slice(sharedPostPrefix.length),
+          );
+          sharedPostBody = `${sharedPostPrefix}${JSON.stringify({
+            ...sharedSnapshot,
+            commentary: optionalCommentary,
+          })}`;
+        } catch {
+          // Keep the original embedded post untouched if an older payload is malformed.
+          sharedPostBody = originalBody;
+        }
+      }
       const decodedSource = isSharedPost
         ? {
             body: originalBody,
@@ -4261,7 +6164,7 @@ export default function MessagesScreen() {
           }
         : decodeMessageBody(originalBody);
       const visibleBody = isSharedPost
-        ? originalBody
+        ? sharedPostBody
         : (decodedSource.body ?? originalBody);
       const sourceMeta = forwardPayload.messageMeta || {};
       const sourceMetaPayload = isRecord(sourceMeta.payload)
@@ -4374,7 +6277,7 @@ export default function MessagesScreen() {
         if (isSharedPost) {
           try {
             const snapshot = JSON.parse(
-              originalBody.slice(sharedPostPrefix.length),
+              sharedPostBody.slice(sharedPostPrefix.length),
             );
             messageBody = `${sharedPostPrefix}${JSON.stringify({ ...snapshot, forwardedFrom: sourceIdentity, ...(forwardedVia ? { forwardedVia } : {}) })}`;
           } catch {
@@ -4436,7 +6339,7 @@ export default function MessagesScreen() {
         if (isSharedPost) {
           try {
             const snapshot = JSON.parse(
-              originalBody.slice(sharedPostPrefix.length),
+              sharedPostBody.slice(sharedPostPrefix.length),
             );
             messageBody = `${sharedPostPrefix}${JSON.stringify({ ...snapshot, forwardedFrom: sourceIdentity, ...(forwardedVia ? { forwardedVia } : {}) })}`;
           } catch {
@@ -4484,14 +6387,15 @@ export default function MessagesScreen() {
       }
 
       Alert.alert(
-        "Message forwarded",
+        isSharedPost ? "Post shared" : "Message forwarded",
         `Sent to ${selectedForwardDestination.label}.`,
       );
       setForwarding(false);
       setForwardPayload(null);
+      setForwardCommentary("");
       setSelectedForwardDestination(null);
       router.replace("/(app)/(tabs)/messages");
-      void loadData("background");
+      void syncPrivateInboxChangesRef.current?.(userId);
     } catch (error: any) {
       setForwarding(false);
       Alert.alert(
@@ -4502,8 +6406,8 @@ export default function MessagesScreen() {
   }, [
     copyForwardedMedia,
     forwardPayload,
+    forwardCommentary,
     forwarding,
-    loadData,
     router,
     selectedForwardDestination,
   ]);
@@ -4512,48 +6416,8 @@ export default function MessagesScreen() {
      LOADING
   ========================================================== */
 
-  if (isLoading) {
-    return (
-      <SafeAreaView
-        edges={["top"]}
-        style={[
-          styles.safeArea,
-          {
-            backgroundColor: colors.background,
-          },
-        ]}
-      >
-        <View style={styles.loadingState}>
-          <Ionicons
-            name="chatbubbles-outline"
-            size={30}
-            color={colors.primary}
-          />
-
-          <Text
-            style={[
-              styles.loadingTitle,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          >
-            Loading your conversations
-          </Text>
-
-          <Text
-            style={[
-              styles.loadingDescription,
-              {
-                color: colors.textSecondary,
-              },
-            ]}
-          >
-            Checking your rooms and messages…
-          </Text>
-        </View>
-      </SafeAreaView>
-    );
+  if (messagesStateUserId !== currentUserId) {
+    return null;
   }
 
   /* ==========================================================
@@ -4609,88 +6473,152 @@ export default function MessagesScreen() {
             ) : null}
           </View>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`${unreadNotificationCount} unread notifications`}
-            hitSlop={8}
-            onPress={() => router.push("/(app)/notification" as any)}
+          <View style={styles.headerActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                isSearchExpanded
+                  ? "Close conversation search"
+                  : "Search conversations"
+              }
+              accessibilityState={{ expanded: isSearchExpanded }}
+              hitSlop={8}
+              onPress={isSearchExpanded ? closeSearch : openSearch}
+              style={[
+                styles.notificationButton,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <Ionicons
+                name="search-outline"
+                size={24}
+                color={colors.textPrimary}
+              />
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${unreadNotificationCount} unread notifications`}
+              hitSlop={8}
+              onPress={() => router.push("/(app)/notification" as any)}
+              style={[
+                styles.notificationButton,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <Ionicons
+                name="notifications-outline"
+                size={25}
+                color={colors.textPrimary}
+              />
+              {unreadNotificationCount > 0 ? (
+                <View style={styles.notificationBadge}>
+                  <Text style={styles.notificationBadgeText}>
+                    {unreadNotificationCount > 99
+                      ? "99+"
+                      : unreadNotificationCount}
+                  </Text>
+                </View>
+              ) : null}
+            </Pressable>
+          </View>
+        </View>
+
+        {/* SEARCH DROPDOWN: overlays the conversation area instead of
+            reserving permanent vertical space beneath the header. */}
+        <Animated.View
+          pointerEvents={isSearchExpanded ? "auto" : "none"}
+          style={[
+            styles.searchDropdown,
+            {
+              left: horizontalPadding,
+              right: horizontalPadding,
+              opacity: searchDropdownAnimation,
+              transform: [
+                {
+                  translateY: searchDropdownAnimation.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [-12, 0],
+                  }),
+                },
+                {
+                  scaleY: searchDropdownAnimation.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.96, 1],
+                  }),
+                },
+              ],
+            },
+          ]}
+        >
+          <View
             style={[
-              styles.notificationButton,
+              styles.searchContainer,
               {
-                backgroundColor: colors.surface,
+                backgroundColor: isDark
+                  ? colors.surface
+                  : colors.disabledBackground,
                 borderColor: colors.border,
+                shadowColor: "#000000",
               },
             ]}
           >
             <Ionicons
-              name="notifications-outline"
-              size={25}
-              color={colors.textPrimary}
+              name="search-outline"
+              size={21}
+              color={colors.textSecondary}
             />
-            {unreadNotificationCount > 0 ? (
-              <View style={styles.notificationBadge}>
-                <Text style={styles.notificationBadgeText}>
-                  {unreadNotificationCount > 99
-                    ? "99+"
-                    : unreadNotificationCount}
-                </Text>
-              </View>
-            ) : null}
-          </Pressable>
-        </View>
 
-        {/* SEARCH */}
+            <TextInput
+              ref={searchInputRef}
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              placeholder="Search conversations"
+              placeholderTextColor={colors.disabledText}
+              returnKeyType="search"
+              autoCorrect={false}
+              autoCapitalize="none"
+              style={[
+                styles.searchInput,
+                {
+                  color: colors.textPrimary,
+                },
+              ]}
+            />
 
-        <View
-          style={[
-            styles.searchContainer,
-            {
-              marginHorizontal: horizontalPadding,
-              backgroundColor: isDark
-                ? colors.surface
-                : colors.disabledBackground,
-              borderColor: colors.border,
-            },
-          ]}
-        >
-          <Ionicons
-            name="search-outline"
-            size={21}
-            color={colors.textSecondary}
-          />
+            {searchQuery.length > 0 && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear search"
+                hitSlop={8}
+                onPress={() => setSearchQuery("")}
+                style={styles.clearButton}
+              >
+                <Ionicons
+                  name="close-circle"
+                  size={18}
+                  color={colors.textSecondary}
+                />
+              </Pressable>
+            )}
 
-          <TextInput
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            placeholder="Search conversations"
-            placeholderTextColor={colors.disabledText}
-            returnKeyType="search"
-            autoCorrect={false}
-            autoCapitalize="none"
-            style={[
-              styles.searchInput,
-              {
-                color: colors.textPrimary,
-              },
-            ]}
-          />
-
-          {searchQuery.length > 0 && (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Clear search"
-              hitSlop={8}
-              onPress={() => setSearchQuery("")}
-              style={styles.clearButton}
+              accessibilityLabel="Cancel search"
+              hitSlop={10}
+              onPress={closeSearch}
+              style={styles.searchCancelButton}
             >
-              <Ionicons
-                name="close-circle"
-                size={18}
-                color={colors.textSecondary}
-              />
+              <Ionicons name="close" size={20} color={colors.textSecondary} />
             </Pressable>
-          )}
-        </View>
+          </View>
+        </Animated.View>
 
         <View style={styles.swipeArea}>
           <View
@@ -4742,14 +6670,6 @@ export default function MessagesScreen() {
                     inputRange: [0, 44],
                     outputRange: [0, 1],
                   }),
-                  transform: [
-                    {
-                      translateY: filterBarHeight.interpolate({
-                        inputRange: [0, 44],
-                        outputRange: [-10, 0],
-                      }),
-                    },
-                  ],
                 },
               ]}
             >
@@ -4849,6 +6769,8 @@ export default function MessagesScreen() {
                   />
                 </Pressable>
                 <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Remove selected conversations from Messages"
                   onPress={deleteSelection}
                   disabled={selectionBusy}
                   style={styles.selectionAction}
@@ -4863,6 +6785,27 @@ export default function MessagesScreen() {
                 </Pressable>
                 {selectionContainsOnlyRooms ? (
                   <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear selected room chats for me"
+                    onPress={openClearChat}
+                    disabled={selectionBusy || clearChatBusy}
+                    style={styles.selectionAction}
+                  >
+                    <Ionicons
+                      name="chatbox-ellipses-outline"
+                      size={20}
+                      color={
+                        selectionBusy || clearChatBusy
+                          ? colors.textSecondary
+                          : colors.textPrimary
+                      }
+                    />
+                  </Pressable>
+                ) : null}
+                {selectionContainsOnlyActiveRooms ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Leave selected rooms"
                     onPress={leaveSelectedRooms}
                     disabled={selectionBusy}
                     style={styles.selectionAction}
@@ -4909,7 +6852,11 @@ export default function MessagesScreen() {
                     },
                   ]}
                 >
-                  {shareRoomPayload ? "Share room" : "Forward message"}
+                  {shareRoomPayload
+                    ? "Share room"
+                    : isSharedPostForwardPayload(forwardPayload)
+                      ? "Share post"
+                      : "Forward message"}
                 </Text>
 
                 <Text
@@ -4925,7 +6872,9 @@ export default function MessagesScreen() {
                     ? `Selected: ${selectedForwardDestination.label}`
                     : shareRoomPayload
                       ? "Choose a room or conversation"
-                      : "Select a room or conversation"}
+                      : isSharedPostForwardPayload(forwardPayload)
+                        ? "Share the original post as an embedded card"
+                        : "Select a room or conversation"}
                 </Text>
               </View>
 
@@ -4950,7 +6899,8 @@ export default function MessagesScreen() {
                   name={
                     forwarding
                       ? "hourglass-outline"
-                      : shareRoomPayload
+                      : shareRoomPayload ||
+                          isSharedPostForwardPayload(forwardPayload)
                         ? "share-social-outline"
                         : "arrow-forward"
                   }
@@ -4965,11 +6915,46 @@ export default function MessagesScreen() {
             </View>
           ) : null}
 
+          {isSharedPostForwardPayload(forwardPayload) ? (
+            <View
+              style={{
+                marginHorizontal: horizontalPadding,
+                marginTop: 8,
+                marginBottom: 4,
+                paddingHorizontal: 11,
+                paddingVertical: 5,
+                borderRadius: 12,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: colors.border,
+                backgroundColor: colors.surface,
+              }}
+            >
+              <TextInput
+                value={forwardCommentary}
+                onChangeText={setForwardCommentary}
+                placeholder="Add a comment (optional)"
+                placeholderTextColor={colors.textSecondary}
+                multiline
+                maxLength={500}
+                textAlignVertical="top"
+                style={{
+                  color: colors.textPrimary,
+                  fontSize: 13,
+                  lineHeight: 18,
+                  minHeight: 34,
+                  maxHeight: 88,
+                  paddingVertical: 5,
+                }}
+              />
+            </View>
+          ) : null}
+
           {/* CONTENT */}
 
           <ScrollView
             ref={scrollRef}
             style={styles.scrollView}
+            onContentSizeChange={restorePendingMessagesScroll}
             contentContainerStyle={[
               styles.listContent,
               {
@@ -4989,7 +6974,9 @@ export default function MessagesScreen() {
               />
             }
           >
-            {query && !hasSearchResults ? (
+            {isLoading && combinedConversations.length === 0 ? (
+              <MessagesListLoadingPlaceholder colors={colors} />
+            ) : query && !hasSearchResults ? (
               <SearchEmptyState
                 colors={colors}
                 query={searchQuery}
@@ -5003,6 +6990,7 @@ export default function MessagesScreen() {
                     room={item.room}
                     colors={colors}
                     draftPreview={draftPreviews[`room:${item.room.id}`]}
+                    typingPreview={typingPreviews[`room:${item.room.id}`]}
                     forwardSelected={
                       selectedForwardDestination?.kind === "room" &&
                       selectedForwardDestination.id === item.room.id
@@ -5022,6 +7010,7 @@ export default function MessagesScreen() {
                     message={item.message}
                     colors={colors}
                     draftPreview={draftPreviews[`message:${item.message.id}`]}
+                    typingPreview={typingPreviews[`message:${item.message.id}`]}
                     forwardSelected={
                       selectedForwardDestination?.kind === "message" &&
                       selectedForwardDestination.id === item.message.id
@@ -5071,6 +7060,222 @@ export default function MessagesScreen() {
               />
             ) : null}
           </ScrollView>
+
+          <Modal
+            visible={clearChatVisible}
+            transparent
+            animationType="fade"
+            onRequestClose={() => setClearChatVisible(false)}
+          >
+            <View style={styles.clearChatModalRoot}>
+              <Pressable
+                style={styles.clearChatBackdrop}
+                onPress={() => setClearChatVisible(false)}
+              />
+              <View
+                style={[
+                  styles.clearChatSheet,
+                  {
+                    backgroundColor: colors.surface,
+                    borderColor: colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.clearChatHeader}>
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={[
+                        styles.clearChatTitle,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Clear chat for me
+                    </Text>
+                    <Text
+                      style={[
+                        styles.clearChatSubtitle,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      Other room members will keep their messages.
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => setClearChatVisible(false)}
+                    hitSlop={10}
+                  >
+                    <Ionicons
+                      name="close"
+                      size={23}
+                      color={colors.textSecondary}
+                    />
+                  </Pressable>
+                </View>
+                <Pressable
+                  onPress={() => setClearChatMode("all")}
+                  style={[
+                    styles.clearChatChoice,
+                    {
+                      borderColor:
+                        clearChatMode === "all"
+                          ? colors.primary
+                          : colors.border,
+                      backgroundColor:
+                        clearChatMode === "all"
+                          ? colors.disabledBackground
+                          : colors.background,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name={
+                      clearChatMode === "all"
+                        ? "radio-button-on"
+                        : "radio-button-off"
+                    }
+                    size={19}
+                    color={
+                      clearChatMode === "all"
+                        ? colors.primary
+                        : colors.textSecondary
+                    }
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={[
+                        styles.clearChatChoiceTitle,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Clear all messages
+                    </Text>
+                    <Text
+                      style={[
+                        styles.clearChatChoiceHint,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      New messages will appear after the clear.
+                    </Text>
+                  </View>
+                </Pressable>
+                <Pressable
+                  onPress={() => setClearChatMode("before")}
+                  style={[
+                    styles.clearChatChoice,
+                    {
+                      borderColor:
+                        clearChatMode === "before"
+                          ? colors.primary
+                          : colors.border,
+                      backgroundColor:
+                        clearChatMode === "before"
+                          ? colors.disabledBackground
+                          : colors.background,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name={
+                      clearChatMode === "before"
+                        ? "radio-button-on"
+                        : "radio-button-off"
+                    }
+                    size={19}
+                    color={
+                      clearChatMode === "before"
+                        ? colors.primary
+                        : colors.textSecondary
+                    }
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={[
+                        styles.clearChatChoiceTitle,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Clear messages before a date
+                    </Text>
+                    <Text
+                      style={[
+                        styles.clearChatChoiceHint,
+                        { color: colors.textSecondary },
+                      ]}
+                    >
+                      Messages on and after the chosen date remain visible.
+                    </Text>
+                  </View>
+                </Pressable>
+                {clearChatMode === "before" ? (
+                  <>
+                    <Text
+                      style={[
+                        styles.clearChatDateLabel,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Keep messages from
+                    </Text>
+                    <TextInput
+                      value={clearBeforeDate}
+                      onChangeText={setClearBeforeDate}
+                      placeholder="YYYY-MM-DD"
+                      placeholderTextColor={colors.textSecondary}
+                      autoCapitalize="none"
+                      keyboardType="numbers-and-punctuation"
+                      maxLength={10}
+                      style={[
+                        styles.clearChatDateInput,
+                        {
+                          color: colors.textPrimary,
+                          backgroundColor: colors.background,
+                          borderColor: colors.border,
+                        },
+                      ]}
+                    />
+                  </>
+                ) : null}
+                <View style={styles.clearChatActions}>
+                  <Pressable
+                    onPress={() => setClearChatVisible(false)}
+                    style={[
+                      styles.clearChatCancel,
+                      { borderColor: colors.border },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.clearChatCancelText,
+                        { color: colors.textPrimary },
+                      ]}
+                    >
+                      Cancel
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    disabled={clearChatBusy}
+                    onPress={() => void clearSelectedRoomChats()}
+                    style={[
+                      styles.clearChatConfirm,
+                      {
+                        backgroundColor: colors.primary,
+                        opacity: clearChatBusy ? 0.65 : 1,
+                      },
+                    ]}
+                  >
+                    {clearChatBusy ? (
+                      <ActivityIndicator color="#FFFFFF" />
+                    ) : (
+                      <Text style={styles.clearChatConfirmText}>
+                        Clear chat
+                      </Text>
+                    )}
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          </Modal>
         </View>
       </View>
     </SafeAreaView>
@@ -5196,6 +7401,7 @@ function RoomConversationRow({
   room,
   colors,
   draftPreview,
+  typingPreview,
   onPress,
   onLongPress,
   forwardMode,
@@ -5207,6 +7413,7 @@ function RoomConversationRow({
   room: RoomConversation;
   colors: ThemeColors;
   draftPreview?: string;
+  typingPreview?: string;
   onPress: () => void;
   forwardMode: boolean;
   forwardSelected: boolean;
@@ -5223,7 +7430,9 @@ function RoomConversationRow({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Open ${room.name}`}
+      accessibilityLabel={
+        room.isMember ? `Open ${room.name}` : `Rejoin ${room.name}`
+      }
       onPress={onPress}
       onLongPress={forwardMode ? undefined : onLongPress}
       delayLongPress={380}
@@ -5287,7 +7496,9 @@ function RoomConversationRow({
         </View>
 
         <View style={styles.roomPreviewRow}>
-          {room.lastMessageIsOwn && !draftPreview?.trim() ? (
+          {room.lastMessageIsOwn &&
+          !draftPreview?.trim() &&
+          !typingPreview?.trim() ? (
             <MessageStatus status={room.lastMessageStatus} colors={colors} />
           ) : null}
 
@@ -5296,18 +7507,32 @@ function RoomConversationRow({
             style={[
               styles.roomPreview,
               {
-                color: unread ? colors.textPrimary : colors.textSecondary,
-                fontWeight: unread ? "700" : "500",
+                color:
+                  typingPreview?.trim() && !draftPreview?.trim()
+                    ? colors.online
+                    : unread
+                      ? colors.textPrimary
+                      : colors.textSecondary,
+                fontWeight:
+                  typingPreview?.trim() && !draftPreview?.trim()
+                    ? "700"
+                    : unread
+                      ? "700"
+                      : "500",
               },
             ]}
           >
-            {draftPreview?.trim() ? (
+            {!room.isMember ? (
+              "You left this room · Tap to rejoin"
+            ) : draftPreview?.trim() ? (
               <>
                 <Text style={{ color: colors.primary, fontWeight: "800" }}>
                   Draft:{" "}
                 </Text>
                 {truncatePreview(draftPreview, 54)}
               </>
+            ) : typingPreview?.trim() ? (
+              typingPreview
             ) : (
               room.preview
             )}
@@ -5333,7 +7558,18 @@ function RoomConversationRow({
             </Text>
           </View>
 
-          {isLive ? (
+          <View style={styles.roomMetaItem}>
+            <View
+              style={[styles.onlineMetaDot, { backgroundColor: colors.online }]}
+            />
+            <Text
+              style={[styles.roomMetaText, { color: colors.textSecondary }]}
+            >
+              {room.onlinePeople} online
+            </Text>
+          </View>
+
+          {isLive && room.isMember ? (
             <View style={styles.liveMeta}>
               <View
                 style={[
@@ -5491,6 +7727,7 @@ function PrivateMessageRow({
   message,
   colors,
   draftPreview,
+  typingPreview,
   onPress,
   onLongPress,
   forwardMode,
@@ -5502,6 +7739,7 @@ function PrivateMessageRow({
   message: PrivateConversation;
   colors: ThemeColors;
   draftPreview?: string;
+  typingPreview?: string;
   onPress: () => void;
   forwardMode: boolean;
   forwardSelected: boolean;
@@ -5601,7 +7839,9 @@ function PrivateMessageRow({
         </View>
 
         <View style={styles.privatePreviewRow}>
-          {message.lastMessageIsOwn && !draftPreview?.trim() ? (
+          {message.lastMessageIsOwn &&
+          !draftPreview?.trim() &&
+          !typingPreview?.trim() ? (
             <MessageStatus status={message.lastMessageStatus} colors={colors} />
           ) : null}
 
@@ -5610,8 +7850,18 @@ function PrivateMessageRow({
             style={[
               styles.privatePreview,
               {
-                color: unread ? colors.textPrimary : colors.textSecondary,
-                fontWeight: unread ? "700" : "500",
+                color:
+                  typingPreview?.trim() && !draftPreview?.trim()
+                    ? colors.online
+                    : unread
+                      ? colors.textPrimary
+                      : colors.textSecondary,
+                fontWeight:
+                  typingPreview?.trim() && !draftPreview?.trim()
+                    ? "700"
+                    : unread
+                      ? "700"
+                      : "500",
               },
             ]}
           >
@@ -5622,6 +7872,8 @@ function PrivateMessageRow({
                 </Text>
                 {truncatePreview(draftPreview, 54)}
               </>
+            ) : typingPreview?.trim() ? (
+              typingPreview
             ) : (
               message.preview
             )}
@@ -5669,6 +7921,66 @@ function PrivateMessageRow({
 /* ============================================================
    EMPTY STATES
 ============================================================ */
+
+function MessagesListLoadingPlaceholder({ colors }: { colors: ThemeColors }) {
+  return (
+    <View
+      accessibilityLabel="Restoring conversations"
+      style={{ paddingTop: 4 }}
+    >
+      {Array.from({ length: 5 }, (_, index) => (
+        <View
+          key={`messages-placeholder-${index}`}
+          style={{
+            minHeight: 76,
+            flexDirection: "row",
+            alignItems: "center",
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: colors.divider,
+            gap: 13,
+          }}
+        >
+          <View
+            style={{
+              width: 48,
+              height: 48,
+              borderRadius: 24,
+              backgroundColor: colors.disabledBackground,
+            }}
+          />
+          <View style={{ flex: 1, gap: 9 }}>
+            <View
+              style={{
+                width: `${54 + (index % 3) * 9}%`,
+                height: 11,
+                borderRadius: 6,
+                backgroundColor: colors.disabledBackground,
+              }}
+            />
+            <View
+              style={{
+                width: `${70 + (index % 2) * 8}%`,
+                height: 9,
+                borderRadius: 5,
+                backgroundColor: colors.disabledBackground,
+                opacity: 0.72,
+              }}
+            />
+          </View>
+          <View
+            style={{
+              width: 34,
+              height: 8,
+              borderRadius: 5,
+              backgroundColor: colors.disabledBackground,
+              opacity: 0.72,
+            }}
+          />
+        </View>
+      ))}
+    </View>
+  );
+}
 
 function EmptyMessageHub({
   colors,
@@ -5734,102 +8046,6 @@ function EmptyMessageHub({
           refreshing={refreshingSuggestions}
         />
       )}
-    </View>
-  );
-}
-
-function EmptyRoomsState({
-  colors,
-  unreadFilter,
-}: {
-  colors: ThemeColors;
-  unreadFilter: boolean;
-}) {
-  return (
-    <View style={styles.smallEmptyState}>
-      <View
-        style={[
-          styles.smallEmptyIcon,
-          {
-            backgroundColor: colors.disabledBackground,
-          },
-        ]}
-      >
-        <Ionicons name="radio-outline" size={24} color={colors.primary} />
-      </View>
-
-      <Text
-        style={[
-          styles.smallEmptyTitle,
-          {
-            color: colors.textPrimary,
-          },
-        ]}
-      >
-        {unreadFilter ? "No unread rooms" : "You haven't joined a room yet"}
-      </Text>
-
-      <Text
-        style={[
-          styles.smallEmptyDescription,
-          {
-            color: colors.textSecondary,
-          },
-        ]}
-      >
-        {unreadFilter
-          ? "You are all caught up in your rooms."
-          : "Explore the rooms below and join a conversation that interests you."}
-      </Text>
-    </View>
-  );
-}
-
-function EmptyPrivateMessagesState({
-  colors,
-  unreadFilter,
-}: {
-  colors: ThemeColors;
-  unreadFilter: boolean;
-}) {
-  return (
-    <View style={styles.smallEmptyState}>
-      <View
-        style={[
-          styles.smallEmptyIcon,
-          {
-            backgroundColor: colors.disabledBackground,
-          },
-        ]}
-      >
-        <Ionicons name="chatbubble-outline" size={24} color={colors.primary} />
-      </View>
-
-      <Text
-        style={[
-          styles.smallEmptyTitle,
-          {
-            color: colors.textPrimary,
-          },
-        ]}
-      >
-        {unreadFilter
-          ? "No unread private messages"
-          : "No private messages yet"}
-      </Text>
-
-      <Text
-        style={[
-          styles.smallEmptyDescription,
-          {
-            color: colors.textSecondary,
-          },
-        ]}
-      >
-        {unreadFilter
-          ? "You are all caught up."
-          : "Messages with people you connect with will appear here."}
-      </Text>
     </View>
   );
 }
@@ -6243,6 +8459,12 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
   },
 
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+
   notificationButton: {
     width: 42,
     height: 42,
@@ -6303,6 +8525,13 @@ const styles = StyleSheet.create({
     fontWeight: "900",
   },
 
+  searchDropdown: {
+    position: "absolute",
+    top: 64,
+    zIndex: 100,
+    elevation: 14,
+  },
+
   searchContainer: {
     height: 48,
     borderRadius: 24,
@@ -6310,7 +8539,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 15,
-    marginBottom: 9,
+    shadowOffset: { width: 0, height: 5 },
+    shadowOpacity: 0.14,
+    shadowRadius: 10,
   },
 
   searchInput: {
@@ -6330,8 +8561,18 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
 
+  searchCancelButton: {
+    width: 28,
+    height: 28,
+    alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 3,
+  },
+
   swipeArea: {
     flex: 1,
+    minHeight: 0,
+    overflow: "hidden",
   },
 
   tabsContainer: {
@@ -6380,6 +8621,9 @@ const styles = StyleSheet.create({
 
   filterBarWrap: {
     overflow: "hidden",
+    flexShrink: 0,
+    zIndex: 5,
+    elevation: 5,
   },
 
   filterBar: {
@@ -6424,6 +8668,69 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 2,
   },
+  clearChatModalRoot: {
+    flex: 1,
+    justifyContent: "center",
+    paddingHorizontal: 22,
+  },
+  clearChatBackdrop: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "rgba(0,0,0,0.5)",
+  },
+  clearChatSheet: {
+    width: "100%",
+    borderWidth: 1,
+    borderRadius: 20,
+    padding: 18,
+    gap: 12,
+  },
+  clearChatHeader: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 12,
+    marginBottom: 3,
+  },
+  clearChatTitle: { fontSize: 18, fontWeight: "800" },
+  clearChatSubtitle: { fontSize: 12, lineHeight: 17, marginTop: 4 },
+  clearChatChoice: {
+    minHeight: 64,
+    borderWidth: 1,
+    borderRadius: 13,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  clearChatChoiceTitle: { fontSize: 13, fontWeight: "700" },
+  clearChatChoiceHint: { fontSize: 11, lineHeight: 15, marginTop: 3 },
+  clearChatDateLabel: { fontSize: 12, fontWeight: "700", marginTop: 2 },
+  clearChatDateInput: {
+    minHeight: 44,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    fontSize: 14,
+  },
+  clearChatActions: { flexDirection: "row", gap: 10, marginTop: 4 },
+  clearChatCancel: {
+    flex: 1,
+    minHeight: 44,
+    borderWidth: 1,
+    borderRadius: 11,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  clearChatCancelText: { fontSize: 13, fontWeight: "700" },
+  clearChatConfirm: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: 11,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  clearChatConfirmText: { color: "#FFFFFF", fontSize: 13, fontWeight: "800" },
+  onlineMetaDot: { width: 6, height: 6, borderRadius: 3 },
 
   selectionAction: {
     width: 36,
@@ -6479,10 +8786,12 @@ const styles = StyleSheet.create({
 
   scrollView: {
     flex: 1,
+    minHeight: 0,
+    zIndex: 0,
   },
 
   listContent: {
-    paddingTop: 8,
+    paddingTop: 10,
   },
 
   roomRow: {

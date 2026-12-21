@@ -69,7 +69,7 @@ export default function RoomPollsScreen() {
         currentUserId
           ? supabase
               .from("room_members")
-              .select("role,status")
+              .select("role,status,left_at")
               .eq("room_id", roomId)
               .eq("user_id", currentUserId)
               .maybeSingle()
@@ -81,6 +81,7 @@ export default function RoomPollsScreen() {
       const membershipStatus = (membership as any)?.status;
       const activeMember =
         Boolean(membership) &&
+        !Boolean((membership as any)?.left_at) &&
         (membershipStatus == null ||
           ["active", "muted"].includes(String(membershipStatus)));
       const isCreator = Boolean(

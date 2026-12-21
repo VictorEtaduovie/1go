@@ -8,6 +8,8 @@ const settingsDb = supabase as any;
 export type VisibilityMode = "everyone" | "followers" | "only_me";
 export type MessagePrivacyMode = "everyone" | "followers" | "following";
 export type ThemeMode = ColorMode;
+export type CommonRoomsVisibility = "everyone" | "followers" | "nobody";
+export type ChatDoodleMode = "neutral" | "theme";
 
 export type UserSettings = {
   user_id: string;
@@ -18,7 +20,13 @@ export type UserSettings = {
   phone_visibility: VisibilityMode;
   location_visibility: VisibilityMode;
   interests_visibility: VisibilityMode;
+  common_rooms_visibility: CommonRoomsVisibility;
+  chat_background_color: string;
+  chat_doodle_mode: ChatDoodleMode;
   message_privacy: MessagePrivacyMode;
+  // Seconds: 0 = Off, 86,400 = 24 hours, 604,800 = 7 days, 2,592,000 = 30 days.
+  // This is each account's private-message default; a shared per-chat override takes precedence.
+  disappearing_messages_duration_seconds: number;
   message_notifications: boolean;
   room_notifications: boolean;
   follow_notifications: boolean;
@@ -41,7 +49,11 @@ export const DEFAULT_USER_SETTINGS: Omit<UserSettings, "user_id"> = {
   phone_visibility: "only_me",
   location_visibility: "everyone",
   interests_visibility: "everyone",
+  common_rooms_visibility: "everyone",
+  chat_background_color: "auto",
+  chat_doodle_mode: "neutral",
   message_privacy: "everyone",
+  disappearing_messages_duration_seconds: 0,
   message_notifications: true,
   room_notifications: true,
   follow_notifications: true,

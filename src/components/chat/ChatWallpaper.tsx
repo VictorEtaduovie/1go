@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Image, StyleSheet, View, type LayoutChangeEvent } from "react-native";
+import React from "react";
+import { Image, StyleSheet, View } from "react-native";
 import type { ColorMode, ThemeColors } from "@/theme/colors";
 
 type WallpaperColors = Pick<ThemeColors, "background" | "primary" | "accent">;
@@ -9,102 +9,80 @@ type ChatWallpaperProps = {
   colors: WallpaperColors;
   /** The active appearance mode returned by the same theme provider. */
   mode: ColorMode;
+  doodleMode?: "neutral" | "theme";
+  backgroundColor?: string;
 };
-
-// Keep the existing 300 x 600 dp tile size. Only the coverage strategy changes:
-// explicit neighbouring tiles guarantee that Android fills the far-right edge.
-const TILE_WIDTH = 300;
-const TILE_HEIGHT = 600;
 
 /**
  * 1Go's illustrated chat wallpaper.
  *
- * The original zoom-corrected artwork and tint values are unchanged. Instead
- * of relying on Android's Image resizeMode="repeat" (which can leave an
- * uncovered strip on some layouts), this component places enough fixed-size
- * copies to cover the measured message area in both directions.
+ * The artwork is split into two transparent image masks. React Native tints
+ * those masks with the active palette, so the same artwork follows all five
+ * 1Go themes without shipping five duplicated wallpaper sets.
+ *
+ * Mount this as the first child of the message-area container. Keep the
+ * message list and composer above it and their backgrounds transparent wherever
+ * the wallpaper should remain visible.
  */
-export default function ChatWallpaper({ colors, mode }: ChatWallpaperProps) {
+export default function ChatWallpaper({
+  colors,
+  mode,
+  doodleMode = "neutral",
+  backgroundColor,
+}: ChatWallpaperProps) {
   const isDark = mode === "dark";
-  const [area, setArea] = useState({ width: 0, height: 0 });
-
-  const handleLayout = (event: LayoutChangeEvent) => {
-    const { width, height } = event.nativeEvent.layout;
-    setArea((previous) =>
-      previous.width === width && previous.height === height
-        ? previous
-        : { width, height },
-    );
-  };
-
-  const primaryOpacity = isDark ? 0.225 : 0.235;
-  const accentOpacity = isDark ? 0.265 : 0.275;
-
-  // Add one extra tile beyond each measured edge to prevent rounding gaps.
-  const columns = area.width > 0 ? Math.ceil(area.width / TILE_WIDTH) + 1 : 0;
-  const rows = area.height > 0 ? Math.ceil(area.height / TILE_HEIGHT) + 1 : 0;
-  const tiles = Array.from({ length: columns * rows }, (_, index) => ({
-    key: index,
-    left: (index % columns) * TILE_WIDTH,
-    top: Math.floor(index / columns) * TILE_HEIGHT,
-  }));
+  // Neutral mode is the default: restrained grey on light backgrounds and
+  // white line art on dark backgrounds. Theme mode follows the active palette.
+  const primaryTint =
+    doodleMode === "theme" ? colors.primary : isDark ? "#FFFFFF" : "#667085";
+  const accentTint =
+    doodleMode === "theme" ? colors.accent : isDark ? "#D0D5DD" : "#98A2B3";
+  const primaryOpacity = isDark ? 0.22 : 0.24;
+  const accentOpacity = isDark ? 0.18 : 0.2;
 
   return (
     <View
       pointerEvents="none"
       accessible={false}
-      onLayout={handleLayout}
       style={[
         StyleSheet.absoluteFill,
-        styles.container,
-        { backgroundColor: colors.background },
+        {
+          width: "100%",
+          height: "100%",
+          backgroundColor: backgroundColor || colors.background,
+          zIndex: 0,
+        },
       ]}
     >
-      {tiles.map((tile) => (
-        <React.Fragment key={tile.key}>
-          <Image
-            source={require("../../assets/chat-wallpapers/doodle-primary-mask.png")}
-            resizeMode="stretch"
-            accessible={false}
-            fadeDuration={0}
-            style={[
-              styles.tile,
-              {
-                left: tile.left,
-                top: tile.top,
-                tintColor: colors.primary,
-                opacity: primaryOpacity,
-              },
-            ]}
-          />
-          <Image
-            source={require("../../assets/chat-wallpapers/doodle-accent-mask.png")}
-            resizeMode="stretch"
-            accessible={false}
-            fadeDuration={0}
-            style={[
-              styles.tile,
-              {
-                left: tile.left,
-                top: tile.top,
-                tintColor: colors.accent,
-                opacity: accentOpacity,
-              },
-            ]}
-          />
-        </React.Fragment>
-      ))}
+      <Image
+        source={require("../../assets/chat-wallpapers/doodle-primary-mask.png")}
+        resizeMode="repeat"
+        accessible={false}
+        style={[
+          StyleSheet.absoluteFill,
+          {
+            width: "100%",
+            height: "100%",
+            tintColor: primaryTint,
+            opacity: primaryOpacity,
+          },
+        ]}
+      />
+
+      <Image
+        source={require("../../assets/chat-wallpapers/doodle-accent-mask.png")}
+        resizeMode="repeat"
+        accessible={false}
+        style={[
+          StyleSheet.absoluteFill,
+          {
+            width: "100%",
+            height: "100%",
+            tintColor: accentTint,
+            opacity: accentOpacity,
+          },
+        ]}
+      />
     </View>
   );
 }
-
-const styles = StyleSheet.create({
-  container: {
-    overflow: "hidden",
-  },
-  tile: {
-    position: "absolute",
-    width: TILE_WIDTH,
-    height: TILE_HEIGHT,
-  },
-});

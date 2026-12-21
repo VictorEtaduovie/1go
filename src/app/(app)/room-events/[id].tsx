@@ -74,7 +74,7 @@ export default function RoomEventsScreen() {
         currentUserId
           ? supabase
               .from("room_members")
-              .select("role,status")
+              .select("role,status,left_at")
               .eq("room_id", roomId)
               .eq("user_id", currentUserId)
               .maybeSingle()
@@ -86,6 +86,7 @@ export default function RoomEventsScreen() {
       const membershipStatus = (member as any)?.status;
       const activeMember =
         Boolean(member) &&
+        !Boolean((member as any)?.left_at) &&
         (membershipStatus == null ||
           ["active", "muted"].includes(String(membershipStatus)));
       const isCreator = Boolean(

@@ -1,22 +1,17 @@
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   ActivityIndicator,
   Alert,
-  AppState,
   Animated,
+  AppState,
   BackHandler,
   Image,
   LayoutAnimation,
   Modal,
   PanResponder,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -25,7 +20,6 @@ import {
   TextInput,
   ToastAndroid,
   UIManager,
-  Platform,
   useColorScheme,
   useWindowDimensions,
   View,
@@ -35,15 +29,15 @@ import { SafeAreaView } from "react-native-safe-area-context";
 
 import { Ionicons } from "@expo/vector-icons";
 
-import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import Constants from "expo-constants";
+import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 
 import {
   cacheRecord,
   getCachedRecord,
   getCachedRecords,
-  removeCachedRecord,
   getFeedPosition,
+  removeCachedRecord,
   saveFeedPosition,
 } from "@/lib/offline/cache-manager";
 import { persistMediaForOffline } from "@/lib/offline/media-storage";
@@ -52,10 +46,10 @@ import {
   subscribeToOfflineNetwork,
 } from "@/lib/offline/network";
 
-import { themes, type ThemeColors } from "@/theme/colors";
+import RoomThumbnail from "@/components/rooms/RoomThumbnail";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { supabase } from "@/lib/supabase";
-import RoomThumbnail from "@/components/rooms/RoomThumbnail";
+import { themes, type ThemeColors } from "@/theme/colors";
 
 type TimeFormatPreference = "12h" | "24h";
 
@@ -4737,7 +4731,11 @@ export default function MessagesScreen() {
 
               // Ignore delayed/duplicate Realtime events. The list is always
               // ordered by the newest message timestamp, never event arrival.
-              if (!existing || !createdAt || createdAt <= existing.lastActivity) {
+              if (
+                !existing ||
+                !createdAt ||
+                createdAt <= existing.lastActivity
+              ) {
                 return current;
               }
 
@@ -4916,10 +4914,9 @@ export default function MessagesScreen() {
       if (!roomIds.length) return;
       for (const roomId of roomIds) {
         try {
-          const request = (supabase as any).rpc(
-            "clear_room_presence_for_me",
-            { p_room_id: roomId },
-          );
+          const request = (supabase as any).rpc("clear_room_presence_for_me", {
+            p_room_id: roomId,
+          });
           void Promise.resolve(request).catch(() => undefined);
         } catch {
           // Presence cleanup must never interrupt Messages navigation.
@@ -4958,10 +4955,7 @@ export default function MessagesScreen() {
 
             const onlinePeople = Math.max(0, metric.onlineCount);
             const people = Math.max(0, metric.memberCount);
-            if (
-              room.onlinePeople === onlinePeople &&
-              room.people === people
-            ) {
+            if (room.onlinePeople === onlinePeople && room.people === people) {
               return room;
             }
 
@@ -7442,8 +7436,6 @@ function RoomConversationRow({
           backgroundColor: selected
             ? colors.disabledBackground
             : colors.background,
-          borderBottomColor:
-            forwardSelected || selected ? colors.primary : colors.divider,
           opacity: pressed ? 0.72 : 1,
         },
       ]}
@@ -7764,8 +7756,6 @@ function PrivateMessageRow({
           backgroundColor: selected
             ? colors.disabledBackground
             : colors.background,
-          borderBottomColor:
-            forwardSelected || selected ? colors.primary : colors.divider,
           opacity: pressed ? 0.72 : 1,
         },
       ]}
@@ -7935,8 +7925,6 @@ function MessagesListLoadingPlaceholder({ colors }: { colors: ThemeColors }) {
             minHeight: 76,
             flexDirection: "row",
             alignItems: "center",
-            borderBottomWidth: StyleSheet.hairlineWidth,
-            borderBottomColor: colors.divider,
             gap: 13,
           }}
         >
@@ -8269,7 +8257,6 @@ function SuggestedRoomsSection({
                   styles.suggestedRoomCard,
                   {
                     backgroundColor: colors.background,
-                    borderBottomColor: colors.divider,
                     opacity: pressed ? 0.72 : 1,
                   },
                 ]}
@@ -8797,7 +8784,6 @@ const styles = StyleSheet.create({
   roomRow: {
     minHeight: 84,
     width: "100%",
-    borderBottomWidth: 1,
     flexDirection: "row",
     position: "relative",
     alignItems: "center",
@@ -8954,7 +8940,6 @@ const styles = StyleSheet.create({
   privateRow: {
     minHeight: 84,
     width: "100%",
-    borderBottomWidth: 1,
     flexDirection: "row",
     position: "relative",
     alignItems: "center",
@@ -9163,7 +9148,6 @@ const styles = StyleSheet.create({
   suggestedRoomCard: {
     minHeight: 92,
     width: "100%",
-    borderBottomWidth: 1,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 0,

@@ -47,6 +47,7 @@ import * as ImagePicker from "expo-image-picker";
 import * as ImageManipulator from "expo-image-manipulator";
 import * as Crypto from "expo-crypto";
 import { File, Paths } from "expo-file-system";
+import * as FileSystem from "expo-file-system/legacy";
 import {
   AudioModule,
   RecordingPresets,
@@ -89,6 +90,7 @@ type PostMediaItem = {
   mediaType: string | null;
   sortOrder: number;
   durationMs?: number | null;
+  offlineUnavailable?: boolean;
 };
 
 type LikePerson = {
@@ -869,10 +871,12 @@ function AudioClipPlayer({
   uri,
   colors,
   compact = false,
+  isOnline = true,
 }: {
   uri: string;
   colors: ThemeColors;
   compact?: boolean;
+  isOnline?: boolean;
 }) {
   // A single player component is shared by post voice notes and comment voice notes.
   // A 100ms status interval keeps the progress indicator responsive while playing.
@@ -1128,6 +1132,13 @@ function AudioClipPlayer({
         >
           Voice note
         </Text>
+        {!isOnline ? (
+          <Text
+            style={{ color: colors.textSecondary, fontSize: 10, marginTop: 2 }}
+          >
+            Waiting for connection…
+          </Text>
+        ) : null}
         <View
           ref={railRef}
           onLayout={(event) => {
@@ -1184,6 +1195,212 @@ function AudioClipPlayer({
         {formatVoiceTime(displayedTime)}
         {duration > 0 ? ` / ${formatVoiceTime(duration)}` : ""}
       </Text>
+    </View>
+  );
+}
+
+function CommentVoiceDraftPreview({
+  uri,
+  durationMs,
+  colors,
+  sending,
+  canSend,
+  onDelete,
+  onSend,
+}: {
+  uri: string;
+  durationMs?: number | null;
+  colors: ThemeColors;
+  sending: boolean;
+  canSend: boolean;
+  onDelete: () => void;
+  onSend: () => void;
+}) {
+  const player = useAudioPlayer(uri, { updateInterval: 100 });
+  const status = useAudioPlayerStatus(player);
+  const totalDuration = Math.max(
+    0,
+    Number(status.duration || 0),
+    Number(durationMs || 0) / 1000,
+  );
+  const currentTime = Math.min(
+    Math.max(0, Number(status.currentTime || 0)),
+    totalDuration || Number.MAX_SAFE_INTEGER,
+  );
+  const progress =
+    totalDuration > 0
+      ? Math.max(0, Math.min(1, currentTime / totalDuration))
+      : 0;
+
+  const togglePlayback = useCallback(async () => {
+    if (status.playing) {
+      player.pause();
+      return;
+    }
+    try {
+      await setAudioModeAsync({
+        playsInSilentMode: true,
+        allowsRecording: false,
+      });
+      if (
+        status.didJustFinish ||
+        (totalDuration > 0 && currentTime >= totalDuration - 0.15)
+      ) {
+        await player.seekTo(0);
+      }
+      player.play();
+    } catch (error) {
+      console.warn("[1Go Audio] Could not preview comment voice note:", error);
+    }
+  }, [
+    currentTime,
+    player,
+    status.didJustFinish,
+    status.playing,
+    totalDuration,
+  ]);
+
+  const deleteDraft = useCallback(() => {
+    try {
+      player.pause();
+    } catch {
+      // The player may already have been released.
+    }
+    onDelete();
+    void FileSystem.deleteAsync(uri, { idempotent: true }).catch((error) => {
+      console.warn(
+        "[1Go Audio] Could not delete comment voice draft file:",
+        error,
+      );
+    });
+  }, [onDelete, player, uri]);
+
+  useEffect(
+    () => () => {
+      try {
+        player.pause();
+      } catch {
+        // The player may already have been released.
+      }
+    },
+    [player],
+  );
+
+  const formatTime = (value: number) => {
+    const safe = Math.max(0, Math.floor(Number(value) || 0));
+    return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, "0")}`;
+  };
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        paddingHorizontal: 8,
+        paddingVertical: 5,
+        minHeight: 62,
+        borderRadius: 14,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: colors.border,
+        backgroundColor: colors.background,
+        gap: 9,
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Delete recorded voice note"
+        disabled={sending}
+        onPress={deleteDraft}
+        hitSlop={7}
+        style={{
+          width: 34,
+          height: 40,
+          alignItems: "center",
+          justifyContent: "center",
+          opacity: sending ? 0.45 : 1,
+        }}
+      >
+        <Ionicons name="trash-outline" size={21} color="#D94A4A" />
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={
+          status.playing
+            ? "Pause voice note preview"
+            : "Play voice note preview"
+        }
+        onPress={() => void togglePlayback()}
+        style={{
+          width: 36,
+          height: 36,
+          borderRadius: 18,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: colors.primary,
+        }}
+      >
+        <Ionicons
+          name={status.playing ? "pause" : "play"}
+          size={18}
+          color="#FFFFFF"
+        />
+      </Pressable>
+      <View style={{ flex: 1, minWidth: 0, gap: 5 }}>
+        <Text
+          numberOfLines={1}
+          style={{ color: colors.textPrimary, fontSize: 12, fontWeight: "600" }}
+        >
+          Voice note preview
+        </Text>
+        <View
+          style={{
+            height: 4,
+            borderRadius: 2,
+            overflow: "hidden",
+            backgroundColor: colors.border,
+          }}
+        >
+          <View
+            style={{
+              width: `${progress * 100}%`,
+              height: 4,
+              borderRadius: 2,
+              backgroundColor: colors.primary,
+            }}
+          />
+        </View>
+        <Text
+          style={{
+            color: colors.textSecondary,
+            fontSize: 10,
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {formatTime(currentTime)} / {formatTime(totalDuration)}
+        </Text>
+      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Send comment with voice note"
+        disabled={!canSend || sending}
+        onPress={onSend}
+        hitSlop={7}
+        style={{
+          width: 40,
+          height: 40,
+          borderRadius: 20,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: colors.primary,
+          opacity: !canSend || sending ? 0.5 : 1,
+        }}
+      >
+        {sending ? (
+          <ActivityIndicator size="small" color="#FFFFFF" />
+        ) : (
+          <Ionicons name="send" size={18} color="#FFFFFF" />
+        )}
+      </Pressable>
     </View>
   );
 }
@@ -1432,6 +1649,77 @@ async function resolvePrivateUrl(bucket: string, value: string | null) {
     expiresAt: Date.now() + SIGNED_URL_SECONDS * 1000,
   });
   return url;
+}
+
+async function hydrateOtherProfilePostFromLocalMedia(
+  userId: string,
+  post: PostItem,
+  isOnline: boolean,
+): Promise<PostItem> {
+  const hydrateItems = async (ownerPostId: string, items: PostMediaItem[]) =>
+    Promise.all(
+      (items ?? []).map(async (item) => {
+        const mediaKey = `for-you-post:${ownerPostId}:media:${item.id}`;
+        try {
+          const stored = await getStoredMedia(userId, mediaKey);
+          if (stored) {
+            return { ...item, url: stored.localUri, offlineUnavailable: false };
+          }
+        } catch {
+          // Keep any URL already in the visible post if local lookup fails.
+        }
+
+        if (isOnline && item.path) {
+          const refreshedUrl = await resolvePrivateUrl(
+            PROFILE_BUCKET,
+            item.path,
+          ).catch(() => null);
+          if (refreshedUrl) {
+            return { ...item, url: refreshedUrl, offlineUnavailable: false };
+          }
+        }
+
+        const currentUrl = item.url || "";
+        return {
+          ...item,
+          url: currentUrl,
+          offlineUnavailable: !currentUrl,
+        };
+      }),
+    );
+
+  const sourceItems = post.mediaItems?.length
+    ? post.mediaItems
+    : post.mediaUrl
+      ? [
+          {
+            id: post.id,
+            url: post.mediaUrl,
+            path: post.mediaPath,
+            mediaType: post.mediaType,
+            sortOrder: 0,
+          },
+        ]
+      : [];
+  const mediaItems = await hydrateItems(post.id, sourceItems);
+  const originalPost = post.originalPost
+    ? {
+        ...post.originalPost,
+        mediaItems: await hydrateItems(
+          post.originalPost.id,
+          post.originalPost.mediaItems ?? [],
+        ),
+      }
+    : post.originalPost;
+  const primary = mediaItems[0] ?? null;
+  return {
+    ...post,
+    mediaItems,
+    mediaUrl: primary?.url ?? null,
+    mediaPath: primary?.path ?? null,
+    mediaType: primary?.mediaType ?? null,
+    originalPost,
+  };
 }
 
 function profileAvatarValue(profile: ProfileRecord | null | undefined) {
@@ -2670,8 +2958,44 @@ export default function OtherUserProfileScreen() {
   const [blockedAccess, setBlockedAccess] = useState(false);
   const [canMessageProfile, setCanMessageProfile] = useState(false);
   const [messageRestrictedByMe, setMessageRestrictedByMe] = useState(false);
-  const [offlineUnavailable, setOfflineUnavailable] = useState(false);
+  const [isOnline, setIsOnline] = useState(true);
+  const [mediaRetryVersion, setMediaRetryVersion] = useState(0);
+  const [connectivityNotice, setConnectivityNotice] = useState<{
+    kind: "offline" | "online";
+    message: string;
+  } | null>(null);
+  const connectivityNoticeTimerRef = useRef<ReturnType<
+    typeof setTimeout
+  > | null>(null);
+  const networkOnlineRef = useRef<boolean | null>(null);
   const blockedUserIdsRef = useRef<Set<string>>(new Set());
+
+  const showConnectivityNotice = useCallback((online: boolean) => {
+    if (connectivityNoticeTimerRef.current) {
+      clearTimeout(connectivityNoticeTimerRef.current);
+      connectivityNoticeTimerRef.current = null;
+    }
+    setConnectivityNotice({
+      kind: online ? "online" : "offline",
+      message: online
+        ? "Connection restored. Profile posts and media are updating."
+        : "You're disconnected. Reconnect to load remaining posts and media.",
+    });
+    connectivityNoticeTimerRef.current = setTimeout(() => {
+      setConnectivityNotice(null);
+      connectivityNoticeTimerRef.current = null;
+    }, 3600);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (connectivityNoticeTimerRef.current) {
+        clearTimeout(connectivityNoticeTimerRef.current);
+        connectivityNoticeTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   const [likesModalPostId, setLikesModalPostId] = useState<string | null>(null);
   const [likePeople, setLikePeople] = useState<LikePerson[]>([]);
@@ -3101,7 +3425,6 @@ export default function OtherUserProfileScreen() {
 
       const cacheRecordId = otherProfileCacheRecordId(targetParam);
       let hasCachedProfile = false;
-      setOfflineUnavailable(false);
 
       try {
         // Restore this previously viewed profile before making any network
@@ -3124,7 +3447,33 @@ export default function OtherUserProfileScreen() {
               setFollowing(snapshot.following);
               setPostCount(snapshot.postCount);
               setIsFollowing(snapshot.isFollowing);
-              setPosts(snapshot.posts ?? []);
+              const cachedPosts = snapshot.posts ?? [];
+              setPosts(cachedPosts);
+              // Keep the cached profile visible immediately. Resolve local media
+              // copies and refresh expired signed URLs in the background.
+              void getOfflineNetworkState()
+                .then((network) =>
+                  Promise.all(
+                    cachedPosts.map((post) =>
+                      hydrateOtherProfilePostFromLocalMedia(
+                        currentUserId,
+                        post,
+                        network.isOnline,
+                      ),
+                    ),
+                  ),
+                )
+                .then((hydratedPosts) => {
+                  setPosts((current) =>
+                    current === cachedPosts ? hydratedPosts : current,
+                  );
+                })
+                .catch((mediaError) =>
+                  console.warn(
+                    "[1Go Offline] Other-profile media hydration deferred:",
+                    mediaError,
+                  ),
+                );
               setRooms(snapshot.rooms ?? []);
               setOrganizations(snapshot.organizations ?? []);
               setInterests(snapshot.interests ?? []);
@@ -3140,9 +3489,10 @@ export default function OtherUserProfileScreen() {
         }
 
         const networkState = await getOfflineNetworkState();
+        setIsOnline(networkState.isOnline);
         if (!networkState.isOnline) {
+          showConnectivityNotice(false);
           if (!hasCachedProfile) {
-            setOfflineUnavailable(true);
             setProfile(null);
             setProfileId(null);
           }
@@ -4123,7 +4473,7 @@ export default function OtherUserProfileScreen() {
         setRefreshing(false);
       }
     },
-    [currentUserId, targetParam],
+    [currentUserId, targetParam, showConnectivityNotice],
   );
 
   useFocusEffect(
@@ -4135,30 +4485,74 @@ export default function OtherUserProfileScreen() {
 
   useEffect(() => {
     if (!currentUserId || isExpoGoRuntime()) return undefined;
-    let wasOnline = false;
+    let active = true;
+
+    void getOfflineNetworkState()
+      .then((state) => {
+        if (!active) return;
+        networkOnlineRef.current = state.isOnline;
+        setIsOnline(state.isOnline);
+        if (!state.isOnline) showConnectivityNotice(false);
+      })
+      .catch(() => undefined);
+
     const unsubscribe = subscribeToOfflineNetwork((state) => {
-      if (state.isOnline && !wasOnline) {
-        wasOnline = true;
-        void runOfflineSyncCycle(currentUserId)
-          .catch((syncError) =>
-            console.warn(
-              "[1Go Offline] Other-profile sync cycle skipped:",
-              syncError,
-            ),
-          )
-          .finally(() => {
-            void loadProfile(false);
-            const activePostId = activeCommentPostIdRef.current;
-            if (activePostId) {
-              void loadPostCommentsRef.current?.(activePostId);
-            }
-          });
-      } else if (!state.isOnline) {
-        wasOnline = false;
+      setIsOnline(state.isOnline);
+      const previous = networkOnlineRef.current;
+      networkOnlineRef.current = state.isOnline;
+
+      if (previous === null) {
+        if (!state.isOnline) showConnectivityNotice(false);
+        return;
       }
+      if (previous === state.isOnline) return;
+
+      showConnectivityNotice(state.isOnline);
+      if (!state.isOnline) return;
+
+      setMediaRetryVersion((value) => value + 1);
+      void runOfflineSyncCycle(currentUserId)
+        .catch((syncError) =>
+          console.warn(
+            "[1Go Offline] Other-profile sync cycle skipped:",
+            syncError,
+          ),
+        )
+        .finally(() => {
+          // Refresh the profile data and signed URLs without closing the
+          // currently visible post or media viewer.
+          setMediaRetryVersion((value) => value + 1);
+          void loadProfile(false);
+          const activePostId = activeCommentPostIdRef.current;
+          if (activePostId) {
+            void loadPostCommentsRef.current?.(activePostId);
+          }
+          if (mediaViewerPostOverride) {
+            void hydrateOtherProfilePostFromLocalMedia(
+              currentUserId,
+              mediaViewerPostOverride,
+              true,
+            )
+              .then(setMediaViewerPostOverride)
+              .catch((mediaError) =>
+                console.warn(
+                  "[1Go Offline] Open profile media refresh deferred:",
+                  mediaError,
+                ),
+              );
+          }
+        });
     });
-    return unsubscribe;
-  }, [currentUserId, loadProfile]);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [
+    currentUserId,
+    loadProfile,
+    mediaViewerPostOverride,
+    showConnectivityNotice,
+  ]);
 
   // Restore the last position for this visitor/profile/tab after cached
   // profile content has been rendered.
@@ -6268,48 +6662,6 @@ ${sourceUri}`,
   const joinedAt = firstString(profile, ["created_at"]);
   const verified = firstBoolean(profile, ["is_verified", "verified"]);
 
-  if (offlineUnavailable && !profile) {
-    return (
-      <SafeAreaView
-        style={[styles.safeArea, { backgroundColor: colors.background }]}
-        edges={["top", "bottom"]}
-      >
-        <View style={styles.loadingScreen}>
-          <Ionicons
-            name="cloud-offline-outline"
-            size={48}
-            color={colors.textSecondary}
-          />
-          <Text style={[styles.loadingTitle, { color: colors.textPrimary }]}>
-            Profile unavailable offline
-          </Text>
-          <Text
-            style={[
-              styles.emptyDescription,
-              {
-                color: colors.textSecondary,
-                textAlign: "center",
-                marginTop: 8,
-              },
-            ]}
-          >
-            Open this profile while connected to the internet once to make it
-            available here later.
-          </Text>
-          <Pressable
-            onPress={handleBack}
-            style={[
-              styles.primaryButton,
-              { backgroundColor: colors.primary, marginTop: 18 },
-            ]}
-          >
-            <Text style={styles.primaryButtonText}>Back</Text>
-          </Pressable>
-        </View>
-      </SafeAreaView>
-    );
-  }
-
   if (blockedAccess) {
     return (
       <SafeAreaView
@@ -6585,6 +6937,20 @@ ${sourceUri}`,
             ))}
           </View>
         </ScrollView>
+        {!isOnline ? (
+          <View style={styles.profileWaitingForConnection}>
+            <ActivityIndicator size="small" color={colors.primary} />
+            <Text style={styles.profileWaitingForConnectionText}>
+              Waiting for connection to load this profile.
+            </Text>
+          </View>
+        ) : null}
+        {connectivityNotice ? (
+          <ConnectivityNoticeView
+            notice={connectivityNotice}
+            bottomOffset={Math.max(12, insets.bottom + 62)}
+          />
+        ) : null}
       </SafeAreaView>
     );
   }
@@ -6990,6 +7356,8 @@ ${sourceUri}`,
                   onOpenOriginalMedia={openOriginalPostMedia}
                   isActiveForVideo={activeVisibleVideoPostId === post.id}
                   colors={colors}
+                  isOnline={isOnline}
+                  mediaRetryVersion={mediaRetryVersion}
                   onLike={(type) => void togglePostLike(post, type ?? "like")}
                   onShowLikes={() =>
                     setReactionTarget({ kind: "post", id: post.id })
@@ -7462,6 +7830,14 @@ ${sourceUri}`,
             </View>
           </View>
         ) : null}
+        {!isOnline && posts.length > 0 ? (
+          <View style={styles.profileWaitingForConnection}>
+            <ActivityIndicator size="small" color={colors.primary} />
+            <Text style={styles.profileWaitingForConnectionText}>
+              Reconnect to load remaining posts and media.
+            </Text>
+          </View>
+        ) : null}
       </ScrollView>
 
       <Modal
@@ -7687,78 +8063,101 @@ ${sourceUri}`,
                 }}
                 style={{ maxHeight: 82, backgroundColor: colors.surface }}
               >
-                {commentAttachmentDrafts.map((attachment, index) => (
-                  <View
-                    key={`${attachment.uri}-${index}`}
-                    style={{
-                      width: attachment.mediaType === "audio" ? 164 : 58,
-                      height: 58,
-                      borderRadius: 9,
-                      overflow: "hidden",
-                      backgroundColor: colors.disabledBackground,
-                      justifyContent: "center",
-                    }}
-                  >
-                    {attachment.mediaType === "audio" ? (
-                      <View style={{ paddingHorizontal: 6 }}>
-                        <AudioClipPlayer
-                          uri={attachment.uri}
-                          colors={colors}
-                          compact
-                        />
-                      </View>
-                    ) : (
+                {commentAttachmentDrafts.map((attachment, index) =>
+                  attachment.mediaType === "audio" ? (
+                    <View
+                      key={`${attachment.uri}-${index}`}
+                      style={{ width: 292 }}
+                    >
+                      <CommentVoiceDraftPreview
+                        uri={attachment.uri}
+                        durationMs={attachment.durationMs}
+                        colors={colors}
+                        sending={commentSubmitting}
+                        canSend={
+                          (Boolean(commentText.trim()) ||
+                            commentAttachmentDrafts.length > 0) &&
+                          !commentSubmitting &&
+                          !commentAttachmentBusy &&
+                          !commentRecording
+                        }
+                        onDelete={() =>
+                          setCommentAttachmentDrafts((current) =>
+                            current.filter(
+                              (_, itemIndex) => itemIndex !== index,
+                            ),
+                          )
+                        }
+                        onSend={() =>
+                          void submitComment(commentAttachmentDrafts)
+                        }
+                      />
+                    </View>
+                  ) : (
+                    <View
+                      key={`${attachment.uri}-${index}`}
+                      style={{
+                        width: 58,
+                        height: 58,
+                        borderRadius: 9,
+                        overflow: "hidden",
+                        backgroundColor: colors.disabledBackground,
+                        justifyContent: "center",
+                      }}
+                    >
                       <Image
                         source={{ uri: attachment.uri }}
                         style={{ width: 58, height: 58 }}
                         resizeMode="cover"
                       />
-                    )}
-                    <Pressable
-                      onPress={() =>
-                        setCommentAttachmentDrafts((current) =>
-                          current.filter((_, itemIndex) => itemIndex !== index),
-                        )
-                      }
-                      style={{
-                        position: "absolute",
-                        right: 3,
-                        top: 3,
-                        width: 20,
-                        height: 20,
-                        borderRadius: 10,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: "rgba(0,0,0,0.68)",
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Remove attachment ${index + 1}`}
-                    >
-                      <Ionicons name="close" size={13} color="#FFFFFF" />
-                    </Pressable>
-                    <View
-                      style={{
-                        position: "absolute",
-                        left: 4,
-                        bottom: 3,
-                        paddingHorizontal: 4,
-                        paddingVertical: 1,
-                        borderRadius: 6,
-                        backgroundColor: "rgba(0,0,0,0.62)",
-                      }}
-                    >
-                      <Text
+                      <Pressable
+                        onPress={() =>
+                          setCommentAttachmentDrafts((current) =>
+                            current.filter(
+                              (_, itemIndex) => itemIndex !== index,
+                            ),
+                          )
+                        }
                         style={{
-                          color: "#FFFFFF",
-                          fontSize: 9,
-                          fontWeight: "700",
+                          position: "absolute",
+                          right: 3,
+                          top: 3,
+                          width: 20,
+                          height: 20,
+                          borderRadius: 10,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          backgroundColor: "rgba(0,0,0,0.68)",
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Remove attachment ${index + 1}`}
+                      >
+                        <Ionicons name="close" size={13} color="#FFFFFF" />
+                      </Pressable>
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: 4,
+                          bottom: 3,
+                          paddingHorizontal: 4,
+                          paddingVertical: 1,
+                          borderRadius: 6,
+                          backgroundColor: "rgba(0,0,0,0.62)",
                         }}
                       >
-                        {index + 1}
-                      </Text>
+                        <Text
+                          style={{
+                            color: "#FFFFFF",
+                            fontSize: 9,
+                            fontWeight: "700",
+                          }}
+                        >
+                          {index + 1}
+                        </Text>
+                      </View>
                     </View>
-                  </View>
-                ))}
+                  ),
+                )}
                 {commentRecording ? (
                   <View
                     style={{
@@ -8286,6 +8685,13 @@ ${sourceUri}`,
         </View>
       </Modal>
 
+      {connectivityNotice && !mediaViewer ? (
+        <ConnectivityNoticeView
+          notice={connectivityNotice}
+          bottomOffset={Math.max(12, insets.bottom + 62)}
+        />
+      ) : null}
+
       <CommentLikersSheet
         visible={commentLikersId !== null}
         commentId={commentLikersId}
@@ -8308,6 +8714,9 @@ ${sourceUri}`,
         initialIndex={mediaViewer?.index ?? 0}
         autoPlay={Boolean(mediaViewer?.autoPlay)}
         colors={colors}
+        isOnline={isOnline}
+        retryVersion={mediaRetryVersion}
+        connectivityNotice={connectivityNotice}
         onClose={() => {
           setMediaViewer(null);
           setMediaViewerPostOverride(null);
@@ -10044,11 +10453,15 @@ function PostVideo({
   colors,
   onExpand,
   isActive,
+  isOnline = true,
+  retryVersion = 0,
 }: {
   uri: string;
   colors: ThemeColors;
   onExpand?: (wasPlaying: boolean) => void;
   isActive: boolean;
+  isOnline?: boolean;
+  retryVersion?: number;
 }) {
   const player = useVideoPlayer(uri);
   const { width: windowWidth } = useWindowDimensions();
@@ -10057,6 +10470,33 @@ function PostVideo({
   const [aspectRatio, setAspectRatio] = useState(16 / 9);
   const [containerWidth, setContainerWidth] = useState(windowWidth);
   const [firstFrameRendered, setFirstFrameRendered] = useState(false);
+  const [retryingAfterReconnect, setRetryingAfterReconnect] = useState(false);
+  const retryAttemptVersionRef = useRef(-1);
+  const pendingPlaybackRestoreRef = useRef<{
+    currentTime: number;
+    shouldResume: boolean;
+  } | null>(null);
+  const playbackBeforeDisconnectRef = useRef<{
+    currentTime: number;
+    shouldResume: boolean;
+  } | null>(null);
+  const previousOnlineRef = useRef(isOnline);
+
+  useEffect(() => {
+    if (previousOnlineRef.current && !isOnline) {
+      playbackBeforeDisconnectRef.current = {
+        currentTime: Math.max(0, Number(player.currentTime) || 0),
+        shouldResume: Boolean(isPlaying),
+      };
+    } else if (
+      !previousOnlineRef.current &&
+      isOnline &&
+      playbackBeforeDisconnectRef.current
+    ) {
+      pendingPlaybackRestoreRef.current = playbackBeforeDisconnectRef.current;
+    }
+    previousOnlineRef.current = isOnline;
+  }, [isOnline, isPlaying, player]);
 
   useEffect(() => {
     const updateAspectRatio = (track: any) => {
@@ -10068,6 +10508,27 @@ function PostVideo({
     };
     const statusSubscription = player.addListener("statusChange", (event) => {
       setPlayerStatus(event.status);
+      if (event.status === "readyToPlay") {
+        setRetryingAfterReconnect(false);
+        const pendingRestore = pendingPlaybackRestoreRef.current;
+        if (pendingRestore) {
+          pendingPlaybackRestoreRef.current = null;
+          playbackBeforeDisconnectRef.current = null;
+          requestAnimationFrame(() => {
+            try {
+              player.currentTime = pendingRestore.currentTime;
+              if (pendingRestore.shouldResume) player.play();
+            } catch (restoreError) {
+              console.warn(
+                "[1Go Other Profile] Video position restore deferred:",
+                restoreError,
+              );
+            }
+          });
+        }
+      } else if (event.status === "error") {
+        setRetryingAfterReconnect(false);
+      }
     });
     const trackSubscription = player.addListener(
       "videoTrackChange",
@@ -10090,6 +10551,30 @@ function PostVideo({
       playbackSubscription.remove();
     };
   }, [player]);
+
+  useEffect(() => {
+    if (
+      !isOnline ||
+      playerStatus !== "error" ||
+      retryAttemptVersionRef.current === retryVersion
+    ) {
+      return;
+    }
+    retryAttemptVersionRef.current = retryVersion;
+    pendingPlaybackRestoreRef.current = playbackBeforeDisconnectRef.current ?? {
+      currentTime: Math.max(0, Number(player.currentTime) || 0),
+      shouldResume: Boolean(isPlaying),
+    };
+    setFirstFrameRendered(false);
+    setRetryingAfterReconnect(true);
+    void (player as any).replaceAsync(uri).catch((retryError: any) => {
+      console.warn(
+        "[1Go Other Profile] Video retry after reconnect failed:",
+        retryError,
+      );
+      setRetryingAfterReconnect(false);
+    });
+  }, [isOnline, isPlaying, player, playerStatus, retryVersion, uri]);
 
   useEffect(() => {
     if (!isActive) player.pause();
@@ -10156,13 +10641,13 @@ function PostVideo({
           nativeControls
           onFirstFrameRender={() => setFirstFrameRendered(true)}
         />
-        {playerStatus === "error" ? (
+        {playerStatus === "error" && isOnline && !retryingAfterReconnect ? (
           <View pointerEvents="none" style={styles.videoLoadingOverlay}>
             <Ionicons name="alert-circle-outline" size={30} color="#FFFFFF" />
           </View>
         ) : playerStatus === "readyToPlay" && !isPlaying ? (
           renderPlayButton()
-        ) : !firstFrameRendered ? (
+        ) : !firstFrameRendered || !isOnline || retryingAfterReconnect ? (
           <View pointerEvents="none" style={styles.videoLoadingOverlay}>
             <ActivityIndicator size="small" color="#FFFFFF" />
           </View>
@@ -10185,10 +10670,20 @@ function PostVideo({
   );
 }
 
-function VideoThumbnailTile({ uri }: { uri: string }) {
+function VideoThumbnailTile({
+  uri,
+  isOnline = true,
+  retryVersion = 0,
+}: {
+  uri: string;
+  isOnline?: boolean;
+  retryVersion?: number;
+}) {
   const player = useVideoPlayer(uri);
   const [playerStatus, setPlayerStatus] = useState(player.status);
   const [firstFrameRendered, setFirstFrameRendered] = useState(false);
+  const [retryingAfterReconnect, setRetryingAfterReconnect] = useState(false);
+  const retryAttemptVersionRef = useRef(-1);
 
   useEffect(() => {
     // useVideoPlayer creates this preview player in a paused state. It also
@@ -10198,12 +10693,33 @@ function VideoThumbnailTile({ uri }: { uri: string }) {
     player.muted = true;
     const statusSubscription = player.addListener("statusChange", (event) => {
       setPlayerStatus(event.status);
+      if (event.status === "readyToPlay") setRetryingAfterReconnect(false);
+      if (event.status === "error") setRetryingAfterReconnect(false);
     });
     setPlayerStatus(player.status);
     return () => {
       statusSubscription.remove();
     };
   }, [player]);
+
+  useEffect(() => {
+    if (
+      !isOnline ||
+      playerStatus !== "error" ||
+      retryAttemptVersionRef.current === retryVersion
+    )
+      return;
+    retryAttemptVersionRef.current = retryVersion;
+    setFirstFrameRendered(false);
+    setRetryingAfterReconnect(true);
+    void (player as any).replaceAsync(uri).catch((retryError: any) => {
+      console.warn(
+        "[1Go Other Profile] Video thumbnail retry failed:",
+        retryError,
+      );
+      setRetryingAfterReconnect(false);
+    });
+  }, [isOnline, player, playerStatus, retryVersion, uri]);
 
   return (
     <View
@@ -10228,11 +10744,11 @@ function VideoThumbnailTile({ uri }: { uri: string }) {
         nativeControls={false}
         onFirstFrameRender={() => setFirstFrameRendered(true)}
       />
-      {playerStatus === "error" ? (
+      {playerStatus === "error" && isOnline && !retryingAfterReconnect ? (
         <View pointerEvents="none" style={styles.videoLoadingOverlay}>
           <Ionicons name="alert-circle-outline" size={27} color="#FFFFFF" />
         </View>
-      ) : !firstFrameRendered ? (
+      ) : !firstFrameRendered || !isOnline || retryingAfterReconnect ? (
         <View pointerEvents="none" style={styles.videoLoadingOverlay}>
           <ActivityIndicator size="small" color="#FFFFFF" />
         </View>
@@ -10247,21 +10763,50 @@ function VideoThumbnailTile({ uri }: { uri: string }) {
 
 function ViewerVideo({
   uri,
-  allowDownload = false,
   autoPlay = false,
+  isOnline = true,
+  retryVersion = 0,
 }: {
   uri: string;
-  allowDownload?: boolean;
   autoPlay?: boolean;
+  isOnline?: boolean;
+  retryVersion?: number;
 }) {
   const player = useVideoPlayer(uri);
   const [playerStatus, setPlayerStatus] = useState(player.status);
   const [isPlaying, setIsPlaying] = useState(Boolean(player.playing));
   const [firstFrameRendered, setFirstFrameRendered] = useState(false);
+  const [retryingAfterReconnect, setRetryingAfterReconnect] = useState(false);
   const autoPlayAttemptedRef = useRef(false);
+  const retryAttemptVersionRef = useRef(-1);
+  const pendingPlaybackRestoreRef = useRef<{
+    currentTime: number;
+    shouldResume: boolean;
+  } | null>(null);
+  const playbackBeforeDisconnectRef = useRef<{
+    currentTime: number;
+    shouldResume: boolean;
+  } | null>(null);
+  const previousOnlineRef = useRef(isOnline);
 
   useEffect(() => {
-    const startPlaybackWhenReady = (status: typeof player.status) => {
+    if (previousOnlineRef.current && !isOnline) {
+      playbackBeforeDisconnectRef.current = {
+        currentTime: Math.max(0, Number(player.currentTime) || 0),
+        shouldResume: Boolean(isPlaying),
+      };
+    } else if (
+      !previousOnlineRef.current &&
+      isOnline &&
+      playbackBeforeDisconnectRef.current
+    ) {
+      pendingPlaybackRestoreRef.current = playbackBeforeDisconnectRef.current;
+    }
+    previousOnlineRef.current = isOnline;
+  }, [isOnline, isPlaying, player]);
+
+  useEffect(() => {
+    const startPlaybackWhenReady = (status: string) => {
       if (
         autoPlay &&
         status === "readyToPlay" &&
@@ -10275,6 +10820,27 @@ function ViewerVideo({
     const statusSubscription = player.addListener("statusChange", (event) => {
       setPlayerStatus(event.status);
       startPlaybackWhenReady(event.status);
+      if (event.status === "readyToPlay") {
+        setRetryingAfterReconnect(false);
+        const pendingRestore = pendingPlaybackRestoreRef.current;
+        if (pendingRestore) {
+          pendingPlaybackRestoreRef.current = null;
+          playbackBeforeDisconnectRef.current = null;
+          requestAnimationFrame(() => {
+            try {
+              player.currentTime = pendingRestore.currentTime;
+              if (pendingRestore.shouldResume) player.play();
+            } catch (restoreError) {
+              console.warn(
+                "[1Go Other Profile] Viewer video position restore deferred:",
+                restoreError,
+              );
+            }
+          });
+        }
+      } else if (event.status === "error") {
+        setRetryingAfterReconnect(false);
+      }
     });
     const playbackSubscription = player.addListener(
       "playingChange",
@@ -10293,6 +10859,29 @@ function ViewerVideo({
     };
   }, [player, autoPlay]);
 
+  useEffect(() => {
+    if (
+      !isOnline ||
+      playerStatus !== "error" ||
+      retryAttemptVersionRef.current === retryVersion
+    )
+      return;
+    retryAttemptVersionRef.current = retryVersion;
+    pendingPlaybackRestoreRef.current = playbackBeforeDisconnectRef.current ?? {
+      currentTime: Math.max(0, Number(player.currentTime) || 0),
+      shouldResume: Boolean(isPlaying),
+    };
+    setFirstFrameRendered(false);
+    setRetryingAfterReconnect(true);
+    void (player as any).replaceAsync(uri).catch((retryError: any) => {
+      console.warn(
+        "[1Go Other Profile] Viewer video retry failed:",
+        retryError,
+      );
+      setRetryingAfterReconnect(false);
+    });
+  }, [isOnline, isPlaying, player, playerStatus, retryVersion, uri]);
+
   return (
     <View style={styles.viewerVideoFrame}>
       <VideoView
@@ -10303,7 +10892,7 @@ function ViewerVideo({
         nativeControls
         onFirstFrameRender={() => setFirstFrameRendered(true)}
       />
-      {playerStatus === "error" ? (
+      {playerStatus === "error" && isOnline && !retryingAfterReconnect ? (
         <View pointerEvents="none" style={styles.videoLoadingOverlay}>
           <Ionicons name="alert-circle-outline" size={30} color="#FFFFFF" />
         </View>
@@ -10317,19 +10906,150 @@ function ViewerVideo({
         >
           <Ionicons name="play-circle" size={68} color="#FFFFFF" />
         </Pressable>
-      ) : !firstFrameRendered && !isPlaying ? (
+      ) : (!firstFrameRendered && !isPlaying) ||
+        !isOnline ||
+        retryingAfterReconnect ? (
         <View pointerEvents="none" style={styles.videoLoadingOverlay}>
           <ActivityIndicator size="small" color="#FFFFFF" />
         </View>
       ) : null}
-      {allowDownload && isPlaying ? (
+    </View>
+  );
+}
+
+function OfflineMediaPlaceholder({
+  colors,
+  style,
+  isOnline = true,
+}: {
+  colors: ThemeColors;
+  style?: any;
+  isOnline?: boolean;
+}) {
+  return (
+    <View
+      style={[
+        {
+          flex: 1,
+          minHeight: 140,
+          width: "100%",
+          alignItems: "center",
+          justifyContent: "center",
+          paddingHorizontal: 16,
+          backgroundColor: colors.disabledBackground,
+        },
+        style,
+      ]}
+    >
+      <ActivityIndicator size="small" color={colors.primary} />
+      <Text
+        style={{
+          color: colors.textSecondary,
+          fontSize: 12,
+          fontWeight: "600",
+          textAlign: "center",
+          marginTop: 9,
+        }}
+      >
+        {isOnline ? "Loading media…" : "Waiting for connection…"}
+      </Text>
+    </View>
+  );
+}
+
+function FeedMediaImage({
+  uri,
+  colors,
+  isOnline,
+  retryVersion,
+  style,
+  resizeMode = "cover",
+  onLoad,
+}: {
+  uri: string;
+  colors: ThemeColors;
+  isOnline: boolean;
+  retryVersion: number;
+  style: any;
+  resizeMode?: "cover" | "contain" | "stretch" | "center";
+  onLoad?: (event: any) => void;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [imageRequestVersion, setImageRequestVersion] = useState(0);
+  const failedRequestRef = useRef(false);
+  const lastRetryVersionRef = useRef(retryVersion);
+
+  useEffect(() => {
+    setLoading(true);
+    failedRequestRef.current = false;
+    setImageRequestVersion(0);
+    lastRetryVersionRef.current = retryVersion;
+  }, [uri]);
+
+  useEffect(() => {
+    if (lastRetryVersionRef.current === retryVersion) return;
+    lastRetryVersionRef.current = retryVersion;
+    // Only re-request images that failed. Successfully rendered images remain
+    // mounted and visible while the feed refreshes after reconnecting.
+    if (failedRequestRef.current) {
+      failedRequestRef.current = false;
+      setLoading(true);
+      setImageRequestVersion((value) => value + 1);
+    }
+  }, [retryVersion]);
+
+  if (!uri) {
+    return (
+      <OfflineMediaPlaceholder
+        colors={colors}
+        style={style}
+        isOnline={isOnline}
+      />
+    );
+  }
+
+  return (
+    <View style={[style, { overflow: "hidden", position: "relative" }]}>
+      <Image
+        key={`${uri}:${imageRequestVersion}`}
+        source={{ uri }}
+        style={StyleSheet.absoluteFill}
+        resizeMode={resizeMode}
+        fadeDuration={0}
+        onLoad={(event) => {
+          setLoading(false);
+          onLoad?.(event);
+        }}
+        onError={() => {
+          // Keep the media slot and its post in place. A reconnect increments
+          // retryVersion, causing only this failed image to be requested again.
+          failedRequestRef.current = true;
+          setLoading(true);
+        }}
+      />
+      {loading ? (
         <View
           pointerEvents="none"
-          accessible
-          accessibilityLabel="Video downloads are allowed"
-          style={styles.mediaDownloadButton}
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: colors.disabledBackground,
+            },
+          ]}
         >
-          <Ionicons name="download-outline" size={16} color="#FFFFFF" />
+          <ActivityIndicator size="small" color={colors.primary} />
+          <Text
+            style={{
+              color: colors.textSecondary,
+              fontSize: 11,
+              fontWeight: "600",
+              marginTop: 8,
+            }}
+          >
+            {isOnline ? "Loading media…" : "Waiting for connection…"}
+          </Text>
         </View>
       ) : null}
     </View>
@@ -10343,6 +11063,8 @@ function AdaptivePostMediaTile({
   colors,
   onPress,
   moreCount = 0,
+  isOnline = true,
+  retryVersion = 0,
 }: {
   item: PostMediaItem;
   index: number;
@@ -10350,23 +11072,29 @@ function AdaptivePostMediaTile({
   colors: ThemeColors;
   onPress: (index: number) => void;
   moreCount?: number;
+  isOnline?: boolean;
+  retryVersion?: number;
 }) {
   const isVideo = Boolean(item.mediaType?.toLowerCase().includes("video"));
   const isAudio = Boolean(item.mediaType?.toLowerCase().includes("audio"));
+  const mediaUnavailable = !item.url && !item.path;
   const isMultiMedia = total > 1;
   const [aspectRatio, setAspectRatio] = useState(
     isMultiMedia ? 1 : isAudio ? 2.35 : isVideo ? 16 / 9 : 4 / 5,
   );
   return (
     <Pressable
+      disabled={mediaUnavailable}
       onPress={() => onPress(index)}
       accessibilityRole="button"
       accessibilityLabel={
-        isAudio
-          ? `Play voice note ${index + 1}`
-          : isVideo
-            ? `Play video ${index + 1}`
-            : `Preview photo ${index + 1}`
+        !item.url
+          ? `Load media ${index + 1}`
+          : isAudio
+            ? `Play voice note ${index + 1}`
+            : isVideo
+              ? `Play video ${index + 1}`
+              : `Preview photo ${index + 1}`
       }
       style={{
         width: isMultiMedia ? "49.7%" : "100%",
@@ -10380,8 +11108,14 @@ function AdaptivePostMediaTile({
         borderWidth: isAudio ? StyleSheet.hairlineWidth : 0,
       }}
     >
-      {isVideo ? (
-        <VideoThumbnailTile uri={item.url} />
+      {!item.url ? (
+        <OfflineMediaPlaceholder colors={colors} isOnline={isOnline} />
+      ) : isVideo ? (
+        <VideoThumbnailTile
+          uri={item.url}
+          isOnline={isOnline}
+          retryVersion={retryVersion}
+        />
       ) : isAudio ? (
         <View
           style={{
@@ -10416,17 +11150,21 @@ function AdaptivePostMediaTile({
           </Text>
         </View>
       ) : (
-        <Image
-          source={{ uri: item.url }}
+        <FeedMediaImage
+          uri={item.url}
+          colors={colors}
+          isOnline={isOnline}
+          retryVersion={retryVersion}
           style={{ width: "100%", height: "100%" }}
           resizeMode={isMultiMedia ? "cover" : "contain"}
-          fadeDuration={0}
           onLoad={(event) => {
             if (isMultiMedia) return;
-            const width = event.nativeEvent.source?.width ?? 0;
-            const height = event.nativeEvent.source?.height ?? 0;
-            if (width > 0 && height > 0)
-              setAspectRatio(Math.max(0.55, Math.min(2.1, width / height)));
+            const imageWidth = event.nativeEvent.source?.width ?? 0;
+            const imageHeight = event.nativeEvent.source?.height ?? 0;
+            if (imageWidth > 0 && imageHeight > 0)
+              setAspectRatio(
+                Math.max(0.55, Math.min(2.1, imageWidth / imageHeight)),
+              );
           }}
         />
       )}
@@ -10443,10 +11181,14 @@ function PostMediaGrid({
   items,
   colors,
   onPress,
+  isOnline = true,
+  retryVersion = 0,
 }: {
   items: PostMediaItem[];
   colors: ThemeColors;
   onPress: (index: number) => void;
+  isOnline?: boolean;
+  retryVersion?: number;
 }) {
   if (!items.length) return null;
   const visibleItems = items.slice(0, 4);
@@ -10470,9 +11212,40 @@ function PostMediaGrid({
           total={items.length}
           colors={colors}
           onPress={onPress}
+          isOnline={isOnline}
+          retryVersion={retryVersion}
           moreCount={index === 3 ? Math.max(0, items.length - 4) : 0}
         />
       ))}
+    </View>
+  );
+}
+
+function ConnectivityNoticeView({
+  notice,
+  bottomOffset = 12,
+}: {
+  notice: { kind: "offline" | "online"; message: string };
+  bottomOffset?: number;
+}) {
+  const online = notice.kind === "online";
+  return (
+    <View
+      pointerEvents="none"
+      style={[
+        styles.connectivityNotice,
+        {
+          bottom: bottomOffset,
+          backgroundColor: online ? "#123B32" : "#263342",
+        },
+      ]}
+    >
+      {online ? (
+        <Ionicons name="checkmark-circle" size={19} color="#7DE2B8" />
+      ) : (
+        <ActivityIndicator size="small" color="#FFFFFF" />
+      )}
+      <Text style={styles.connectivityNoticeText}>{notice.message}</Text>
     </View>
   );
 }
@@ -10483,6 +11256,9 @@ function PostMediaViewer({
   initialIndex,
   autoPlay = false,
   colors,
+  isOnline = true,
+  retryVersion = 0,
+  connectivityNotice = null,
   onClose,
   onShareMedia,
 }: {
@@ -10491,6 +11267,9 @@ function PostMediaViewer({
   initialIndex: number;
   autoPlay?: boolean;
   colors: ThemeColors;
+  isOnline?: boolean;
+  retryVersion?: number;
+  connectivityNotice?: { kind: "offline" | "online"; message: string } | null;
   onClose: () => void;
   onShareMedia: (
     uri: string,
@@ -10553,7 +11332,9 @@ function PostMediaViewer({
           <Text style={styles.mediaViewerCounter}>
             {activeIndex + 1} / {media.length}
           </Text>
-          {isVideo ? (
+          {!activeMedia?.url || activeMedia.offlineUnavailable ? (
+            <View style={styles.viewerHeaderButton} />
+          ) : isVideo ? (
             <Pressable
               onPress={() => setMenuVisible(true)}
               hitSlop={10}
@@ -10609,12 +11390,19 @@ function PostMediaViewer({
                 justifyContent: "center",
               }}
             >
-              {item.mediaType?.toLowerCase().includes("video") ? (
+              {!item.url ? (
+                <OfflineMediaPlaceholder
+                  colors={colors}
+                  isOnline={isOnline}
+                  style={{ width, height: height - 150 }}
+                />
+              ) : item.mediaType?.toLowerCase().includes("video") ? (
                 index === activeIndex ? (
                   <ViewerVideo
                     uri={item.url}
-                    allowDownload={post.allowVideoDownloads !== false}
                     autoPlay={autoPlay && index === initialIndex}
+                    isOnline={isOnline}
+                    retryVersion={retryVersion}
                   />
                 ) : (
                   <View style={styles.viewerInactiveVideo}>
@@ -10633,7 +11421,12 @@ function PostMediaViewer({
                       paddingHorizontal: 8,
                     }}
                   >
-                    <AudioClipPlayer uri={item.url} colors={colors} />
+                    <AudioClipPlayer
+                      key={`${item.url}:${retryVersion}`}
+                      uri={item.url}
+                      colors={colors}
+                      isOnline={isOnline}
+                    />
                   </View>
                 ) : (
                   <Ionicons
@@ -10643,11 +11436,13 @@ function PostMediaViewer({
                   />
                 )
               ) : (
-                <Image
-                  source={{ uri: item.url }}
+                <FeedMediaImage
+                  uri={item.url}
+                  colors={colors}
+                  isOnline={isOnline}
+                  retryVersion={retryVersion}
                   style={{ width, height: height - 150 }}
                   resizeMode="contain"
-                  fadeDuration={0}
                 />
               )}
             </View>
@@ -10658,6 +11453,12 @@ function PostMediaViewer({
             {post.authorName || "1Go User"}
           </Text>
         </View>
+        {connectivityNotice ? (
+          <ConnectivityNoticeView
+            notice={connectivityNotice}
+            bottomOffset={18}
+          />
+        ) : null}
         {menuVisible ? (
           <View style={styles.viewerMenuRoot}>
             <Pressable
@@ -10768,6 +11569,8 @@ function PostCard({
   onOpenOriginalMedia,
   isActiveForVideo,
   colors,
+  isOnline,
+  mediaRetryVersion,
   onLike,
   onShowLikes,
   onComment,
@@ -10789,6 +11592,8 @@ function PostCard({
   ) => void;
   isActiveForVideo: boolean;
   colors: ThemeColors;
+  isOnline: boolean;
+  mediaRetryVersion: number;
   onLike: (selectedType?: ReactionType) => void;
   onShowLikes: () => void;
   onComment: () => void;
@@ -11225,28 +12030,42 @@ function PostCard({
             ?.toLowerCase()
             .includes("audio") ? (
             <View style={{ paddingHorizontal: 10, paddingBottom: 10 }}>
-              <AudioClipPlayer
-                uri={post.originalPost.mediaItems[0].url}
-                colors={colors}
-                compact
-              />
+              {post.originalPost.mediaItems[0].url ? (
+                <AudioClipPlayer
+                  key={`${post.originalPost.mediaItems[0].url}:${mediaRetryVersion}`}
+                  uri={post.originalPost.mediaItems[0].url}
+                  colors={colors}
+                  compact
+                  isOnline={isOnline}
+                />
+              ) : (
+                <OfflineMediaPlaceholder colors={colors} isOnline={isOnline} />
+              )}
             </View>
           ) : post.originalPost.mediaItems.length === 1 &&
             post.originalPost.mediaItems[0].mediaType
               ?.toLowerCase()
               .includes("video") ? (
-            <PostVideo
-              uri={post.originalPost.mediaItems[0].url}
-              colors={colors}
-              isActive={isActiveForVideo}
-              onExpand={(wasPlaying) =>
-                onOpenOriginalMedia(post.originalPost!, 0)
-              }
-            />
+            post.originalPost.mediaItems[0].url ? (
+              <PostVideo
+                uri={post.originalPost.mediaItems[0].url}
+                colors={colors}
+                isActive={isActiveForVideo}
+                isOnline={isOnline}
+                retryVersion={mediaRetryVersion}
+                onExpand={(wasPlaying) =>
+                  onOpenOriginalMedia(post.originalPost!, 0)
+                }
+              />
+            ) : (
+              <OfflineMediaPlaceholder colors={colors} isOnline={isOnline} />
+            )
           ) : post.originalPost.mediaItems.length ? (
             <PostMediaGrid
               items={post.originalPost.mediaItems}
               colors={colors}
+              isOnline={isOnline}
+              retryVersion={mediaRetryVersion}
               onPress={(index) =>
                 onOpenOriginalMedia(post.originalPost!, index)
               }
@@ -11292,19 +12111,36 @@ function PostCard({
       ) : null}
       {singleAudio ? (
         <View style={{ paddingHorizontal: horizontalPadding, paddingTop: 10 }}>
-          <AudioClipPlayer uri={mediaItems[0].url} colors={colors} />
+          {mediaItems[0].url ? (
+            <AudioClipPlayer
+              key={`${mediaItems[0].url}:${mediaRetryVersion}`}
+              uri={mediaItems[0].url}
+              colors={colors}
+              isOnline={isOnline}
+            />
+          ) : (
+            <OfflineMediaPlaceholder colors={colors} isOnline={isOnline} />
+          )}
         </View>
       ) : singleVideo ? (
-        <PostVideo
-          uri={mediaItems[0].url}
-          colors={colors}
-          isActive={isActiveForVideo}
-          onExpand={(wasPlaying) => onOpenMedia(0, wasPlaying)}
-        />
+        mediaItems[0].url ? (
+          <PostVideo
+            uri={mediaItems[0].url}
+            colors={colors}
+            isActive={isActiveForVideo}
+            isOnline={isOnline}
+            retryVersion={mediaRetryVersion}
+            onExpand={(wasPlaying) => onOpenMedia(0, wasPlaying)}
+          />
+        ) : (
+          <OfflineMediaPlaceholder colors={colors} isOnline={isOnline} />
+        )
       ) : mediaItems.length ? (
         <PostMediaGrid
           items={mediaItems}
           colors={colors}
+          isOnline={isOnline}
+          retryVersion={mediaRetryVersion}
           onPress={(index) => onOpenMedia(index, false)}
         />
       ) : null}
@@ -13005,6 +13841,45 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  profileWaitingForConnection: {
+    minHeight: 58,
+    paddingHorizontal: 22,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  profileWaitingForConnectionText: {
+    color: "#8B929E",
+    fontSize: 12,
+    fontWeight: "600",
+    marginLeft: 9,
+  },
+  connectivityNotice: {
+    position: "absolute",
+    left: 16,
+    right: 16,
+    minHeight: 48,
+    borderRadius: 15,
+    paddingHorizontal: 15,
+    paddingVertical: 11,
+    flexDirection: "row",
+    alignItems: "center",
+    zIndex: 1000,
+    elevation: 10,
+    shadowColor: "#000000",
+    shadowOpacity: 0.18,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 5 },
+  },
+  connectivityNoticeText: {
+    flex: 1,
+    color: "#FFFFFF",
+    fontSize: 12.5,
+    lineHeight: 17,
+    fontWeight: "700",
+    marginLeft: 10,
+  },
+
   mediaViewerRoot: { flex: 1, backgroundColor: "#000000" },
   mediaViewerHeader: {
     height: 58,

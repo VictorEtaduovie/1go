@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -20,6 +20,7 @@ import * as ImagePicker from "expo-image-picker";
 
 import { themes, type ThemeColors } from "@/theme/colors";
 import { supabase } from "@/lib/supabase";
+import { saveRoomChatLocalMessages } from "@/lib/offline/room-chat-sequence";
 import { RoomMessageRateLimitField } from "@/components/rooms/RoomCreationSettingsFields";
 
 const ROOM_BUCKET = "room-media";
@@ -85,6 +86,210 @@ function getNumber(record: RawRecord, keys: string[]): number {
     }
   }
   return 0;
+}
+
+type RoomInfoNavigationSeed = {
+  room: Room;
+  currentUserId: string | null;
+  isMember: boolean;
+  isRoomAdmin: boolean;
+};
+
+function parseRoomInfoNavigationSeed(
+  value: unknown,
+  roomId: string | undefined,
+): RoomInfoNavigationSeed | null {
+  if (typeof value !== "string" || !value.trim() || !roomId) return null;
+  try {
+    const parsed = JSON.parse(value) as Record<string, any>;
+    const raw = parsed?.room;
+    if (!isRecord(raw) || String(raw.id || "") !== roomId) return null;
+    const history = String(raw.historyVisibility || "full");
+    const room: Room = {
+      id: roomId,
+      name: String(raw.name || "Room"),
+      category: typeof raw.category === "string" ? raw.category : null,
+      description: typeof raw.description === "string" ? raw.description : null,
+      imageUrl: typeof raw.imageUrl === "string" ? raw.imageUrl : null,
+      imagePath: typeof raw.imagePath === "string" ? raw.imagePath : null,
+      status: String(raw.status || "active"),
+      participants: Number(raw.participants || 0),
+      onlineParticipants: Number(raw.onlineParticipants || 0),
+      historyVisibility: (["full", "last_30_days", "none"].includes(history)
+        ? history
+        : "full") as HistoryVisibility,
+      maxParticipants: Number(raw.maxParticipants || 0),
+      creatorId: typeof raw.creatorId === "string" ? raw.creatorId : null,
+      roomOrigin: raw.roomOrigin === "general" ? "general" : "individual",
+      joinApprovalRequired: Boolean(raw.joinApprovalRequired),
+      adminsOnlyMessaging: Boolean(raw.adminsOnlyMessaging),
+      allowLinks: raw.allowLinks !== false,
+      allowVoiceCalls: raw.allowVoiceCalls !== false,
+      allowVideoCalls: raw.allowVideoCalls === true,
+      allowPolls: raw.allowPolls !== false,
+      allowEvents: raw.allowEvents !== false,
+      allowPhotos: raw.allowPhotos !== false,
+      allowVideos: raw.allowVideos !== false,
+      allowDocuments: raw.allowDocuments !== false,
+      allowLocations: raw.allowLocations !== false,
+      allowVoiceMessages: raw.allowVoiceMessages !== false,
+      messagesPerMinute:
+        raw.messagesPerMinute == null ? null : Number(raw.messagesPerMinute),
+      spamWarningsBeforeRemoval: Number(raw.spamWarningsBeforeRemoval || 2),
+      spamWindowMinutes: Number(raw.spamWindowMinutes || 10),
+      disappearingMessagesDurationSeconds: Number(
+        raw.disappearingMessagesDurationSeconds || 0,
+      ),
+    };
+    return {
+      room,
+      currentUserId:
+        typeof parsed.currentUserId === "string" ? parsed.currentUserId : null,
+      isMember: parsed.isMember === true,
+      isRoomAdmin: parsed.isRoomAdmin === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildRoomDisappearingActivityMessage(
+  roomId: string,
+  activity: any,
+  fallback: {
+    scope: "room" | "member";
+    durationSeconds: number;
+    isOverridden?: boolean;
+    actorId: string | null;
+  },
+): Record<string, any> {
+  const payload =
+    activity?.payload && typeof activity.payload === "object"
+      ? activity.payload
+      : activity && typeof activity === "object"
+        ? activity
+        : {};
+  const nested =
+    payload.systemActivity ||
+    payload.system_activity ||
+    activity?.systemActivity ||
+    activity?.system_activity ||
+    {};
+  const source = { ...payload, ...nested };
+  const entityType = String(activity?.entity_type || "").toLowerCase();
+  const inferredScope = entityType.includes("member") ? "member" : "room";
+  const rawScope = String(
+    source.scope ??
+      source.setting_scope ??
+      source.settingScope ??
+      fallback.scope ??
+      inferredScope,
+  )
+    .trim()
+    .toLowerCase();
+  const scope = [
+    "room",
+    "room-wide",
+    "room_default",
+    "group",
+    "all",
+    "everyone",
+    "global",
+  ].includes(rawScope)
+    ? "room"
+    : "member";
+  const rawDuration =
+    source.duration_seconds ??
+    source.durationSeconds ??
+    source.timer_seconds ??
+    source.timerSeconds ??
+    fallback.durationSeconds;
+  const durationSeconds = Number(rawDuration);
+  const rawOverride =
+    source.is_overridden ?? source.isOverridden ?? fallback.isOverridden;
+  const isOverridden =
+    rawOverride == null
+      ? scope === "member"
+      : rawOverride === true || rawOverride === 1 || rawOverride === "true";
+  const actorId = String(
+    source.actor_id ??
+      source.actorId ??
+      source.changed_by ??
+      fallback.actorId ??
+      "",
+  );
+  const createdAt = String(
+    activity?.created_at ??
+      activity?.createdAt ??
+      source.changed_at ??
+      source.updated_at ??
+      new Date().toISOString(),
+  );
+  const sequence = Number(
+    activity?.sequence ?? activity?.change_sequence ?? source.sequence ?? 0,
+  );
+  const suppliedId = String(
+    activity?.activity_id ??
+      activity?.entity_id ??
+      activity?.id ??
+      source.activity_id ??
+      "",
+  );
+  const stableId =
+    sequence > 0
+      ? `system-activity-${sequence}`
+      : suppliedId
+        ? suppliedId.startsWith("system-activity-")
+          ? suppliedId
+          : `system-activity-${suppliedId}`
+        : `room-disappearing-${roomId}-${scope}-${actorId || "member"}-${createdAt}-${Number.isFinite(durationSeconds) ? durationSeconds : 0}`;
+  const actorName = source.actor_name ?? source.actorName;
+  return {
+    id: stableId,
+    room_id: roomId,
+    sender_id: actorId,
+    message_type: "system",
+    message_body: null,
+    media_url: null,
+    view_once: false,
+    created_at: createdAt,
+    attachment_metadata: {
+      systemEvent: "room_disappearing_settings_changed",
+      scope,
+      durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : 0,
+      isOverridden,
+      actor_id: actorId,
+      ...(actorName ? { actor_name: String(actorName) } : {}),
+    },
+  };
+}
+
+function broadcastRoomDisappearingActivity(
+  roomId: string,
+  message: Record<string, any>,
+): void {
+  const channel = supabase.channel(`room-chat-${roomId}`);
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timeout);
+    void supabase.removeChannel(channel);
+  };
+  const timeout = setTimeout(finish, 4500);
+  channel.subscribe((status) => {
+    if (status === "SUBSCRIBED") {
+      void channel
+        .send({
+          type: "broadcast",
+          event: "room_disappearing_settings_changed",
+          payload: { room_id: roomId, message },
+        })
+        .finally(finish);
+    } else if (["CHANNEL_ERROR", "TIMED_OUT", "CLOSED"].includes(status)) {
+      finish();
+    }
+  });
 }
 
 function normalizeRoomImagePath(value: string | null | undefined): {
@@ -238,20 +443,34 @@ export default function RoomInfoScreen() {
       ? themes.electricAzure.dark
       : themes.electricAzure.light;
 
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, seed } = useLocalSearchParams<{ id: string; seed?: string }>();
   const roomId = Array.isArray(id) ? id[0] : id;
+  const seedValue = Array.isArray(seed) ? seed[0] : seed;
+  const navigationSeed = parseRoomInfoNavigationSeed(seedValue, roomId);
 
-  const [room, setRoom] = useState<Room | null>(null);
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
-  const [isMember, setIsMember] = useState(false);
-  const [isRoomAdmin, setIsRoomAdmin] = useState(false);
+  const [room, setRoom] = useState<Room | null>(
+    () => navigationSeed?.room ?? null,
+  );
+  const roomContentAvailableRef = useRef(Boolean(navigationSeed?.room));
+  const [currentUserId, setCurrentUserId] = useState<string | null>(
+    () => navigationSeed?.currentUserId ?? null,
+  );
+  const [isMember, setIsMember] = useState(
+    () => navigationSeed?.isMember ?? false,
+  );
+  const [isRoomAdmin, setIsRoomAdmin] = useState(
+    () => navigationSeed?.isRoomAdmin ?? false,
+  );
   const [isGlobalAdmin, setIsGlobalAdmin] = useState(false);
   const [joinRequestPending, setJoinRequestPending] = useState(false);
   const [joinRequestRejected, setJoinRequestRejected] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
+  const persistedRoomDisappearingDurationRef = useRef<number | null>(
+    navigationSeed?.room.disappearingMessagesDurationSeconds ?? null,
+  );
   const [notificationsMuted, setNotificationsMuted] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !navigationSeed?.room);
   const [saving, setSaving] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [deletingRoom, setDeletingRoom] = useState(false);
@@ -270,8 +489,6 @@ export default function RoomInfoScreen() {
   >([]);
   const [transferLoading, setTransferLoading] = useState(false);
   const [transferSaving, setTransferSaving] = useState(false);
-  const [disappearingDefaultSaving, setDisappearingDefaultSaving] =
-    useState(false);
   const [myDisappearingSaving, setMyDisappearingSaving] = useState(false);
   const [myDisappearingSetting, setMyDisappearingSetting] = useState<{
     isOverridden: boolean;
@@ -303,7 +520,7 @@ export default function RoomInfoScreen() {
       return;
     }
 
-    setLoading(true);
+    if (!roomContentAvailableRef.current) setLoading(true);
     try {
       const {
         data: { user },
@@ -329,7 +546,7 @@ export default function RoomInfoScreen() {
         .single();
       if (error) throw error;
       if (!isRecord(data)) {
-        setRoom(null);
+        if (!roomContentAvailableRef.current) setRoom(null);
         return;
       }
 
@@ -386,6 +603,14 @@ export default function RoomInfoScreen() {
           participantMetricsResult.error.message,
         );
       }
+
+      const loadedRoomDisappearingDuration = [
+        0, 86400, 604800, 2592000,
+      ].includes(getNumber(data, ["disappearing_messages_duration_seconds"]))
+        ? getNumber(data, ["disappearing_messages_duration_seconds"])
+        : 0;
+      persistedRoomDisappearingDurationRef.current =
+        loadedRoomDisappearingDuration;
 
       setImageFailed(false);
       setSettingsDirty(false);
@@ -455,12 +680,9 @@ export default function RoomInfoScreen() {
         spamWarningsBeforeRemoval:
           getNumber(data, ["spam_warnings_before_removal"]) || 2,
         spamWindowMinutes: getNumber(data, ["spam_window_minutes"]) || 10,
-        disappearingMessagesDurationSeconds: [
-          0, 86400, 604800, 2592000,
-        ].includes(getNumber(data, ["disappearing_messages_duration_seconds"]))
-          ? getNumber(data, ["disappearing_messages_duration_seconds"])
-          : 0,
+        disappearingMessagesDurationSeconds: loadedRoomDisappearingDuration,
       });
+      roomContentAvailableRef.current = true;
       const membershipIsAdmin = ["admin", "moderator", "owner"].includes(
         String((membershipResult.data as any)?.role || ""),
       );
@@ -520,7 +742,7 @@ export default function RoomInfoScreen() {
       }
     } catch (error) {
       console.error("[1Go] Failed to load room info:", error);
-      setRoom(null);
+      if (!roomContentAvailableRef.current) setRoom(null);
     } finally {
       setLoading(false);
     }
@@ -1087,44 +1309,6 @@ export default function RoomInfoScreen() {
     [isOwner, loadRoomInfo, roomId, transferSaving],
   );
 
-  const updateRoomDisappearingDefault = useCallback(
-    async (durationSeconds: number) => {
-      if (!roomId || !room || !canManageRoom || disappearingDefaultSaving)
-        return;
-      if (![0, 86400, 604800, 2592000].includes(durationSeconds)) return;
-      setDisappearingDefaultSaving(true);
-      try {
-        const { error } = await (supabase as any).rpc(
-          "set_room_disappearing_default",
-          {
-            p_room_id: roomId,
-            p_duration_seconds: durationSeconds,
-          },
-        );
-        if (error) throw error;
-        setRoom((current) =>
-          current
-            ? {
-                ...current,
-                disappearingMessagesDurationSeconds: durationSeconds,
-              }
-            : current,
-        );
-        // The RPC writes the visible system activity in the same transaction.
-        await loadRoomInfo();
-      } catch (error) {
-        Alert.alert(
-          "Could not update room timer",
-          error instanceof Error ? error.message : "Please try again.",
-        );
-        await loadRoomInfo();
-      } finally {
-        setDisappearingDefaultSaving(false);
-      }
-    },
-    [canManageRoom, disappearingDefaultSaving, loadRoomInfo, room, roomId],
-  );
-
   const updateMyDisappearingSetting = useCallback(
     async (next: { isOverridden: boolean; durationSeconds: number | null }) => {
       if (!roomId || !currentUserId || !isMember || myDisappearingSaving)
@@ -1149,14 +1333,38 @@ export default function RoomInfoScreen() {
           },
         );
         if (error) throw error;
-        setMyDisappearingSetting({
-          isOverridden: Boolean(data?.is_overridden),
-          durationSeconds: data?.is_overridden
-            ? Number(data?.duration_seconds ?? 0)
-            : null,
-        });
-        // Personal changes are announced in the room only when the room-wide
-        // disappearing timer is enabled. The server enforces that visibility rule.
+        const confirmedSetting = {
+          isOverridden: Boolean(data?.is_overridden ?? next.isOverridden),
+          durationSeconds:
+            (data?.is_overridden ?? next.isOverridden)
+              ? Number(data?.duration_seconds ?? next.durationSeconds ?? 0)
+              : null,
+        };
+        setMyDisappearingSetting(confirmedSetting);
+        const roomDefaultIsEnabled =
+          Number(room?.disappearingMessagesDurationSeconds ?? 0) > 0;
+        if (roomDefaultIsEnabled) {
+          const returnedActivity = data?.activity ?? data?.change ?? data;
+          const activityMessage = buildRoomDisappearingActivityMessage(
+            roomId,
+            returnedActivity,
+            {
+              scope: "member",
+              durationSeconds: Number(confirmedSetting.durationSeconds ?? 0),
+              isOverridden: confirmedSetting.isOverridden,
+              actorId: currentUserId,
+            },
+          );
+          await saveRoomChatLocalMessages(currentUserId, roomId, [
+            activityMessage,
+          ]).catch((localError) =>
+            console.warn(
+              "[1Go Room Info] Personal timer updated, but its local room notice will reconcile later:",
+              localError,
+            ),
+          );
+          broadcastRoomDisappearingActivity(roomId, activityMessage);
+        }
       } catch (error) {
         setMyDisappearingSetting(previous);
         Alert.alert(
@@ -1172,6 +1380,7 @@ export default function RoomInfoScreen() {
       isMember,
       myDisappearingSaving,
       myDisappearingSetting,
+      room,
       roomId,
     ],
   );
@@ -1225,14 +1434,57 @@ export default function RoomInfoScreen() {
       );
       if (historySettingError) throw historySettingError;
 
-      setSettingsDirty(false);
-      await loadRoomInfo();
-      Alert.alert(
-        "Settings saved",
-        "Room moderation settings have been updated.",
+      // The room-wide disappearing timer is part of this same staged settings
+      // form. Do not persist it merely because an option was tapped; save it
+      // alongside the other room settings when the fixed Save button is used.
+      const nextRoomDisappearingDuration = Number(
+        room.disappearingMessagesDurationSeconds ?? 0,
       );
+      const previousRoomDisappearingDuration =
+        persistedRoomDisappearingDurationRef.current ?? 0;
+      if (nextRoomDisappearingDuration !== previousRoomDisappearingDuration) {
+        const { data: disappearingData, error: disappearingError } = await (
+          supabase as any
+        ).rpc("set_room_disappearing_default", {
+          p_room_id: roomId,
+          p_duration_seconds: nextRoomDisappearingDuration,
+        });
+        if (disappearingError) throw disappearingError;
+
+        const returnedActivity =
+          disappearingData?.activity ??
+          disappearingData?.change ??
+          disappearingData;
+        const activityMessage = buildRoomDisappearingActivityMessage(
+          roomId,
+          returnedActivity,
+          {
+            scope: "room",
+            durationSeconds: nextRoomDisappearingDuration,
+            isOverridden: false,
+            actorId: currentUserId,
+          },
+        );
+        if (currentUserId) {
+          await saveRoomChatLocalMessages(currentUserId, roomId, [
+            activityMessage,
+          ]).catch((localError) =>
+            console.warn(
+              "[1Go Room Info] Timer updated, but its local room notice will reconcile later:",
+              localError,
+            ),
+          );
+        }
+        broadcastRoomDisappearingActivity(roomId, activityMessage);
+      }
+
+      persistedRoomDisappearingDurationRef.current =
+        nextRoomDisappearingDuration;
+      setSettingsDirty(false);
+      Alert.alert("Settings saved", "Room settings have been updated.");
     } catch (error) {
-      await loadRoomInfo();
+      // Keep the user's staged values visible so a transient failure can be
+      // corrected and retried without silently discarding their edits.
       Alert.alert(
         "Could not save settings",
         error instanceof Error ? error.message : "Please try again.",
@@ -1240,7 +1492,7 @@ export default function RoomInfoScreen() {
     } finally {
       setSettingsSaving(false);
     }
-  }, [canManageRoom, loadRoomInfo, room, roomId, settingsSaving]);
+  }, [canManageRoom, currentUserId, room, roomId, settingsSaving]);
 
   const saveNotificationPreference = useCallback(
     async (nextMuted: boolean) => {
@@ -1433,7 +1685,10 @@ export default function RoomInfoScreen() {
       ) : (
         <ScrollView
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.content}
+          contentContainerStyle={[
+            styles.content,
+            { paddingBottom: canManageRoom ? 116 : 32 },
+          ]}
         >
           <View style={styles.roomImageWrap}>
             {showFallbackImage ? (
@@ -1935,10 +2190,26 @@ export default function RoomInfoScreen() {
                         return (
                           <Pressable
                             key={`room-timer-${value}`}
-                            disabled={disappearingDefaultSaving}
-                            onPress={() =>
-                              void updateRoomDisappearingDefault(value)
-                            }
+                            disabled={settingsSaving}
+                            onPress={() => {
+                              if (
+                                settingsSaving ||
+                                room.disappearingMessagesDurationSeconds ===
+                                  value
+                              ) {
+                                return;
+                              }
+                              setRoom((current) =>
+                                current
+                                  ? {
+                                      ...current,
+                                      disappearingMessagesDurationSeconds:
+                                        value,
+                                    }
+                                  : current,
+                              );
+                              setSettingsDirty(true);
+                            }}
                             style={{
                               minWidth: 68,
                               flexGrow: 1,
@@ -1954,7 +2225,7 @@ export default function RoomInfoScreen() {
                                 : colors.background,
                               alignItems: "center",
                               justifyContent: "center",
-                              opacity: disappearingDefaultSaving ? 0.6 : 1,
+                              opacity: settingsSaving ? 0.6 : 1,
                             }}
                           >
                             <Text
@@ -1979,7 +2250,7 @@ export default function RoomInfoScreen() {
                       ]}
                     >
                       Changes to the room default appear as a system notice in
-                      the conversation.
+                      the conversation after you save room settings.
                     </Text>
                   </View>
                 ) : null}
@@ -2334,25 +2605,6 @@ export default function RoomInfoScreen() {
                   You have unsaved room settings. Save changes to apply them.
                 </Text>
               ) : null}
-              <Pressable
-                onPress={() => void saveModerationSettings()}
-                disabled={settingsSaving || !settingsDirty}
-                style={[
-                  styles.primaryButton,
-                  {
-                    backgroundColor: colors.primary,
-                    marginTop: 14,
-                    opacity: settingsSaving || !settingsDirty ? 0.65 : 1,
-                  },
-                ]}
-              >
-                {settingsSaving ? (
-                  <ActivityIndicator color="#FFFFFF" />
-                ) : (
-                  <Ionicons name="save-outline" size={18} color="#FFFFFF" />
-                )}
-                <Text style={styles.primaryButtonText}>Save room settings</Text>
-              </Pressable>
             </View>
           ) : (
             <View
@@ -2558,6 +2810,39 @@ export default function RoomInfoScreen() {
           ) : null}
         </ScrollView>
       )}
+
+      {!loading && room && canManageRoom ? (
+        <View
+          style={[
+            styles.floatingSaveBar,
+            {
+              backgroundColor: colors.surface,
+              borderTopColor: colors.divider,
+            },
+          ]}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Save room settings"
+            onPress={() => void saveModerationSettings()}
+            disabled={settingsSaving || !settingsDirty}
+            style={[
+              styles.primaryButton,
+              {
+                backgroundColor: colors.primary,
+                opacity: settingsSaving || !settingsDirty ? 0.58 : 1,
+              },
+            ]}
+          >
+            {settingsSaving ? (
+              <ActivityIndicator color="#FFFFFF" />
+            ) : (
+              <Ionicons name="save-outline" size={18} color="#FFFFFF" />
+            )}
+            <Text style={styles.primaryButtonText}>Save room settings</Text>
+          </Pressable>
+        </View>
+      ) : null}
 
       <Modal
         visible={editModalVisible}
@@ -3109,6 +3394,22 @@ const styles = StyleSheet.create({
     padding: 24,
   },
   content: { padding: 18, paddingBottom: 32 },
+  floatingSaveBar: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 24,
+    zIndex: 20,
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    paddingBottom: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    elevation: 12,
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: -3 },
+    shadowOpacity: 0.1,
+    shadowRadius: 8,
+  },
   roomImageWrap: {
     width: 112,
     height: 112,

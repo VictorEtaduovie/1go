@@ -5965,7 +5965,7 @@ export default function PrivateChatScreen() {
     chatBackgroundColor ??
     (globalChatBackgroundColor === "auto"
       ? scheme === "dark"
-        ? "#202B3C"
+        ? colors.background
         : "#F2F4F7"
       : globalChatBackgroundColor);
   const chatDoodleAppearanceMode = useMemo<"light" | "dark">(() => {
@@ -15031,7 +15031,6 @@ export default function PrivateChatScreen() {
               style={styles.chatWallpaperImage}
               imageStyle={styles.chatWallpaperImageInner}
             />
-            <View pointerEvents="none" style={styles.chatWallpaperOverlay} />
           </>
         ) : null}
       </View>
@@ -19847,11 +19846,7 @@ const styles = StyleSheet.create({
   },
   blockBannerText: { flex: 1, fontSize: 11.5 },
   chatWallpaperImage: { ...StyleSheet.absoluteFill },
-  chatWallpaperImageInner: { opacity: 0.28 },
-  chatWallpaperOverlay: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: "rgba(0,0,0,.08)",
-  },
+  chatWallpaperImageInner: { opacity: 1 },
   forwardSheet: {
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,

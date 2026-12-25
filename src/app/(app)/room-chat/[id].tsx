@@ -340,413 +340,608 @@ type CameraPhoto = {
   mimeType: string;
 };
 
-type RoomImageCropRect = {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
+type RoomPendingMedia =
+  | ({ kind: "image" } & CameraPhoto)
+  | {
+      kind: "video";
+      uri: string;
+      mimeType?: string | null;
+      width?: number;
+      height?: number;
+      duration?: number | null;
+    };
+
+type RoomCropRect = { x: number; y: number; width: number; height: number };
+type RoomImageCropModalProps = {
+  visible: boolean;
+  media: CameraPhoto | null;
+  onCancel: () => void;
+  onApply: (result: {
+    uri: string;
+    width: number;
+    height: number;
+    mimeType: string;
+  }) => void;
 };
-type RoomCropAspect = "original" | "square" | "4:3" | "16:9";
 
-function createRoomCropRect(
-  imageWidth: number,
-  imageHeight: number,
-  aspectRatio: number,
-): RoomImageCropRect {
-  const maxWidth = imageWidth * 0.88;
-  const maxHeight = imageHeight * 0.88;
-  let width = maxWidth;
-  let height = width / aspectRatio;
-  if (height > maxHeight) {
-    height = maxHeight;
-    width = height * aspectRatio;
-  }
-  return {
-    x: (imageWidth - width) / 2,
-    y: (imageHeight - height) / 2,
-    width,
-    height,
-  };
-}
+type CropDragMode =
+  | "move"
+  | "left"
+  | "right"
+  | "top"
+  | "bottom"
+  | "top-left"
+  | "top-right"
+  | "bottom-left"
+  | "bottom-right"
+  | "create";
 
-function RoomImageCropEditor({
+function RoomImageCropModal({
   visible,
-  uri,
-  imageWidth,
-  imageHeight,
+  media,
   onCancel,
   onApply,
-}: {
-  visible: boolean;
-  uri: string;
-  imageWidth: number;
-  imageHeight: number;
-  onCancel: () => void;
-  onApply: (photo: CameraPhoto) => void;
-}) {
-  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
-  const [aspect, setAspect] = useState<RoomCropAspect>("original");
-  const [cropRect, setCropRect] = useState<RoomImageCropRect | null>(null);
-  const cropRectRef = useRef<RoomImageCropRect | null>(null);
+}: RoomImageCropModalProps) {
+  const [viewport, setViewport] = useState({ width: 0, height: 0 });
+  const [sourceSize, setSourceSize] = useState({ width: 0, height: 0 });
+  const [cropBox, setCropBox] = useState<RoomCropRect | null>(null);
+  const cropBoxRef = useRef<RoomCropRect | null>(null);
+  cropBoxRef.current = cropBox;
   const [processing, setProcessing] = useState(false);
-  const dragStartRef = useRef<RoomImageCropRect | null>(null);
-
-  const maxCanvasWidth = Math.max(220, Math.min(windowWidth - 36, 520));
-  const maxCanvasHeight = Math.max(220, Math.min(windowHeight - 250, 560));
-  const sourceRatio = Math.max(1, imageWidth) / Math.max(1, imageHeight);
-  const scale = Math.min(maxCanvasWidth / sourceRatio, maxCanvasHeight);
-  const displayWidth = sourceRatio * scale;
-  const displayHeight = scale;
-
-  const updateCropRect = useCallback((next: RoomImageCropRect) => {
-    cropRectRef.current = next;
-    setCropRect(next);
-  }, []);
+  const dragOriginRef = useRef<{
+    x: number;
+    y: number;
+    crop: RoomCropRect;
+    mode: CropDragMode;
+  } | null>(null);
 
   useEffect(() => {
-    if (!visible) return;
-    setAspect("original");
-    updateCropRect(
-      createRoomCropRect(displayWidth, displayHeight, sourceRatio),
+    if (!visible || !media) return;
+    setCropBox(null);
+    setSourceSize({
+      width: Number(media.width) > 0 ? Number(media.width) : 0,
+      height: Number(media.height) > 0 ? Number(media.height) : 0,
+    });
+    if (!(Number(media.width) > 0 && Number(media.height) > 0)) {
+      Image.getSize(
+        media.uri,
+        (width, height) => setSourceSize({ width, height }),
+        () =>
+          Alert.alert(
+            "Photo unavailable",
+            "The image dimensions could not be read.",
+          ),
+      );
+    }
+  }, [visible, media?.uri, media?.width, media?.height]);
+
+  const imageRect = useMemo(() => {
+    if (
+      !viewport.width ||
+      !viewport.height ||
+      !sourceSize.width ||
+      !sourceSize.height
+    )
+      return null;
+    const scale = Math.min(
+      viewport.width / sourceSize.width,
+      viewport.height / sourceSize.height,
     );
-  }, [visible, uri, displayWidth, displayHeight, sourceRatio, updateCropRect]);
+    const width = sourceSize.width * scale;
+    const height = sourceSize.height * scale;
+    return {
+      x: (viewport.width - width) / 2,
+      y: (viewport.height - height) / 2,
+      width,
+      height,
+      scale,
+    };
+  }, [viewport, sourceSize]);
+  const imageRectRef = useRef<typeof imageRect>(imageRect);
+  imageRectRef.current = imageRect;
+
+  useEffect(() => {
+    if (!visible || !imageRect) return;
+    // Begin with the whole image selected. The user can pull any edge or
+    // corner inward to create any crop shape; no ratio is imposed.
+    setCropBox({
+      x: imageRect.x,
+      y: imageRect.y,
+      width: imageRect.width,
+      height: imageRect.height,
+    });
+  }, [visible, imageRect, media?.uri]);
 
   const panResponder = useMemo(
     () =>
       PanResponder.create({
+        // Keep this responder stable for the complete drag. Recreating it when
+        // cropBox changes interrupts Android gestures after the first movement.
         onStartShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponder: () => true,
-        onPanResponderGrant: () => {
-          dragStartRef.current = cropRectRef.current;
+        onMoveShouldSetPanResponder: (_event, gesture) =>
+          Math.abs(gesture.dx) > 1 || Math.abs(gesture.dy) > 1,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (event) => {
+          const rect = imageRectRef.current;
+          const box = cropBoxRef.current;
+          if (!rect || !box) return;
+          const x = Number(event.nativeEvent.locationX || 0);
+          const y = Number(event.nativeEvent.locationY || 0);
+          // Generous hit area makes the four edges/corners easy to grab on a phone.
+          const edge = 38;
+          const nearLeft = Math.abs(x - box.x) <= edge;
+          const nearRight = Math.abs(x - (box.x + box.width)) <= edge;
+          const nearTop = Math.abs(y - box.y) <= edge;
+          const nearBottom = Math.abs(y - (box.y + box.height)) <= edge;
+          const inside =
+            x >= box.x &&
+            x <= box.x + box.width &&
+            y >= box.y &&
+            y <= box.y + box.height;
+          let mode: CropDragMode = "move";
+          if (!inside) mode = "create";
+          else if (nearLeft && nearTop) mode = "top-left";
+          else if (nearRight && nearTop) mode = "top-right";
+          else if (nearLeft && nearBottom) mode = "bottom-left";
+          else if (nearRight && nearBottom) mode = "bottom-right";
+          else if (nearLeft) mode = "left";
+          else if (nearRight) mode = "right";
+          else if (nearTop) mode = "top";
+          else if (nearBottom) mode = "bottom";
+          dragOriginRef.current = { x, y, crop: { ...box }, mode };
         },
         onPanResponderMove: (_event, gesture) => {
-          const start = dragStartRef.current;
-          if (!start) return;
-          updateCropRect({
-            ...start,
-            x: Math.max(
-              0,
-              Math.min(displayWidth - start.width, start.x + gesture.dx),
-            ),
-            y: Math.max(
-              0,
-              Math.min(displayHeight - start.height, start.y + gesture.dy),
-            ),
-          });
+          const origin = dragOriginRef.current;
+          const rect = imageRectRef.current;
+          if (!origin || !rect) return;
+          const minX = rect.x;
+          const minY = rect.y;
+          const maxX = rect.x + rect.width;
+          const maxY = rect.y + rect.height;
+          const dx = gesture.dx;
+          const dy = gesture.dy;
+          const start = origin.crop;
+          const minSize = 28;
+          let next: RoomCropRect = { ...start };
+
+          if (origin.mode === "move") {
+            next.x = Math.max(minX, Math.min(maxX - start.width, start.x + dx));
+            next.y = Math.max(
+              minY,
+              Math.min(maxY - start.height, start.y + dy),
+            );
+          } else if (origin.mode === "create") {
+            const x1 = Math.max(minX, Math.min(maxX, origin.x));
+            const y1 = Math.max(minY, Math.min(maxY, origin.y));
+            const x2 = Math.max(minX, Math.min(maxX, origin.x + dx));
+            const y2 = Math.max(minY, Math.min(maxY, origin.y + dy));
+            next = {
+              x: Math.min(x1, x2),
+              y: Math.min(y1, y2),
+              width: Math.max(minSize, Math.abs(x2 - x1)),
+              height: Math.max(minSize, Math.abs(y2 - y1)),
+            };
+            next.width = Math.min(next.width, maxX - next.x);
+            next.height = Math.min(next.height, maxY - next.y);
+          } else {
+            const hasLeft = origin.mode.includes("left");
+            const hasRight = origin.mode.includes("right");
+            const hasTop = origin.mode.includes("top");
+            const hasBottom = origin.mode.includes("bottom");
+            if (hasLeft) {
+              const left = Math.max(
+                minX,
+                Math.min(start.x + start.width - minSize, start.x + dx),
+              );
+              next.x = left;
+              next.width = start.x + start.width - left;
+            }
+            if (hasRight) {
+              next.width = Math.max(
+                minSize,
+                Math.min(maxX - start.x, start.width + dx),
+              );
+            }
+            if (hasTop) {
+              const top = Math.max(
+                minY,
+                Math.min(start.y + start.height - minSize, start.y + dy),
+              );
+              next.y = top;
+              next.height = start.y + start.height - top;
+            }
+            if (hasBottom) {
+              next.height = Math.max(
+                minSize,
+                Math.min(maxY - start.y, start.height + dy),
+              );
+            }
+          }
+          cropBoxRef.current = next;
+          setCropBox(next);
         },
         onPanResponderRelease: () => {
-          dragStartRef.current = null;
+          dragOriginRef.current = null;
         },
         onPanResponderTerminate: () => {
-          dragStartRef.current = null;
+          dragOriginRef.current = null;
         },
       }),
-    [displayWidth, displayHeight, updateCropRect],
-  );
-
-  const chooseAspect = useCallback(
-    (nextAspect: RoomCropAspect) => {
-      setAspect(nextAspect);
-      const ratio =
-        nextAspect === "original"
-          ? sourceRatio
-          : nextAspect === "square"
-            ? 1
-            : nextAspect === "4:3"
-              ? 4 / 3
-              : 16 / 9;
-      updateCropRect(createRoomCropRect(displayWidth, displayHeight, ratio));
-    },
-    [displayWidth, displayHeight, sourceRatio, updateCropRect],
+    [],
   );
 
   const applyCrop = useCallback(async () => {
-    if (!cropRect || processing) return;
+    if (
+      !media ||
+      !imageRect ||
+      !cropBox ||
+      !sourceSize.width ||
+      !sourceSize.height ||
+      processing
+    )
+      return;
     setProcessing(true);
     try {
-      const scaleX = imageWidth / displayWidth;
-      const scaleY = imageHeight / displayHeight;
       const originX = Math.max(
         0,
-        Math.min(imageWidth - 1, Math.floor(cropRect.x * scaleX)),
+        Math.min(
+          sourceSize.width - 1,
+          Math.round((cropBox.x - imageRect.x) / imageRect.scale),
+        ),
       );
       const originY = Math.max(
         0,
-        Math.min(imageHeight - 1, Math.floor(cropRect.y * scaleY)),
+        Math.min(
+          sourceSize.height - 1,
+          Math.round((cropBox.y - imageRect.y) / imageRect.scale),
+        ),
       );
-      const cropWidth = Math.max(
+      const width = Math.max(
         1,
-        Math.min(imageWidth - originX, Math.round(cropRect.width * scaleX)),
+        Math.min(
+          sourceSize.width - originX,
+          Math.round(cropBox.width / imageRect.scale),
+        ),
       );
-      const cropHeight = Math.max(
+      const height = Math.max(
         1,
-        Math.min(imageHeight - originY, Math.round(cropRect.height * scaleY)),
+        Math.min(
+          sourceSize.height - originY,
+          Math.round(cropBox.height / imageRect.scale),
+        ),
       );
+      if (
+        originX === 0 &&
+        originY === 0 &&
+        width >= sourceSize.width - 1 &&
+        height >= sourceSize.height - 1
+      ) {
+        onApply({
+          uri: media.uri,
+          width: sourceSize.width,
+          height: sourceSize.height,
+          mimeType: media.mimeType || "image/jpeg",
+        });
+        return;
+      }
+      const format = String(media.mimeType || "")
+        .toLowerCase()
+        .includes("png")
+        ? ImageManipulator.SaveFormat.PNG
+        : String(media.mimeType || "")
+              .toLowerCase()
+              .includes("webp")
+          ? ImageManipulator.SaveFormat.WEBP
+          : ImageManipulator.SaveFormat.JPEG;
       const result = await ImageManipulator.manipulateAsync(
-        uri,
-        [{ crop: { originX, originY, width: cropWidth, height: cropHeight } }],
-        { compress: 0.95, format: ImageManipulator.SaveFormat.JPEG },
+        media.uri,
+        [{ crop: { originX, originY, width, height } }],
+        {
+          compress: format === ImageManipulator.SaveFormat.PNG ? 1 : 0.96,
+          format,
+        },
       );
       onApply({
         uri: result.uri,
         width: result.width,
         height: result.height,
-        mimeType: "image/jpeg",
+        mimeType:
+          format === ImageManipulator.SaveFormat.PNG
+            ? "image/png"
+            : format === ImageManipulator.SaveFormat.WEBP
+              ? "image/webp"
+              : "image/jpeg",
       });
     } catch (error: any) {
       Alert.alert(
-        "Crop failed",
+        "Unable to adjust photo",
         error?.message ||
-          "Unable to crop this image. The original image is unchanged.",
+          "The image could not be adjusted. Your original image is unchanged.",
       );
     } finally {
       setProcessing(false);
     }
-  }, [
-    cropRect,
-    processing,
-    imageWidth,
-    imageHeight,
-    displayWidth,
-    displayHeight,
-    uri,
-    onApply,
-  ]);
+  }, [cropBox, imageRect, media, onApply, processing, sourceSize]);
 
-  const options: { key: RoomCropAspect; label: string }[] = [
-    { key: "original", label: "Original" },
-    { key: "square", label: "1:1" },
-    { key: "4:3", label: "4:3" },
-    { key: "16:9", label: "16:9" },
-  ];
+  const handleSize = 13;
+  const handles = cropBox
+    ? [
+        { left: cropBox.x - handleSize / 2, top: cropBox.y - handleSize / 2 },
+        {
+          left: cropBox.x + cropBox.width - handleSize / 2,
+          top: cropBox.y - handleSize / 2,
+        },
+        {
+          left: cropBox.x - handleSize / 2,
+          top: cropBox.y + cropBox.height - handleSize / 2,
+        },
+        {
+          left: cropBox.x + cropBox.width - handleSize / 2,
+          top: cropBox.y + cropBox.height - handleSize / 2,
+        },
+      ]
+    : [];
+  const edgeHandles = cropBox
+    ? [
+        {
+          left: cropBox.x + cropBox.width / 2 - 8,
+          top: cropBox.y - 3,
+          width: 16,
+          height: 6,
+        },
+        {
+          left: cropBox.x + cropBox.width / 2 - 8,
+          top: cropBox.y + cropBox.height - 3,
+          width: 16,
+          height: 6,
+        },
+        {
+          left: cropBox.x - 3,
+          top: cropBox.y + cropBox.height / 2 - 8,
+          width: 6,
+          height: 16,
+        },
+        {
+          left: cropBox.x + cropBox.width - 3,
+          top: cropBox.y + cropBox.height / 2 - 8,
+          width: 6,
+          height: 16,
+        },
+      ]
+    : [];
 
   return (
     <Modal
       visible={visible}
       animationType="slide"
       presentationStyle="fullScreen"
-      onRequestClose={onCancel}
+      onRequestClose={() => {
+        if (!processing) onCancel();
+      }}
     >
-      <View style={{ flex: 1, backgroundColor: "#080D17", paddingTop: 12 }}>
-        <View
-          style={{
-            height: 54,
-            paddingHorizontal: 18,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <TouchableOpacity
-            disabled={processing}
-            onPress={onCancel}
-            style={{ padding: 8 }}
+      <View style={{ flex: 1, backgroundColor: "#0B1220" }}>
+        <SafeAreaView style={{ flex: 1 }}>
+          <View
+            style={{
+              height: 58,
+              paddingHorizontal: 18,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
           >
-            <Text style={{ color: "#FFFFFF", fontSize: 15, fontWeight: "600" }}>
-              Cancel
-            </Text>
-          </TouchableOpacity>
-          <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "800" }}>
-            Crop photo
-          </Text>
-          <TouchableOpacity
-            disabled={processing || !cropRect}
-            onPress={() => void applyCrop()}
-            style={{ padding: 8, opacity: processing || !cropRect ? 0.5 : 1 }}
-          >
-            {processing ? (
-              <ActivityIndicator color="#FFFFFF" />
-            ) : (
+            <Pressable onPress={onCancel} disabled={processing} hitSlop={12}>
               <Text
-                style={{ color: "#60A5FA", fontSize: 15, fontWeight: "800" }}
+                style={{ color: "#FFFFFF", fontSize: 15, fontWeight: "600" }}
               >
-                Apply
+                Cancel
               </Text>
-            )}
-          </TouchableOpacity>
-        </View>
-
-        <View
-          style={{
-            flex: 1,
-            alignItems: "center",
-            justifyContent: "center",
-            paddingHorizontal: 12,
-          }}
-        >
-          {cropRect ? (
-            <View
-              style={{
-                width: displayWidth,
-                height: displayHeight,
-                overflow: "hidden",
-              }}
+            </Pressable>
+            <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "800" }}>
+              Adjust photo
+            </Text>
+            <Pressable
+              onPress={() => void applyCrop()}
+              disabled={!cropBox || processing}
+              hitSlop={12}
             >
+              {processing ? (
+                <ActivityIndicator color="#FFFFFF" />
+              ) : (
+                <Text
+                  style={{
+                    color: "#FFFFFF",
+                    fontSize: 15,
+                    fontWeight: "800",
+                    opacity: cropBox ? 1 : 0.45,
+                  }}
+                >
+                  Done
+                </Text>
+              )}
+            </Pressable>
+          </View>
+
+          <View
+            style={{
+              flex: 1,
+              marginHorizontal: 12,
+              marginVertical: 12,
+              overflow: "hidden",
+              backgroundColor: "#050A13",
+              borderRadius: 12,
+            }}
+            onLayout={(event) => {
+              const { width, height } = event.nativeEvent.layout;
+              setViewport((current) =>
+                current.width === width && current.height === height
+                  ? current
+                  : { width, height },
+              );
+            }}
+          >
+            {media?.uri && imageRect ? (
               <Image
-                source={{ uri }}
-                style={{ width: displayWidth, height: displayHeight }}
-                resizeMode="stretch"
-              />
-              <View
-                pointerEvents="none"
+                source={{ uri: media.uri }}
+                resizeMode="contain"
                 style={{
                   position: "absolute",
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  height: cropRect.y,
-                  backgroundColor: "rgba(0,0,0,.58)",
+                  left: imageRect.x,
+                  top: imageRect.y,
+                  width: imageRect.width,
+                  height: imageRect.height,
                 }}
               />
-              <View
-                pointerEvents="none"
-                style={{
-                  position: "absolute",
-                  top: cropRect.y + cropRect.height,
-                  left: 0,
-                  right: 0,
-                  height: Math.max(
-                    0,
-                    displayHeight - cropRect.y - cropRect.height,
-                  ),
-                  backgroundColor: "rgba(0,0,0,.58)",
-                }}
-              />
-              <View
-                pointerEvents="none"
-                style={{
-                  position: "absolute",
-                  top: cropRect.y,
-                  left: 0,
-                  width: cropRect.x,
-                  height: cropRect.height,
-                  backgroundColor: "rgba(0,0,0,.58)",
-                }}
-              />
-              <View
-                pointerEvents="none"
-                style={{
-                  position: "absolute",
-                  top: cropRect.y,
-                  left: cropRect.x + cropRect.width,
-                  width: Math.max(
-                    0,
-                    displayWidth - cropRect.x - cropRect.width,
-                  ),
-                  height: cropRect.height,
-                  backgroundColor: "rgba(0,0,0,.58)",
-                }}
-              />
-              <View
-                {...panResponder.panHandlers}
-                style={{
-                  position: "absolute",
-                  left: cropRect.x,
-                  top: cropRect.y,
-                  width: cropRect.width,
-                  height: cropRect.height,
-                  borderWidth: 2,
-                  borderColor: "#FFFFFF",
-                  backgroundColor: "transparent",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
+            ) : null}
+            {cropBox ? (
+              <>
                 <View
                   pointerEvents="none"
                   style={{
-                    width: "100%",
-                    height: "33.333%",
-                    borderTopWidth: StyleSheet.hairlineWidth,
-                    borderBottomWidth: StyleSheet.hairlineWidth,
-                    borderColor: "rgba(255,255,255,.65)",
+                    position: "absolute",
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    height: cropBox.y,
+                    backgroundColor: "rgba(0,0,0,0.58)",
                   }}
                 />
                 <View
                   pointerEvents="none"
                   style={{
                     position: "absolute",
-                    top: 0,
+                    left: 0,
+                    right: 0,
+                    top: cropBox.y + cropBox.height,
                     bottom: 0,
-                    left: "33.333%",
-                    width: "33.333%",
-                    borderLeftWidth: StyleSheet.hairlineWidth,
-                    borderRightWidth: StyleSheet.hairlineWidth,
-                    borderColor: "rgba(255,255,255,.65)",
+                    backgroundColor: "rgba(0,0,0,0.58)",
                   }}
                 />
-                {[
-                  { left: -5, top: -5 },
-                  { right: -5, top: -5 },
-                  { left: -5, bottom: -5 },
-                  { right: -5, bottom: -5 },
-                ].map((position, index) => (
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: cropBox.y,
+                    width: cropBox.x,
+                    height: cropBox.height,
+                    backgroundColor: "rgba(0,0,0,0.58)",
+                  }}
+                />
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left: cropBox.x + cropBox.width,
+                    right: 0,
+                    top: cropBox.y,
+                    height: cropBox.height,
+                    backgroundColor: "rgba(0,0,0,0.58)",
+                  }}
+                />
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left: cropBox.x,
+                    top: cropBox.y,
+                    width: cropBox.width,
+                    height: cropBox.height,
+                    borderWidth: 1.5,
+                    borderColor: "#FFFFFF",
+                  }}
+                >
                   <View
-                    key={index}
+                    style={{
+                      position: "absolute",
+                      left: "33.333%",
+                      top: 0,
+                      bottom: 0,
+                      width: 1,
+                      backgroundColor: "rgba(255,255,255,0.45)",
+                    }}
+                  />
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: "66.666%",
+                      top: 0,
+                      bottom: 0,
+                      width: 1,
+                      backgroundColor: "rgba(255,255,255,0.45)",
+                    }}
+                  />
+                  <View
+                    style={{
+                      position: "absolute",
+                      top: "33.333%",
+                      left: 0,
+                      right: 0,
+                      height: 1,
+                      backgroundColor: "rgba(255,255,255,0.45)",
+                    }}
+                  />
+                  <View
+                    style={{
+                      position: "absolute",
+                      top: "66.666%",
+                      left: 0,
+                      right: 0,
+                      height: 1,
+                      backgroundColor: "rgba(255,255,255,0.45)",
+                    }}
+                  />
+                </View>
+                {handles.map((position, index) => (
+                  <View
+                    key={`corner-${index}`}
                     pointerEvents="none"
                     style={[
                       {
                         position: "absolute",
-                        width: 10,
-                        height: 10,
-                        borderRadius: 5,
+                        width: handleSize,
+                        height: handleSize,
+                        borderRadius: handleSize / 2,
                         backgroundColor: "#FFFFFF",
+                        borderWidth: 2,
+                        borderColor: "#344054",
                       },
                       position,
                     ]}
                   />
                 ))}
-              </View>
-            </View>
-          ) : (
-            <ActivityIndicator color="#FFFFFF" />
-          )}
-        </View>
-
-        <View
-          style={{
-            paddingHorizontal: 20,
-            paddingTop: 12,
-            paddingBottom: 24,
-            gap: 12,
-          }}
-        >
-          <Text
-            style={{
-              color: "rgba(255,255,255,.72)",
-              textAlign: "center",
-              fontSize: 12,
-            }}
-          >
-            Drag the frame to choose which part of the photo to keep.
-          </Text>
-          <View
-            style={{ flexDirection: "row", justifyContent: "center", gap: 8 }}
-          >
-            {options.map((option) => (
-              <TouchableOpacity
-                key={option.key}
-                disabled={processing}
-                onPress={() => chooseAspect(option.key)}
-                style={{
-                  paddingHorizontal: 15,
-                  paddingVertical: 9,
-                  borderRadius: 18,
-                  backgroundColor:
-                    aspect === option.key ? "#2563EB" : "#1B2638",
-                  borderWidth: 1,
-                  borderColor: aspect === option.key ? "#60A5FA" : "#344054",
-                }}
-              >
-                <Text
-                  style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}
-                >
-                  {option.label}
-                </Text>
-              </TouchableOpacity>
-            ))}
+                {edgeHandles.map((position, index) => (
+                  <View
+                    key={`edge-${index}`}
+                    pointerEvents="none"
+                    style={[
+                      {
+                        position: "absolute",
+                        borderRadius: 4,
+                        backgroundColor: "#FFFFFF",
+                        borderWidth: 1,
+                        borderColor: "#344054",
+                      },
+                      position,
+                    ]}
+                  />
+                ))}
+              </>
+            ) : null}
+            <View
+              {...panResponder.panHandlers}
+              collapsable={false}
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                top: 0,
+                bottom: 0,
+                backgroundColor: "transparent",
+              }}
+            />
           </View>
-        </View>
+        </SafeAreaView>
       </View>
     </Modal>
   );
@@ -1003,6 +1198,143 @@ function normalizeRoomActivityMetadata(value: any): Record<string, any> {
     ...(joinedUserName != null
       ? { joinedUserName: String(joinedUserName) }
       : {}),
+  };
+}
+
+/** Room timer changes are ordered room-log events, not ordinary chat messages.
+ * Convert them into a durable, renderable system row after the ordered sync
+ * returns the event. The ID is derived from the server sequence so a local
+ * optimistic announcement and a later log replay replace the same row. */
+function isRoomDisappearingSettingsChange(change: any): boolean {
+  const changeType = String(change?.change_type || "").toLowerCase();
+  const entityType = String(change?.entity_type || "").toLowerCase();
+  return (
+    changeType.includes("disappearing") ||
+    (entityType.includes("setting") &&
+      String(
+        change?.payload?.systemEvent ?? change?.payload?.system_event ?? "",
+      ) === "room_disappearing_settings_changed")
+  );
+}
+
+function roomDisappearingActivityToMessage(
+  roomId: string,
+  activity: any,
+  fallback: {
+    scope?: "room" | "member";
+    durationSeconds?: number;
+    isOverridden?: boolean;
+    actorId?: string | null;
+    createdAt?: string;
+  } = {},
+): Record<string, any> | null {
+  if (!activity || typeof activity !== "object") return null;
+  const payload =
+    activity.payload && typeof activity.payload === "object"
+      ? activity.payload
+      : activity;
+  const nested =
+    payload.systemActivity ||
+    payload.system_activity ||
+    activity.systemActivity ||
+    activity.system_activity ||
+    {};
+  const source = { ...payload, ...nested };
+  const entityType = String(activity.entity_type || "").toLowerCase();
+  const inferredScope = entityType.includes("member")
+    ? "member"
+    : entityType.includes("room") || entityType.includes("setting")
+      ? "room"
+      : source.is_overridden != null || source.isOverridden != null
+        ? "member"
+        : "room";
+  const rawScope = String(
+    source.scope ??
+      source.setting_scope ??
+      source.settingScope ??
+      fallback.scope ??
+      inferredScope,
+  )
+    .trim()
+    .toLowerCase();
+  const scope = [
+    "room",
+    "room-wide",
+    "room_default",
+    "group",
+    "all",
+    "everyone",
+    "global",
+  ].includes(rawScope)
+    ? "room"
+    : "member";
+  const rawDuration =
+    source.duration_seconds ??
+    source.durationSeconds ??
+    source.timer_seconds ??
+    source.timerSeconds ??
+    fallback.durationSeconds ??
+    0;
+  const durationSeconds = Number(rawDuration);
+  const rawOverride =
+    source.is_overridden ?? source.isOverridden ?? fallback.isOverridden;
+  const isOverridden =
+    rawOverride == null
+      ? scope === "member"
+      : rawOverride === true || rawOverride === 1 || rawOverride === "true";
+  const actorId = String(
+    source.actor_id ??
+      source.actorId ??
+      source.changed_by ??
+      activity.sender_id ??
+      fallback.actorId ??
+      "",
+  );
+  const createdAt = String(
+    activity.created_at ??
+      activity.createdAt ??
+      source.changed_at ??
+      source.updated_at ??
+      fallback.createdAt ??
+      new Date().toISOString(),
+  );
+  const sequence = Number(
+    activity.sequence ?? activity.change_sequence ?? source.sequence ?? 0,
+  );
+  const suppliedId = String(
+    activity.activity_id ??
+      activity.entity_id ??
+      activity.id ??
+      source.activity_id ??
+      "",
+  );
+  const stableId =
+    sequence > 0
+      ? `system-activity-${sequence}`
+      : suppliedId
+        ? suppliedId.startsWith("system-activity-")
+          ? suppliedId
+          : `system-activity-${suppliedId}`
+        : `room-disappearing-${roomId}-${scope}-${actorId || "member"}-${createdAt}-${Number.isFinite(durationSeconds) ? durationSeconds : 0}`;
+  const actorName = source.actor_name ?? source.actorName ?? null;
+
+  return {
+    id: stableId,
+    room_id: roomId,
+    sender_id: actorId,
+    message_type: "system",
+    message_body: null,
+    media_url: null,
+    view_once: false,
+    created_at: createdAt,
+    attachment_metadata: {
+      systemEvent: "room_disappearing_settings_changed",
+      scope,
+      durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : 0,
+      isOverridden,
+      actor_id: actorId,
+      ...(actorName ? { actor_name: String(actorName) } : {}),
+    },
   };
 }
 
@@ -2400,6 +2732,7 @@ type MentionMember = {
 };
 
 type RoomScreenCacheEntry = {
+  userId: string;
   room: RoomData;
   roomName: string;
   roomDescription: string;
@@ -2418,10 +2751,22 @@ const roomScrollPositionCache = new Map<
 >();
 const roomScrollPositionCacheKey = (userId: string, roomId: string) =>
   `${userId}:${roomId}`;
+type RoomScrollPositionPreference = {
+  offsetY?: number;
+  wasAtLatest: boolean;
+  distanceFromBottom?: number;
+  savedAt?: number;
+};
+// This is the durable key in the account's encrypted SQLite
+// offline_local_preferences table, matching Private Chat's
+// `private_chat_scroll:${chatId}` preference.
+const roomScrollPreferenceKey = (roomId: string) =>
+  `room_chat_scroll:${roomId}`;
+// Retained only to migrate values written by older Room Chat versions.
 const ROOM_SCROLL_POSITION_KEY_PREFIX = "1go:room-chat-scroll-position:v1:";
 const ROOM_VIEW_ONCE_AUDIT_KEY_PREFIX = "1go:room-view-once-audit:v1:";
 const ROOM_DELIVERY_RETRY_GRACE_MS = 24 * 60 * 60 * 1000;
-const roomScrollPositionKey = (userId: string, roomId: string) =>
+const legacyRoomScrollPositionKey = (userId: string, roomId: string) =>
   `${ROOM_SCROLL_POSITION_KEY_PREFIX}${userId}:${roomId}`;
 const roomViewOnceAuditKey = (userId: string, roomId: string) =>
   `${ROOM_VIEW_ONCE_AUDIT_KEY_PREFIX}${userId}:${roomId}`;
@@ -5996,7 +6341,23 @@ export default function RoomChatScreen() {
   const requestedMessageId = Array.isArray(params.messageId)
     ? params.messageId[0] || ""
     : params.messageId || "";
-  const initialRoomCache = roomScreenCache.get(roomId);
+  const initialRoomCacheCandidate = roomScreenCache.get(roomId);
+  const initialRoomCache =
+    activeRoomScrollOwnerId &&
+    initialRoomCacheCandidate?.userId === activeRoomScrollOwnerId
+      ? initialRoomCacheCandidate
+      : undefined;
+  // Use a warm room snapshot only when it belongs to the currently signed-in
+  // account. View Once content is never revived from the ordinary warm cache;
+  // content-free audit cards remain safe to display.
+  const initialWarmRoomMessages = (initialRoomCache?.messages ?? []).filter(
+    (message) => !message.viewOnce || message.viewOnceAuditOnly,
+  );
+  const initialWarmRoomScrollPosition = activeRoomScrollOwnerId
+    ? roomScrollPositionCache.get(
+        roomScrollPositionCacheKey(activeRoomScrollOwnerId, roomId),
+      )
+    : undefined;
 
   const [, requestCameraPermission] = Camera.useCameraPermissions();
   const [, requestMicrophonePermission] = Camera.useMicrophonePermissions();
@@ -6022,23 +6383,39 @@ export default function RoomChatScreen() {
   const loadOlderRoomMessagesRef = useRef<(() => void) | null>(null);
   // Room lists are chronological. Store the raw vertical offset like Private
   // Chat stores its inverted-list offset, plus whether the reader was at latest.
-  const restoredRoomDistanceFromBottomRef = useRef<number | null>(null);
-  const restoredLegacyRoomScrollOffsetRef = useRef<number | null>(null);
+  const restoredRoomDistanceFromBottomRef = useRef<number | null>(
+    initialWarmRoomScrollPosition?.wasAtLatest ? 0 : null,
+  );
+  const restoredLegacyRoomScrollOffsetRef = useRef<number | null>(
+    initialWarmRoomScrollPosition && !initialWarmRoomScrollPosition.wasAtLatest
+      ? initialWarmRoomScrollPosition.offsetY
+      : null,
+  );
   const roomScrollRestoreAppliedRef = useRef(false);
+  // Keep a restored latest-position anchored to the real end while media rows
+  // finish resolving their dimensions. A manual drag or explicit message jump
+  // releases this lock so it never fights the reader.
+  const roomRestoreFollowLatestRef = useRef(false);
   const retryQueuedRoomMessagesRef = useRef<(() => void) | null>(null);
   const roomViewOnceAuditWriteRef = useRef<Promise<void>>(Promise.resolve());
-  const hasRestoredRoomDataRef = useRef(false);
+  const hasRestoredRoomDataRef = useRef(Boolean(initialRoomCache));
   const initialScrollDoneRef = useRef(false);
-  const isNearBottomRef = useRef(true);
+  const isNearBottomRef = useRef(
+    initialWarmRoomScrollPosition?.wasAtLatest ?? true,
+  );
   const roomScrollGestureActiveRef = useRef(false);
   const roomScrollUserInteractedRef = useRef(false);
   const roomScrollReleaseTimerRef = useRef<ReturnType<
     typeof setTimeout
   > | null>(null);
-  const roomScrollOffsetRef = useRef(0);
+  const roomScrollOffsetRef = useRef(
+    initialWarmRoomScrollPosition?.offsetY ?? 0,
+  );
   const roomContentHeightRef = useRef(0);
   const roomViewportHeightRef = useRef(0);
-  const roomInitialLoadReadyRef = useRef(false);
+  // A warm, account-owned room snapshot is already usable. The list can
+  // restore its saved position as soon as its first layout is measured.
+  const roomInitialLoadReadyRef = useRef(Boolean(initialRoomCache));
   const roomRestoreScheduledRef = useRef(false);
   const restoreRoomInitialPositionRef = useRef<(() => void) | null>(null);
   const scrollRoomToLatestIfAllowedRef = useRef<
@@ -6117,7 +6494,9 @@ export default function RoomChatScreen() {
     "pending" | "rejected" | null
   >(null);
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>(
+    () => initialWarmRoomMessages,
+  );
   const [expiryClock, setExpiryClock] = useState(() => Date.now());
   const [hasSavedRoomScrollPosition, setHasSavedRoomScrollPosition] =
     useState(false);
@@ -6325,7 +6704,7 @@ export default function RoomChatScreen() {
   >(null);
   const requestedMessageHandledRef = useRef<string | null>(null);
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialRoomCache);
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
   const [timeFormat, setTimeFormat] = useState<TimeFormatPreference>("12h");
@@ -6480,6 +6859,13 @@ export default function RoomChatScreen() {
 
   const [showCameraPreview, setShowCameraPreview] = useState(false);
   const [showImageCropEditor, setShowImageCropEditor] = useState(false);
+  const [pendingRoomMedia, setPendingRoomMedia] = useState<
+    RoomPendingMedia[] | null
+  >(null);
+  const [pendingRoomCropIndex, setPendingRoomCropIndex] = useState<
+    number | null
+  >(null);
+  const [showPendingRoomPreview, setShowPendingRoomPreview] = useState(false);
   const [showCameraCapture, setShowCameraCapture] = useState(false);
   const [cameraCaptureMode, setCameraCaptureMode] = useState<
     "picture" | "video"
@@ -6635,6 +7021,10 @@ export default function RoomChatScreen() {
 
   const canSendRoomMessages =
     Boolean(isMember) && (!room?.admins_only_messaging || isRoomAdmin);
+  // Keep the composer mounted from the first room render while membership is
+  // being confirmed. Its controls remain disabled until the server confirms
+  // that this account may send; confirmed non-members still see the join page.
+  const showRoomComposer = canSendRoomMessages || isMember === null;
   const roomLinksAllowed =
     Boolean(room) &&
     room?.room_origin !== "general" &&
@@ -7150,6 +7540,7 @@ export default function RoomChatScreen() {
       }
       roomScrollGestureActiveRef.current = false;
       roomScrollUserInteractedRef.current = true;
+      roomRestoreFollowLatestRef.current = false;
       roomScrollRestoreAppliedRef.current = true;
       initialScrollDoneRef.current = true;
 
@@ -8346,6 +8737,7 @@ export default function RoomChatScreen() {
         roomInitialLoadReadyRef.current = false;
         roomScrollUserInteractedRef.current = false;
         roomScrollGestureActiveRef.current = false;
+        roomRestoreFollowLatestRef.current = false;
         roomScrollOffsetRef.current = 0;
         restoredRoomDistanceFromBottomRef.current = null;
         restoredLegacyRoomScrollOffsetRef.current = null;
@@ -8368,7 +8760,8 @@ export default function RoomChatScreen() {
             localMessages,
             meta,
             legacyPosition,
-            savedPositionRaw,
+            sqliteScrollPosition,
+            legacyScrollPositionRaw,
             localViewOnceAuditRaw,
           ] = await Promise.all([
             readRoomChatLocalMessages(
@@ -8382,34 +8775,73 @@ export default function RoomChatScreen() {
               "meta",
             ),
             getFeedPosition(currentUserId, `room_chat:${roomId}`),
+            getOfflinePreference<RoomScrollPositionPreference | null>(
+              currentUserId,
+              roomScrollPreferenceKey(roomId),
+              null,
+            ).catch(() => null),
+            // Read the former AsyncStorage key only as a one-time migration
+            // fallback. All new durable scroll writes go to SQLite below.
             AsyncStorage.getItem(
-              roomScrollPositionKey(currentUserId, roomId),
+              legacyRoomScrollPositionKey(currentUserId, roomId),
             ).catch(() => null),
             AsyncStorage.getItem(
               roomViewOnceAuditKey(currentUserId, roomId),
             ).catch(() => null),
           ]);
-          let savedPosition: {
-            distanceFromBottom?: number;
-            offsetY?: number;
-            wasAtLatest?: boolean;
-          } | null = null;
-          if (savedPositionRaw) {
+          let savedPosition: RoomScrollPositionPreference | null = null;
+          const validStoredPosition = (
+            value: unknown,
+          ): RoomScrollPositionPreference | null => {
+            if (!value || typeof value !== "object") return null;
+            const candidate = value as Record<string, unknown>;
+            const offset = Number(candidate.offsetY);
+            const distance = Number(candidate.distanceFromBottom);
+            if (candidate.wasAtLatest === true) {
+              return {
+                offsetY: Number.isFinite(offset) ? Math.max(0, offset) : 0,
+                wasAtLatest: true,
+              };
+            }
+            if (Number.isFinite(offset) && offset >= 0) {
+              return { offsetY: offset, wasAtLatest: false };
+            }
+            if (Number.isFinite(distance) && distance >= 0) {
+              // Backward compatibility with the first room-scroll format.
+              return { wasAtLatest: false, distanceFromBottom: distance };
+            }
+            return null;
+          };
+
+          // Prefer the same encrypted SQLite preference store used by Private
+          // Chat. The old AsyncStorage value is consulted only for migration.
+          savedPosition = validStoredPosition(sqliteScrollPosition);
+          if (!savedPosition && legacyScrollPositionRaw) {
             try {
-              const parsed = JSON.parse(savedPositionRaw);
-              const offset = Number(parsed?.offsetY);
-              const distance = Number(parsed?.distanceFromBottom);
-              if (parsed?.wasAtLatest === true) {
-                savedPosition = { wasAtLatest: true };
-              } else if (Number.isFinite(offset) && offset >= 0) {
-                savedPosition = { offsetY: offset, wasAtLatest: false };
-              } else if (Number.isFinite(distance) && distance >= 0) {
-                // Backward compatibility with the first room-scroll update.
-                savedPosition = { distanceFromBottom: distance };
+              savedPosition = validStoredPosition(
+                JSON.parse(legacyScrollPositionRaw),
+              );
+              if (savedPosition) {
+                void setOfflinePreference(
+                  currentUserId,
+                  roomScrollPreferenceKey(roomId),
+                  { ...savedPosition, savedAt: Date.now() },
+                )
+                  .then(() =>
+                    AsyncStorage.removeItem(
+                      legacyRoomScrollPositionKey(currentUserId, roomId),
+                    ),
+                  )
+                  .catch((migrationError) =>
+                    console.warn(
+                      "[1Go Room Chat] Legacy scroll position could not be migrated to SQLite:",
+                      migrationError,
+                    ),
+                  );
               }
             } catch {
-              // A malformed new-format preference is ignored; use the legacy
-              // feed-position value below when one is available.
+              // Ignore malformed legacy storage; use the older feed-position
+              // record below when one is available.
             }
           }
           if (
@@ -8419,6 +8851,7 @@ export default function RoomChatScreen() {
           ) {
             savedPosition = {
               offsetY: Math.max(0, Number(legacyPosition.offsetY)),
+              wasAtLatest: false,
             };
           }
           let localViewOnceAuditMessages: ChatMessage[] = [];
@@ -8592,11 +9025,45 @@ export default function RoomChatScreen() {
           (a, b) =>
             a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
         );
-        if (!preserveViewport && localRestoredMessages.length) {
-          hasRestoredRoomDataRef.current = true;
-          setMessages(localRestoredMessages);
-          setLoading(false);
-          void hydrateImageMessages(mappedLocalMessages);
+        if (!preserveViewport) {
+          const savedDistance = Number(savedPosition?.distanceFromBottom);
+          const savedOffset = Number(savedPosition?.offsetY);
+          if (savedPosition?.wasAtLatest === true) {
+            restoredRoomDistanceFromBottomRef.current = 0;
+            restoredLegacyRoomScrollOffsetRef.current = null;
+            setHasSavedRoomScrollPosition(true);
+          } else if (Number.isFinite(savedOffset) && savedOffset >= 0) {
+            restoredLegacyRoomScrollOffsetRef.current = savedOffset;
+            restoredRoomDistanceFromBottomRef.current = null;
+            setHasSavedRoomScrollPosition(true);
+          } else if (Number.isFinite(savedDistance) && savedDistance >= 0) {
+            restoredRoomDistanceFromBottomRef.current = savedDistance;
+            restoredLegacyRoomScrollOffsetRef.current = null;
+            setHasSavedRoomScrollPosition(true);
+          } else {
+            restoredRoomDistanceFromBottomRef.current = null;
+            restoredLegacyRoomScrollOffsetRef.current = null;
+            setHasSavedRoomScrollPosition(false);
+          }
+
+          if (localRestoredMessages.length) {
+            hasRestoredRoomDataRef.current = true;
+            setMessages(localRestoredMessages);
+            setLoading(false);
+            void hydrateImageMessages(mappedLocalMessages);
+          }
+
+          // Do not hold the message list transparent while waiting for personal
+          // expiry RPCs or local receipt hydration. The local snapshot and saved
+          // position are already available; those details reconcile afterward.
+          if (localRestoredMessages.length || sqliteMeta?.data?.room) {
+            roomInitialLoadReadyRef.current = true;
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() =>
+                restoreRoomInitialPositionRef.current?.(),
+              ),
+            );
+          }
         }
 
         const expiryHydration = hydrateRoomMessageExpirations(
@@ -8823,7 +9290,7 @@ export default function RoomChatScreen() {
         );
       }
       const cachedRoom = roomScreenCache.get(roomId);
-      if (cachedRoom && !preserveViewport) {
+      if (cachedRoom?.userId === currentUserId && !preserveViewport) {
         setRoom(cachedRoom.room);
         if (cachedRoom.roomName && cachedRoom.roomName !== FALLBACK_ROOM_NAME) {
           setRoomName(cachedRoom.roomName);
@@ -9537,6 +10004,7 @@ export default function RoomChatScreen() {
       );
 
       roomScreenCache.set(roomId, {
+        userId: currentUserId,
         room: roomData,
         roomName: getRoomName(roomData),
         roomDescription: getRoomDescription(roomData),
@@ -10029,6 +10497,20 @@ export default function RoomChatScreen() {
         roomId,
         MAX_MESSAGES,
       );
+      const settingActivityRows = syncResult.changes
+        .filter(isRoomDisappearingSettingsChange)
+        .map((change) => roomDisappearingActivityToMessage(roomId, change))
+        .filter((row): row is Record<string, any> => Boolean(row));
+      if (settingActivityRows.length) {
+        // The ordered room sequence owns delivery. The screen materializes its
+        // setting events as ordinary local timeline rows, like Private Chat's
+        // dedicated activity table, so reopening the room retains the notice.
+        await saveRoomChatLocalMessages(
+          currentUserId,
+          roomId,
+          settingActivityRows,
+        );
+      }
       const latestHistoryCutoffAt = historyCutoffAtRef.current;
       const cutoffTime = latestHistoryCutoffAt
         ? Date.parse(latestHistoryCutoffAt)
@@ -10725,6 +11207,31 @@ export default function RoomChatScreen() {
 
     const channel = supabase
       .channel(`room-chat-${roomId}`)
+      .on(
+        "broadcast",
+        { event: "room_disappearing_settings_changed" },
+        ({ payload }: { payload?: any }) => {
+          if (payload?.room_id && String(payload.room_id) !== roomId) return;
+          const currentUserId = userIdRef.current;
+          if (!currentUserId) return;
+          const message =
+            payload?.message && typeof payload.message === "object"
+              ? payload.message
+              : roomDisappearingActivityToMessage(
+                  roomId,
+                  payload?.activity ?? payload,
+                );
+          if (!message) return;
+          void saveRoomChatLocalMessages(currentUserId, roomId, [message])
+            .then(() => refreshRoomLiveState())
+            .catch((activityError) =>
+              console.warn(
+                "[1Go Room Chat] Disappearing-message activity could not be stored:",
+                activityError,
+              ),
+            );
+        },
+      )
       .on("broadcast", { event: "room_activity" }, (event) => {
         const payload = (event?.payload || {}) as Record<string, any>;
         const senderId = String(payload.user_id || "");
@@ -11324,15 +11831,62 @@ export default function RoomChatScreen() {
       try {
         realtimeMessageBufferRef.current.clear();
         realtimeDeletedMessageIdsRef.current.clear();
-        if (!roomScreenCache.has(roomId)) setLoading(true);
 
         setErrorMessage("");
 
         const currentUserId = await getCurrentUser();
+        const warmRoomCache = roomScreenCache.get(roomId);
+        const hasWarmRoomCache =
+          Boolean(warmRoomCache) && warmRoomCache?.userId === currentUserId;
+        const warmRoomMessages = (warmRoomCache?.messages ?? []).filter(
+          (message) => !message.viewOnce || message.viewOnceAuditOnly,
+        );
 
         void loadTimeFormatPreference();
         userIdRef.current = currentUserId;
         setDraftUserId(currentUserId);
+
+        if (hasWarmRoomCache && warmRoomCache) {
+          // Reuse the already-rendered account-owned conversation. The live
+          // membership/server checks continue in the background, but the user
+          // does not wait for them to see the room they just left.
+          roomRef.current = warmRoomCache.room;
+          setRoom(warmRoomCache.room);
+          setRoomName(warmRoomCache.roomName || FALLBACK_ROOM_NAME);
+          setRoomDescription(warmRoomCache.roomDescription || "");
+          setRoomImage(warmRoomCache.imageUrl ?? null);
+          setParticipantCount(warmRoomCache.participantCount ?? 0);
+          if (messagesRef.current.length === 0 && warmRoomMessages.length) {
+            setMessages(warmRoomMessages);
+          }
+          hasRestoredRoomDataRef.current = true;
+          roomInitialLoadReadyRef.current = true;
+          setLoading(false);
+
+          const warmScrollPosition = roomScrollPositionCache.get(
+            roomScrollPositionCacheKey(currentUserId, roomId),
+          );
+          if (warmScrollPosition) {
+            restoredRoomDistanceFromBottomRef.current =
+              warmScrollPosition.wasAtLatest ? 0 : null;
+            restoredLegacyRoomScrollOffsetRef.current =
+              warmScrollPosition.wasAtLatest
+                ? null
+                : warmScrollPosition.offsetY;
+            roomScrollOffsetRef.current = warmScrollPosition.offsetY;
+            isNearBottomRef.current = warmScrollPosition.wasAtLatest;
+          }
+          // The saved offset is applied non-animated after the warm list's
+          // first layout. This does not wait for SQLite, expiry RPCs or fetches.
+          setRoomScrollRestoreReady(false);
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() =>
+              restoreRoomInitialPositionRef.current?.(),
+            ),
+          );
+        } else {
+          setLoading(true);
+        }
         void loadRoomActivities();
 
         try {
@@ -11359,7 +11913,9 @@ export default function RoomChatScreen() {
 
         restartRealtimeRef.current?.();
 
-        await loadRoom(currentUserId);
+        await loadRoom(currentUserId, {
+          preserveViewport: hasWarmRoomCache,
+        });
 
         if (!mountedRef.current) {
           return;
@@ -11756,6 +12312,9 @@ export default function RoomChatScreen() {
 
   useEffect(() => {
     initialScrollDoneRef.current = false;
+    roomScrollRestoreAppliedRef.current = false;
+    roomScrollUserInteractedRef.current = false;
+    roomRestoreFollowLatestRef.current = false;
     mediaPreviewAttemptedRef.current.clear();
     setMediaPreviewUrls({});
     isNearBottomRef.current = true;
@@ -11764,21 +12323,61 @@ export default function RoomChatScreen() {
     setIsMember(null);
     setIsRoomAdmin(false);
     setJoinRequestStatus(null);
-    roomInitialLoadReadyRef.current = false;
 
-    const cachedRoom = roomScreenCache.get(roomId);
+    const currentOwnerId = userIdRef.current || activeRoomScrollOwnerId;
+    const cacheCandidate = roomScreenCache.get(roomId);
+    const cachedRoom =
+      currentOwnerId && cacheCandidate?.userId === currentOwnerId
+        ? cacheCandidate
+        : undefined;
+    const warmPosition = currentOwnerId
+      ? roomScrollPositionCache.get(
+          roomScrollPositionCacheKey(currentOwnerId, roomId),
+        )
+      : undefined;
+
     if (cachedRoom) {
+      const warmMessages = cachedRoom.messages.filter(
+        (message) => !message.viewOnce || message.viewOnceAuditOnly,
+      );
       roomRef.current = cachedRoom.room;
       setRoom(cachedRoom.room);
       setRoomName(cachedRoom.roomName || FALLBACK_ROOM_NAME);
       setRoomDescription(cachedRoom.roomDescription || "");
       setRoomImage(cachedRoom.imageUrl ?? null);
       setParticipantCount(cachedRoom.participantCount ?? 0);
-      // Message history is restored from the authenticated account's local
-      // database in loadRoom; do not render this room-id-only memory cache here.
+      setMessages(warmMessages);
+      hasRestoredRoomDataRef.current = true;
+      // A valid warm snapshot is ready immediately. The saved offset is
+      // restored after FlatList measures the existing rows.
+      roomInitialLoadReadyRef.current = true;
+      if (warmPosition) {
+        restoredRoomDistanceFromBottomRef.current = warmPosition.wasAtLatest
+          ? 0
+          : null;
+        restoredLegacyRoomScrollOffsetRef.current = warmPosition.wasAtLatest
+          ? null
+          : warmPosition.offsetY;
+        roomScrollOffsetRef.current = warmPosition.offsetY;
+        isNearBottomRef.current = warmPosition.wasAtLatest;
+      } else {
+        restoredRoomDistanceFromBottomRef.current = null;
+        restoredLegacyRoomScrollOffsetRef.current = null;
+        roomScrollOffsetRef.current = 0;
+      }
+      setRoomScrollRestoreReady(false);
       setLoading(false);
       setErrorMessage("");
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => restoreRoomInitialPositionRef.current?.()),
+      );
     } else {
+      roomInitialLoadReadyRef.current = false;
+      hasRestoredRoomDataRef.current = false;
+      restoredRoomDistanceFromBottomRef.current = null;
+      restoredLegacyRoomScrollOffsetRef.current = null;
+      roomScrollOffsetRef.current = 0;
+      setRoomScrollRestoreReady(false);
       roomRef.current = null;
       setRoom(null);
       setRoomName(FALLBACK_ROOM_NAME);
@@ -11798,7 +12397,7 @@ export default function RoomChatScreen() {
     }
 
     const existingCache = roomScreenCache.get(roomId);
-    if (!existingCache) {
+    if (!existingCache || existingCache.userId !== userIdRef.current) {
       return;
     }
 
@@ -11841,6 +12440,16 @@ export default function RoomChatScreen() {
           }
           setShowCameraCapture(false);
           setCameraReady(false);
+          return true;
+        }
+
+        if (showPendingRoomPreview) {
+          if (!attachmentSending) {
+            setShowPendingRoomPreview(false);
+            setPendingRoomMedia(null);
+            setPendingRoomCropIndex(null);
+            setCameraCaption("");
+          }
           return true;
         }
 
@@ -11890,6 +12499,8 @@ export default function RoomChatScreen() {
   }, [
     router,
     showCameraPreview,
+    showPendingRoomPreview,
+    attachmentSending,
     showCameraCapture,
     videoRecording,
     showEmojiPicker,
@@ -11911,13 +12522,84 @@ export default function RoomChatScreen() {
   /* ------------------------------------------------------------------------ */
 
   const openRoomInfo = useCallback(() => {
+    const source = roomRef.current || {};
+    const visibilityValue = String(
+      source.new_member_history_visibility ||
+        (source.show_history_to_new_members === false ? "none" : "full"),
+    );
+    const initialRoom = {
+      id: roomId,
+      name: roomName || String(source.name || source.title || "Room"),
+      category: source.category ?? null,
+      description: roomDescription || String(source.description || ""),
+      imageUrl: roomImage ?? null,
+      imagePath:
+        source.image_url ||
+        source.cover_image_url ||
+        source.thumbnail_url ||
+        null,
+      status: String(source.status || "active"),
+      participants: Number(participantCount || 0),
+      onlineParticipants: Number(roomOnlineCount || 0),
+      historyVisibility: ["full", "last_30_days", "none"].includes(
+        visibilityValue,
+      )
+        ? visibilityValue
+        : "full",
+      maxParticipants: Number(
+        source.max_participants || source.participant_limit || 0,
+      ),
+      creatorId: source.creator_id ? String(source.creator_id) : null,
+      roomOrigin: source.room_origin === "general" ? "general" : "individual",
+      joinApprovalRequired: Boolean(source.join_approval_required),
+      adminsOnlyMessaging: Boolean(source.admins_only_messaging),
+      allowLinks: source.allow_links !== false,
+      allowVoiceCalls: source.allow_voice_calls !== false,
+      allowVideoCalls: source.allow_video_calls === true,
+      allowPolls: source.allow_polls !== false,
+      allowEvents: source.allow_events !== false,
+      allowPhotos: source.allow_photos !== false,
+      allowVideos: source.allow_videos !== false,
+      allowDocuments: source.allow_documents !== false,
+      allowLocations: source.allow_locations !== false,
+      allowVoiceMessages: source.allow_voice_messages !== false,
+      messagesPerMinute:
+        source.messages_per_minute == null
+          ? null
+          : Number(source.messages_per_minute),
+      spamWarningsBeforeRemoval: Number(
+        source.spam_warnings_before_removal || 2,
+      ),
+      spamWindowMinutes: Number(source.spam_window_minutes || 10),
+      disappearingMessagesDurationSeconds: Number(
+        source.disappearing_messages_duration_seconds ??
+          source.disappearingMessagesDurationSeconds ??
+          0,
+      ),
+    };
+    const seed = {
+      room: initialRoom,
+      currentUserId: userIdRef.current,
+      isMember: isMemberRef.current === true,
+      isRoomAdmin,
+    };
     router.push({
       pathname: "/(app)/room-info/[id]",
       params: {
         id: roomId,
+        seed: JSON.stringify(seed),
       },
     } as any);
-  }, [roomId, router]);
+  }, [
+    isRoomAdmin,
+    participantCount,
+    roomDescription,
+    roomImage,
+    roomName,
+    roomOnlineCount,
+    roomId,
+    router,
+  ]);
 
   const openParticipants = useCallback(() => {
     // Membership is required to open the participant directory. The destination
@@ -12087,6 +12769,8 @@ export default function RoomChatScreen() {
 
       const message = visibleMessages[searchMatches[index]];
       if (!message) return;
+      roomRestoreFollowLatestRef.current = false;
+      roomScrollUserInteractedRef.current = true;
       const timelineIndex = timelineItems.findIndex(
         (entry) => entry.kind === "message" && entry.message.id === message.id,
       );
@@ -13838,7 +14522,9 @@ export default function RoomChatScreen() {
         createdAt: new Date().toISOString(),
 
         isOptimistic: true,
-        deliveryStatus: "queued",
+        // Match Private Chat: a new online send starts as Sending.
+        // It becomes Waiting to send only after the network check fails/offline.
+        deliveryStatus: "sending",
         deliveryError: null,
         deliveryQueuedAt: new Date().toISOString(),
         deliveryRetryRequired: false,
@@ -14267,6 +14953,7 @@ export default function RoomChatScreen() {
       setCameraCaption("");
       setShowCameraCapture(false);
       setShowCameraPreview(true);
+      setShowImageCropEditor(true);
       setCameraReady(false);
     } catch (error: any) {
       Alert.alert(
@@ -14282,6 +14969,7 @@ export default function RoomChatScreen() {
       durationSeconds: number,
       sourceMimeType?: string | null,
       mediaGroup?: MediaGroupInfo,
+      captionOverride?: string | null,
     ) => {
       const currentUserId = userIdRef.current;
 
@@ -14298,6 +14986,7 @@ export default function RoomChatScreen() {
 
       setUnreadMessageId(null);
       const replyContext = replyingTo;
+      const caption = captionOverride?.trim() || null;
       const optimisticId = Crypto.randomUUID();
       const optimistic: ChatMessage = {
         id: optimisticId,
@@ -14311,7 +15000,7 @@ export default function RoomChatScreen() {
         replyToId: replyContext?.id || null,
         replyTo: replyContext || null,
         messageType: "video",
-        messageBody: null,
+        messageBody: caption,
         mediaPath: uri,
         mediaUrl: uri,
         createdAt: new Date().toISOString(),
@@ -14370,13 +15059,13 @@ export default function RoomChatScreen() {
           sender_id: currentUserId,
           message_type: "video",
           message_body: replyContext?.id
-            ? encodeMessageBody("", {
+            ? encodeMessageBody(caption || "", {
                 replyToId: replyContext.id,
                 replyToSnapshot: replyContext,
                 mentions: [],
                 isAnonymous: anonymousPosting,
               })
-            : null,
+            : caption,
           media_url: storagePath,
           attachment_metadata: attachmentMetadata,
           is_anonymous: anonymousPosting,
@@ -14596,7 +15285,11 @@ export default function RoomChatScreen() {
   /* ------------------------------------------------------------------------ */
 
   const sendPhoto = useCallback(
-    async (photoOverride?: CameraPhoto, mediaGroup?: MediaGroupInfo) => {
+    async (
+      photoOverride?: CameraPhoto,
+      mediaGroup?: MediaGroupInfo,
+      captionOverride?: string | null,
+    ) => {
       const currentUserId = userIdRef.current;
       const photo = photoOverride || cameraPhoto;
 
@@ -14616,7 +15309,7 @@ export default function RoomChatScreen() {
       setUnreadMessageId(null);
       const replyContext = replyingTo;
 
-      const caption = cameraCaption.trim() || null;
+      const caption = (captionOverride ?? cameraCaption).trim() || null;
       if (caption && !roomLinksAllowed && containsRoomLink(caption)) {
         Alert.alert(
           "Links are disabled",
@@ -14932,6 +15625,99 @@ export default function RoomChatScreen() {
   /* Room chat attachments                                                     */
   /* ------------------------------------------------------------------------ */
 
+  const nextRoomImageCropIndex = useCallback(
+    (items: RoomPendingMedia[] | null, currentIndex: number) => {
+      if (!items) return null;
+      const nextIndex = items.findIndex(
+        (item, index) => index > currentIndex && item.kind === "image",
+      );
+      return nextIndex >= 0 ? nextIndex : null;
+    },
+    [],
+  );
+
+  const applyPendingRoomImageCrop = useCallback(
+    (result: {
+      uri: string;
+      width: number;
+      height: number;
+      mimeType: string;
+    }) => {
+      const targetIndex = pendingRoomCropIndex;
+      if (targetIndex === null) return;
+      setPendingRoomMedia((current) =>
+        current
+          ? current.map((item, index) =>
+              index === targetIndex && item.kind === "image"
+                ? { ...item, ...result }
+                : item,
+            )
+          : current,
+      );
+      setPendingRoomCropIndex((current) =>
+        current === null
+          ? null
+          : nextRoomImageCropIndex(pendingRoomMedia, current),
+      );
+    },
+    [nextRoomImageCropIndex, pendingRoomCropIndex, pendingRoomMedia],
+  );
+
+  const sendPendingRoomMedia = useCallback(async () => {
+    const items = pendingRoomMedia || [];
+    if (!items.length || attachmentSending) return;
+    setAttachmentSending(true);
+    const groupId =
+      items.length > 1
+        ? `album-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        : undefined;
+    try {
+      for (let index = 0; index < items.length; index += 1) {
+        const item = items[index];
+        const group = groupId
+          ? { id: groupId, index, count: items.length }
+          : undefined;
+        if (item.kind === "image") {
+          await sendPhoto(
+            {
+              uri: item.uri,
+              width: item.width,
+              height: item.height,
+              mimeType: item.mimeType || "image/jpeg",
+            },
+            group,
+            index === 0 ? cameraCaption : "",
+          );
+        } else {
+          await sendVideo(
+            item.uri,
+            Math.max(1, Math.round(Number(item.duration || 1000) / 1000)),
+            item.mimeType || "video/mp4",
+            group,
+            index === 0 ? cameraCaption : "",
+          );
+        }
+      }
+      setPendingRoomMedia(null);
+      setPendingRoomCropIndex(null);
+      setShowPendingRoomPreview(false);
+      setCameraCaption("");
+      setReplyingTo(null);
+      consumeComposerModes();
+    } catch (error: any) {
+      Alert.alert("Media not sent", error?.message || "Please try again.");
+    } finally {
+      setAttachmentSending(false);
+    }
+  }, [
+    attachmentSending,
+    cameraCaption,
+    consumeComposerModes,
+    pendingRoomMedia,
+    sendPhoto,
+    sendVideo,
+  ]);
+
   const pickRoomGalleryMedia = useCallback(async () => {
     setShowAttachmentSheet(false);
     const allowPhotos = roomRef.current?.allow_photos !== false;
@@ -14964,71 +15750,77 @@ export default function RoomChatScreen() {
         selectionLimit: 10,
       });
       if (result.canceled || !result.assets?.length) return;
-      const assets = result.assets.slice(0, 10);
-      const isVideoAsset = (asset: any) =>
-        asset.type === "video" ||
-        String(asset.mimeType || "").startsWith("video/");
-      if (assets.length === 1) {
-        const asset = assets[0];
-        if (isVideoAsset(asset)) {
-          if (roomRef.current?.allow_videos === false) return;
-          await sendVideo(
-            asset.uri,
-            Math.max(1, Math.round(Number(asset.duration || 1000) / 1000)),
-            asset.mimeType || "video/mp4",
-          );
-        } else {
-          if (roomRef.current?.allow_photos === false) return;
-          setCameraPhoto({
-            uri: asset.uri,
-            width: Number(asset.width || 1080),
-            height: Number(asset.height || 1080),
-            mimeType: asset.mimeType || "image/jpeg",
-          });
-          setCameraCaption("");
-          setShowCameraPreview(true);
-        }
+      const selected = result.assets
+        .slice(0, 10)
+        .flatMap((asset): RoomPendingMedia[] => {
+          const isVideoAsset =
+            asset.type === "video" ||
+            String(asset.mimeType || "").startsWith("video/");
+          if (isVideoAsset) {
+            if (!allowVideos || roomRef.current?.allow_videos === false)
+              return [];
+            return [
+              {
+                kind: "video",
+                uri: asset.uri,
+                mimeType: asset.mimeType || "video/mp4",
+                width: asset.width,
+                height: asset.height,
+                duration: asset.duration ?? 1000,
+              },
+            ];
+          }
+          if (!allowPhotos || roomRef.current?.allow_photos === false)
+            return [];
+          return [
+            {
+              kind: "image",
+              uri: asset.uri,
+              width: Number(asset.width || 1080),
+              height: Number(asset.height || 1080),
+              mimeType: asset.mimeType || "image/jpeg",
+            },
+          ];
+        });
+      if (!selected.length) return;
+
+      setCameraCaption("");
+      if (selected.length === 1 && selected[0].kind === "image") {
+        const image = selected[0];
+        setCameraPhoto({
+          uri: image.uri,
+          width: image.width,
+          height: image.height,
+          mimeType: image.mimeType || "image/jpeg",
+        });
+        setShowCameraPreview(true);
+        setShowImageCropEditor(true);
         return;
       }
-      const groupId = `album-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      setAttachmentSending(true);
-      try {
-        for (let index = 0; index < assets.length; index += 1) {
-          const asset = assets[index];
-          const group = { id: groupId, index, count: assets.length };
-          if (isVideoAsset(asset)) {
-            if (roomRef.current?.allow_videos === false) continue;
-            await sendVideo(
-              asset.uri,
-              Math.max(1, Math.round(Number(asset.duration || 1000) / 1000)),
-              asset.mimeType || "video/mp4",
-              group,
-            );
-          } else {
-            if (roomRef.current?.allow_photos === false) continue;
-            await sendPhoto(
-              {
-                uri: asset.uri,
-                width: Number(asset.width || 1080),
-                height: Number(asset.height || 1080),
-                mimeType: asset.mimeType || "image/jpeg",
-              },
-              group,
-            );
-          }
-        }
-        setReplyingTo(null);
-        consumeComposerModes();
-      } finally {
-        setAttachmentSending(false);
+      if (selected.length === 1 && selected[0].kind === "video") {
+        const video = selected[0];
+        await sendVideo(
+          video.uri,
+          Math.max(1, Math.round(Number(video.duration || 1000) / 1000)),
+          video.mimeType || "video/mp4",
+        );
+        return;
       }
+
+      setPendingRoomMedia(selected);
+      setPendingRoomCropIndex(
+        selected.findIndex((item) => item.kind === "image") >= 0
+          ? selected.findIndex((item) => item.kind === "image")
+          : null,
+      );
+      setShowPendingRoomPreview(true);
     } catch (error: any) {
       Alert.alert(
         "Media unavailable",
         error?.message || "Unable to choose media.",
       );
     }
-  }, [consumeComposerModes, sendPhoto, sendVideo]);
+  }, [sendVideo]);
 
   const sendRoomDocument = useCallback(async () => {
     setShowAttachmentSheet(false);
@@ -15254,7 +16046,9 @@ export default function RoomChatScreen() {
         mediaUrl: null,
         createdAt,
         isOptimistic: true,
-        deliveryStatus: "queued",
+        // A location message is also actively sending until it actually needs
+        // to be deferred to the offline outbox.
+        deliveryStatus: "sending",
         deliveryError: null,
         deliveryQueuedAt: createdAt,
         deliveryRetryRequired: false,
@@ -15956,6 +16750,7 @@ export default function RoomChatScreen() {
       await loadRoom(currentUserId);
       roomInitialLoadReadyRef.current = true;
       roomScrollRestoreAppliedRef.current = true;
+      roomRestoreFollowLatestRef.current = true;
       initialScrollDoneRef.current = true;
       isNearBottomRef.current = true;
       setShowJumpToLatest(false);
@@ -16299,6 +17094,20 @@ export default function RoomChatScreen() {
               onOpen={(items, index) => void openRoomMediaAlbum(items, index)}
               onLongPress={handleMessageLongPress}
             />
+            <Text
+              style={[
+                styles.messageTime,
+                {
+                  color: colors.textSecondary,
+                  alignSelf:
+                    first.senderId === userIdRef.current
+                      ? "flex-end"
+                      : "flex-start",
+                },
+              ]}
+            >
+              {formatTime(first.createdAt, timeFormat)}
+            </Text>
           </View>
         );
       }
@@ -16339,6 +17148,7 @@ export default function RoomChatScreen() {
       activitySaving,
       closePollInChat,
       colors,
+      timeFormat,
       isRoomAdmin,
       openRoomMediaAlbum,
       highlightedMessageId,
@@ -16446,17 +17256,20 @@ export default function RoomChatScreen() {
         roomScrollPositionCacheKey(currentUserId, roomId),
         { offsetY: roomScrollOffsetRef.current, wasAtLatest },
       );
-      void AsyncStorage.setItem(
-        roomScrollPositionKey(currentUserId, roomId),
-        JSON.stringify({
+      // Persist with the same account-encrypted SQLite preference API as
+      // Private Chat; the in-memory map above is only the same-session fast path.
+      void setOfflinePreference(
+        currentUserId,
+        roomScrollPreferenceKey(roomId),
+        {
           offsetY: roomScrollOffsetRef.current,
           wasAtLatest,
           distanceFromBottom,
           savedAt: Date.now(),
-        }),
+        },
       ).catch((error) =>
         console.warn(
-          "[1Go Room Chat] Scroll position could not be saved:",
+          "[1Go Room Chat] SQLite scroll position could not be saved:",
           error,
         ),
       );
@@ -16491,6 +17304,7 @@ export default function RoomChatScreen() {
       if (!isNearBottomRef.current) setShowJumpToLatest(true);
       return false;
     }
+    roomRestoreFollowLatestRef.current = true;
     listRef.current?.scrollToEnd({ animated });
     return true;
   }, []);
@@ -16545,6 +17359,7 @@ export default function RoomChatScreen() {
     if (roomScrollRestoreAppliedRef.current || !roomInitialLoadReadyRef.current)
       return;
     if (!timelineItems.length) {
+      roomRestoreFollowLatestRef.current = true;
       roomScrollRestoreAppliedRef.current = true;
       initialScrollDoneRef.current = true;
       setRoomScrollRestoreReady(true);
@@ -16603,6 +17418,7 @@ export default function RoomChatScreen() {
       // The list is kept transparent until this non-animated positioning is
       // complete, so reopening never visibly jumps from the top/bottom.
       roomScrollOffsetRef.current = targetOffset;
+      roomRestoreFollowLatestRef.current = maxOffset - targetOffset <= 40;
       isNearBottomRef.current = maxOffset - targetOffset <= 90;
       setShowJumpToLatest(
         !isNearBottomRef.current && visibleMessages.length > 0,
@@ -16627,14 +17443,15 @@ export default function RoomChatScreen() {
           roomScrollPositionCacheKey(currentUserId, roomId),
           { offsetY: targetOffset, wasAtLatest },
         );
-        void AsyncStorage.setItem(
-          roomScrollPositionKey(currentUserId, roomId),
-          JSON.stringify({
+        void setOfflinePreference(
+          currentUserId,
+          roomScrollPreferenceKey(roomId),
+          {
             offsetY: targetOffset,
             wasAtLatest,
             distanceFromBottom: Math.max(0, maxOffset - targetOffset),
             savedAt: Date.now(),
-          }),
+          },
         ).catch(() => undefined);
       }
     });
@@ -16662,6 +17479,7 @@ export default function RoomChatScreen() {
     }
     roomScrollUserInteractedRef.current = true;
     roomScrollGestureActiveRef.current = false;
+    roomRestoreFollowLatestRef.current = true;
     roomScrollRestoreAppliedRef.current = true;
     initialScrollDoneRef.current = true;
     isNearBottomRef.current = true;
@@ -16830,11 +17648,13 @@ export default function RoomChatScreen() {
         </View>
       </TouchableOpacity>
 
-      {isMember === true ? (
+      {isMember !== false ? (
         <TouchableOpacity
           activeOpacity={0.75}
+          disabled={isMember !== true}
           accessibilityRole="button"
           accessibilityLabel="View room participants"
+          accessibilityState={{ disabled: isMember !== true }}
           onPress={openParticipants}
           style={styles.headerButton}
         >
@@ -16846,11 +17666,13 @@ export default function RoomChatScreen() {
         </TouchableOpacity>
       ) : null}
 
-      {isMember === true ? (
+      {isMember !== false ? (
         <TouchableOpacity
           activeOpacity={0.75}
+          disabled={isMember !== true}
           accessibilityRole="button"
           accessibilityLabel="Room options"
+          accessibilityState={{ disabled: isMember !== true }}
           onPress={() => {
             if (isMember === true) setShowMenu(true);
           }}
@@ -17183,6 +18005,7 @@ export default function RoomChatScreen() {
           activeOpacity={0.75}
           onPress={openAttachmentSheet}
           disabled={
+            !canSendRoomMessages ||
             attachmentSending ||
             uploadingImage ||
             videoSending ||
@@ -17197,7 +18020,10 @@ export default function RoomChatScreen() {
             name="add-circle-outline"
             size={27}
             color={
-              attachmentSending || uploadingImage || videoSending
+              !canSendRoomMessages ||
+              attachmentSending ||
+              uploadingImage ||
+              videoSending
                 ? colors.textSecondary
                 : colors.primary
             }
@@ -17260,6 +18086,7 @@ export default function RoomChatScreen() {
               ]}
             >
               <TextInput
+                editable={canSendRoomMessages}
                 value={messageText}
                 onChangeText={(value) => {
                   setMessageText(value);
@@ -17283,6 +18110,7 @@ export default function RoomChatScreen() {
 
               <TouchableOpacity
                 activeOpacity={0.75}
+                disabled={!canSendRoomMessages}
                 onPress={() => setShowEmojiPicker(true)}
                 style={styles.cameraInsideInput}
                 accessibilityRole="button"
@@ -17824,6 +18652,15 @@ export default function RoomChatScreen() {
                 restoreRoomInitialPositionRef.current?.();
               }}
               onScrollEndDrag={(event) => {
+                const { contentOffset, contentSize, layoutMeasurement } =
+                  event.nativeEvent;
+                const distanceFromBottom = Math.max(
+                  0,
+                  Number(contentSize?.height || 0) -
+                    (Number(contentOffset?.y || 0) +
+                      Number(layoutMeasurement?.height || 0)),
+                );
+                roomRestoreFollowLatestRef.current = distanceFromBottom <= 90;
                 persistRoomScrollPosition(event);
                 if (roomScrollReleaseTimerRef.current) {
                   clearTimeout(roomScrollReleaseTimerRef.current);
@@ -17842,6 +18679,15 @@ export default function RoomChatScreen() {
               }}
               onMomentumScrollEnd={(event) => {
                 roomScrollGestureActiveRef.current = false;
+                const { contentOffset, contentSize, layoutMeasurement } =
+                  event.nativeEvent;
+                const distanceFromBottom = Math.max(
+                  0,
+                  Number(contentSize?.height || 0) -
+                    (Number(contentOffset?.y || 0) +
+                      Number(layoutMeasurement?.height || 0)),
+                );
+                roomRestoreFollowLatestRef.current = distanceFromBottom <= 90;
                 if (roomScrollReleaseTimerRef.current) {
                   clearTimeout(roomScrollReleaseTimerRef.current);
                   roomScrollReleaseTimerRef.current = null;
@@ -17862,14 +18708,58 @@ export default function RoomChatScreen() {
                 }
                 roomScrollGestureActiveRef.current = true;
                 roomScrollUserInteractedRef.current = true;
+                roomRestoreFollowLatestRef.current = false;
                 roomScrollRestoreAppliedRef.current = true;
                 initialScrollDoneRef.current = true;
                 pendingRoomScrollIndexRef.current = null;
                 setUnreadMessageId(null);
               }}
               onContentSizeChange={(_width, height) => {
-                roomContentHeightRef.current = Math.max(0, Number(height || 0));
+                const nextContentHeight = Math.max(0, Number(height || 0));
+                const contentHeightChanged =
+                  Math.abs(nextContentHeight - roomContentHeightRef.current) >
+                  1;
+                roomContentHeightRef.current = nextContentHeight;
                 restoreRoomInitialPositionRef.current?.();
+
+                // Images may initially render with a placeholder frame. Their
+                // real dimensions arrive through Image.onLoad after the first
+                // restore and can substantially increase the timeline height.
+                // Apply the same bottom anchoring to every dynamic row size
+                // (images, albums, video previews, audio and attachments).
+                if (
+                  contentHeightChanged &&
+                  roomScrollRestoreAppliedRef.current &&
+                  roomRestoreFollowLatestRef.current &&
+                  !roomScrollGestureActiveRef.current
+                ) {
+                  requestAnimationFrame(() => {
+                    if (
+                      !roomScrollRestoreAppliedRef.current ||
+                      !roomRestoreFollowLatestRef.current ||
+                      roomScrollGestureActiveRef.current
+                    )
+                      return;
+                    listRef.current?.scrollToEnd({ animated: false });
+                    requestAnimationFrame(() => {
+                      if (
+                        !roomScrollRestoreAppliedRef.current ||
+                        !roomRestoreFollowLatestRef.current ||
+                        roomScrollGestureActiveRef.current
+                      )
+                        return;
+                      const latestOffset = Math.max(
+                        0,
+                        roomContentHeightRef.current -
+                          roomViewportHeightRef.current,
+                      );
+                      roomScrollOffsetRef.current = latestOffset;
+                      isNearBottomRef.current = true;
+                      setShowJumpToLatest(false);
+                      persistRoomScrollPosition();
+                    });
+                  });
+                }
               }}
               onScrollToIndexFailed={(info) => {
                 const pending = pendingRoomScrollIndexRef.current;
@@ -18041,9 +18931,11 @@ export default function RoomChatScreen() {
             </View>
           ) : null}
 
-          {canSendRoomMessages ? (
+          {showRoomComposer ? (
             composer
-          ) : room?.admins_only_messaging && !isRoomAdmin ? (
+          ) : room?.admins_only_messaging &&
+            isMember === true &&
+            !isRoomAdmin ? (
             <View
               style={{
                 paddingHorizontal: 18,
@@ -19418,6 +20310,149 @@ export default function RoomChatScreen() {
       {/* ------------------------------------------------------------------ */}
 
       <Modal
+        visible={showPendingRoomPreview}
+        animationType="slide"
+        presentationStyle="fullScreen"
+        onRequestClose={() => {
+          if (attachmentSending) return;
+          setShowPendingRoomPreview(false);
+          setPendingRoomMedia(null);
+          setPendingRoomCropIndex(null);
+          setCameraCaption("");
+        }}
+      >
+        <View style={{ flex: 1, backgroundColor: "#0B1220" }}>
+          <SafeAreaView style={{ flex: 1 }}>
+            <View
+              style={{
+                minHeight: 58,
+                paddingHorizontal: 18,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <TouchableOpacity
+                disabled={attachmentSending}
+                onPress={() => {
+                  if (attachmentSending) return;
+                  setShowPendingRoomPreview(false);
+                  setPendingRoomMedia(null);
+                  setPendingRoomCropIndex(null);
+                  setCameraCaption("");
+                }}
+                style={{ width: 42, height: 42, justifyContent: "center" }}
+              >
+                <Ionicons name="close" size={24} color="#FFFFFF" />
+              </TouchableOpacity>
+              <Text
+                style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "800" }}
+              >
+                {pendingRoomMedia?.length || 0} media selected
+              </Text>
+              <View style={{ width: 42 }} />
+            </View>
+
+            <ScrollView
+              contentContainerStyle={{
+                padding: 12,
+                flexDirection: "row",
+                flexWrap: "wrap",
+                gap: 8,
+                justifyContent: "center",
+                flexGrow: 1,
+              }}
+            >
+              {(pendingRoomMedia || []).map((item, index) => (
+                <View
+                  key={`${item.uri}-${index}`}
+                  style={{
+                    width: (screenWidth - 44) / 2,
+                    height: 156,
+                    borderRadius: 12,
+                    overflow: "hidden",
+                    backgroundColor: "#172235",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  {item.kind === "image" ? (
+                    <Image
+                      source={{ uri: item.uri }}
+                      style={{ width: "100%", height: "100%" }}
+                      resizeMode="cover"
+                    />
+                  ) : (
+                    <>
+                      <Ionicons name="videocam" size={34} color="#FFFFFF" />
+                      <Text
+                        style={{ color: "#FFFFFF", fontSize: 12, marginTop: 6 }}
+                      >
+                        Video
+                      </Text>
+                    </>
+                  )}
+                </View>
+              ))}
+            </ScrollView>
+
+            <View
+              style={{
+                paddingHorizontal: 14,
+                paddingTop: 12,
+                paddingBottom: Math.max(insets.bottom, 12),
+                flexDirection: "row",
+                alignItems: "flex-end",
+                gap: 10,
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: "rgba(255,255,255,.18)",
+                backgroundColor: "#111B2B",
+              }}
+            >
+              <TextInput
+                value={cameraCaption}
+                onChangeText={setCameraCaption}
+                placeholder="Add a caption"
+                placeholderTextColor="#98A2B3"
+                multiline
+                style={{
+                  flex: 1,
+                  minHeight: 44,
+                  maxHeight: 110,
+                  borderRadius: 12,
+                  paddingHorizontal: 13,
+                  paddingVertical: 10,
+                  color: "#FFFFFF",
+                  backgroundColor: "#0B1220",
+                }}
+              />
+              <TouchableOpacity
+                activeOpacity={0.85}
+                disabled={attachmentSending || !pendingRoomMedia?.length}
+                onPress={() => void sendPendingRoomMedia()}
+                style={{
+                  width: 46,
+                  height: 46,
+                  borderRadius: 23,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: "#2563EB",
+                  opacity:
+                    attachmentSending || !pendingRoomMedia?.length ? 0.55 : 1,
+                }}
+              >
+                {attachmentSending ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Ionicons name="send" size={20} color="#FFFFFF" />
+                )}
+              </TouchableOpacity>
+            </View>
+          </SafeAreaView>
+        </View>
+      </Modal>
+
+      <Modal
         visible={showCameraPreview}
         animationType="slide"
         presentationStyle="fullScreen"
@@ -19427,9 +20462,8 @@ export default function RoomChatScreen() {
           }
 
           setShowCameraPreview(false);
-
+          setShowImageCropEditor(false);
           setCameraPhoto(null);
-
           setCameraCaption("");
         }}
       >
@@ -19447,9 +20481,8 @@ export default function RoomChatScreen() {
               disabled={uploadingImage}
               onPress={() => {
                 setShowCameraPreview(false);
-
+                setShowImageCropEditor(false);
                 setCameraPhoto(null);
-
                 setCameraCaption("");
               }}
               style={styles.cameraClose}
@@ -19459,26 +20492,7 @@ export default function RoomChatScreen() {
 
             <Text style={styles.cameraTitle}>Preview</Text>
 
-            <TouchableOpacity
-              activeOpacity={0.8}
-              disabled={uploadingImage || !cameraPhoto}
-              onPress={() => setShowImageCropEditor(true)}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                opacity: uploadingImage || !cameraPhoto ? 0.45 : 1,
-              }}
-            >
-              <Ionicons name="crop-outline" size={17} color="#FFFFFF" />
-              <Text
-                style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}
-              >
-                Crop
-              </Text>
-            </TouchableOpacity>
+            <View style={{ width: 48 }} />
           </View>
 
           <View style={styles.cameraImageArea}>
@@ -19544,19 +20558,31 @@ export default function RoomChatScreen() {
         </View>
       </Modal>
 
-      {cameraPhoto ? (
-        <RoomImageCropEditor
-          visible={showImageCropEditor}
-          uri={cameraPhoto.uri}
-          imageWidth={cameraPhoto.width}
-          imageHeight={cameraPhoto.height}
-          onCancel={() => setShowImageCropEditor(false)}
-          onApply={(croppedPhoto) => {
+      <RoomImageCropModal
+        visible={
+          (showImageCropEditor && Boolean(cameraPhoto)) ||
+          (pendingRoomCropIndex !== null &&
+            pendingRoomMedia?.[pendingRoomCropIndex]?.kind === "image")
+        }
+        media={
+          pendingRoomCropIndex !== null &&
+          pendingRoomMedia?.[pendingRoomCropIndex]?.kind === "image"
+            ? (pendingRoomMedia[pendingRoomCropIndex] as CameraPhoto)
+            : cameraPhoto
+        }
+        onCancel={() => {
+          if (pendingRoomCropIndex !== null) setPendingRoomCropIndex(null);
+          else setShowImageCropEditor(false);
+        }}
+        onApply={(croppedPhoto) => {
+          if (pendingRoomCropIndex !== null) {
+            applyPendingRoomImageCrop(croppedPhoto);
+          } else {
             setCameraPhoto(croppedPhoto);
             setShowImageCropEditor(false);
-          }}
-        />
-      ) : null}
+          }
+        }}
+      />
 
       <Modal
         visible={Boolean(viewOncePreview)}
